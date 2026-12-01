@@ -6,6 +6,9 @@ const STANDALONE_SESSION_MOVE_RE = /\bsession_move\b|\btools\.opencode\.session[
 const NAMESPACE_COUNT_HEADER_RE = /^- ([A-Za-z0-9_@./-]+)\s+\((\d+)(?:\s+tools?)?[^)]*\)/
 const NAMESPACE_COLON_HEADER_RE = /^- ([A-Za-z0-9_@./-]+):(?:\s|$)/
 const TOOLS_HEADING_RE = /^##\s+.*\b(?:tools?|namespaces?)\b/i
+const MARKDOWN_HEADING_RE = /^#{1,6}\s/
+const TOOL_BULLET_LINE_RE = /^(?:[ \t]+)-\s+/
+const UNINDENTED_SIGNATURE_CLOSER_RE = /^[}\])]/
 const MAX_SUMMARY_NAMESPACES = 20
 
 /**
@@ -79,19 +82,83 @@ function parseNamespaceHeader(
   return undefined
 }
 
-function leadingIndent(line: string): number {
-  let width = 0
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]
-    if (ch === " ") width += 1
-    else if (ch === "\t") width += 2
-    else break
-  }
-  return width
-}
-
 function isIndentedChildLine(line: string): boolean {
   return line.startsWith("  ") || line.startsWith("\t")
+}
+
+interface SignatureScanState {
+  depth: number
+  inBlockComment: boolean
+}
+
+/**
+ * Tracks unbalanced TypeScript signature delimiters (`{`, `(`, `[`) and block
+ * comments across multi-line tool signatures emitted by OpenCode Code Mode
+ * (where nested property lines share the 2-space indent of `  - tools.ns.fn({`
+ * and closing `}): Promise<...>` / `}>` lines sit at column 0).
+ */
+function advanceSignatureScan(line: string, state: SignatureScanState): void {
+  let quote: string | undefined
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    const next = line[i + 1]
+    if (state.inBlockComment) {
+      if (ch === "*" && next === "/") {
+        state.inBlockComment = false
+        i++
+      }
+      continue
+    }
+    if (quote) {
+      if (ch === "\\") {
+        i++
+        continue
+      }
+      if (ch === quote) {
+        quote = undefined
+      }
+      continue
+    }
+    if (ch === "/" && next === "/") {
+      break
+    }
+    if (ch === "/" && next === "*") {
+      state.inBlockComment = true
+      i++
+      continue
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch
+      continue
+    }
+    if (ch === "{" || ch === "(" || ch === "[") {
+      state.depth++
+    } else if (ch === "}" || ch === ")" || ch === "]") {
+      if (state.depth > 0) state.depth--
+    }
+  }
+}
+
+function splitNamespaceToolEntries(children: readonly string[]): string[][] {
+  const entries: string[][] = []
+  let current: string[] | undefined
+  const scan: SignatureScanState = { depth: 0, inBlockComment: false }
+
+  for (const child of children) {
+    const startsNewBullet =
+      !scan.inBlockComment && scan.depth === 0 && TOOL_BULLET_LINE_RE.test(child)
+    if (startsNewBullet || !current) {
+      current = [child]
+      entries.push(current)
+      scan.depth = 0
+      scan.inBlockComment = false
+    } else {
+      current.push(child)
+    }
+    advanceSignatureScan(child, scan)
+  }
+
+  return entries
 }
 
 function adjustNamespaceHeaderCounts(
@@ -112,7 +179,7 @@ function adjustNamespaceHeaderCounts(
   let shownPart = ""
   if (commaSep && shownStr && shownWord) {
     const nextShown = Math.max(0, Number.parseInt(shownStr, 10) - removedCount)
-    shownPart = `${commaSep}${nextShown}${shownWord}`
+    shownPart = `${commaSep}${nextShown === 0 ? "none" : nextShown}${shownWord}`
   }
   return {
     line: `${prefix}${nextTotal}${nextToolWord}${shownPart}${suffix}`,
@@ -170,9 +237,27 @@ export function filterCodeModeCatalog(
     if (ns) {
       totalNamespacesSeen++
       const children: string[] = []
+      const scan: SignatureScanState = { depth: 0, inBlockComment: false }
       i++
-      while (i < lines.length && isIndentedChildLine(lines[i])) {
-        children.push(lines[i])
+      while (i < lines.length) {
+        const candidate = lines[i]
+        if (MARKDOWN_HEADING_RE.test(candidate)) break
+        if (parseNamespaceHeader(candidate, inToolsSection, hasToolsHeading)) break
+        if (candidate.trim() === "") {
+          if (scan.depth === 0 && !scan.inBlockComment) break
+          children.push(candidate)
+          i++
+          continue
+        }
+        const belongs =
+          isIndentedChildLine(candidate) ||
+          (children.length > 0 &&
+            (scan.depth > 0 ||
+              scan.inBlockComment ||
+              UNINDENTED_SIGNATURE_CLOSER_RE.test(candidate)))
+        if (!belongs) break
+        children.push(candidate)
+        advanceSignatureScan(candidate, scan)
         i++
       }
 
@@ -181,24 +266,16 @@ export function filterCodeModeCatalog(
       }
 
       if (stripSessionMove && ns.normalizedName === "opencode") {
+        const entries = splitNamespaceToolEntries(children)
         const keptChildren: string[] = []
         let strippedTools = 0
-        let skippingContinuationIndent: number | undefined
 
-        for (const child of children) {
-          const indent = leadingIndent(child)
-          if (skippingContinuationIndent !== undefined) {
-            if (indent > skippingContinuationIndent) {
-              continue
-            }
-            skippingContinuationIndent = undefined
-          }
-          if (SESSION_MOVE_LINE_RE.test(child)) {
+        for (const entry of entries) {
+          if (entry.length > 0 && SESSION_MOVE_LINE_RE.test(entry[0])) {
             strippedTools++
-            skippingContinuationIndent = indent
             continue
           }
-          keptChildren.push(child)
+          keptChildren.push(...entry)
         }
 
         if (strippedTools > 0) {
@@ -222,7 +299,13 @@ export function filterCodeModeCatalog(
     }
 
     if (stripSessionMove && STANDALONE_SESSION_MOVE_RE.test(line)) {
+      const scan: SignatureScanState = { depth: 0, inBlockComment: false }
+      advanceSignatureScan(line, scan)
       i++
+      while (i < lines.length && (scan.depth > 0 || scan.inBlockComment)) {
+        advanceSignatureScan(lines[i], scan)
+        i++
+      }
       continue
     }
 

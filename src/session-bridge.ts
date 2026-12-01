@@ -2421,6 +2421,46 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  private async prepareAcpSessionLaunch(
+    s: BridgeSession,
+    proc: AcpProcess,
+    opts?: { readonly swallowRelayStartError?: boolean },
+  ): Promise<{
+    readonly mcpServers: AcpMcpServer[]
+    readonly systemPromptAppend: string | undefined
+    readonly appliedSignature: string
+  }> {
+    s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
+    const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
+    this.ensureFreshDescriptors(s, resolvedMcps)
+    const mountOc = this.shouldMountOcRelay(s)
+    const needHttpProxy = this.hasActiveHttpPassthrough(resolvedMcps)
+    if ((mountOc || needHttpProxy) && !this.mcpRelay.isStarted()) {
+      if (opts?.swallowRelayStartError) {
+        try {
+          await this.mcpRelay.start()
+        } catch {}
+      } else {
+        await this.mcpRelay.start()
+      }
+    }
+    let relayUrl = ""
+    if (mountOc) {
+      try {
+        relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+      } catch {}
+    }
+    const mcpServers = this.buildMcpServersForSession(
+      s.cwd,
+      mountOc,
+      relayUrl,
+      resolvedMcps,
+    )
+    const systemPromptAppend = this.systemPromptAppendForSession(s, proc)
+    const appliedSignature = this.acpToolsSignatureForSession(s)
+    return { mcpServers, systemPromptAppend, appliedSignature }
+  }
+
   private async ensureAcpSession(
     s: BridgeSession,
     opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
@@ -2463,43 +2503,55 @@ export class SessionBridgeManager {
         ) {
           const proc = s.proc
           const staleId = s.acpSessionId
-          s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
-          const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
-          this.ensureFreshDescriptors(s, resolvedMcps)
-          const mountOc = this.shouldMountOcRelay(s)
-          const needHttpProxy = this.hasActiveHttpPassthrough(resolvedMcps)
-          try {
-            if (mountOc || needHttpProxy) {
-              await this.mcpRelay.start()
-            }
-          } catch {}
-          let relayUrl = ""
-          try {
-            relayUrl = mountOc ? this.mcpRelay.urlForSession(s.sessionID) : ""
-          } catch {}
-          const mcpServers = this.buildMcpServersForSession(
-            s.cwd,
-            mountOc,
-            relayUrl,
-            resolvedMcps,
-          )
-          const systemPromptAppend = this.systemPromptAppendForSession(s, proc)
+          let launch = await this.prepareAcpSessionLaunch(s, proc, {
+            swallowRelayStartError: true,
+          })
+          let appliedSignature = launch.appliedSignature
           try {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
             this.releaseSessionLease(staleId, s)
-            const res = await proc.newSession({
+            let res = await proc.newSession({
               cwd: s.cwd,
-              mcpServers,
-              ...(systemPromptAppend ? { systemPromptAppend } : {}),
+              mcpServers: launch.mcpServers,
+              ...(launch.systemPromptAppend
+                ? { systemPromptAppend: launch.systemPromptAppend }
+                : {}),
             })
             this.capturePlanTier(res)
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+            // If a remote HTTP MCP proxy changed auth state (e.g. 401 OAuth
+            // required) while `agy acp` initialized `mcpServers` during
+            // `session/new`, re-create this brand-new (0-turn) session once on
+            // the same proc so Turn 1 receives the restored Code Mode catalog
+            // and `oc` relay tools immediately.
+            if (
+              !this.disposed &&
+              !proc.isClosed &&
+              s.contextSnapshot &&
+              this.acpToolsSignatureForSession(s) !== appliedSignature
+            ) {
+              const staleNewId = String(res.sessionId)
+              await proc.closeSession(staleNewId).catch(() => {})
+              launch = await this.prepareAcpSessionLaunch(s, proc, {
+                swallowRelayStartError: true,
+              })
+              appliedSignature = launch.appliedSignature
+              res = await proc.newSession({
+                cwd: s.cwd,
+                mcpServers: launch.mcpServers,
+                ...(launch.systemPromptAppend
+                  ? { systemPromptAppend: launch.systemPromptAppend }
+                  : {}),
+              })
+              this.capturePlanTier(res)
+              if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+            }
             s.acpSessionId = String(res.sessionId)
             this.sessionLease.tryAcquire(s.acpSessionId, s.sessionID)
             s.pendingPreambleSessionId = s.acpSessionId
-            s.acpToolsSignature = this.acpToolsSignatureForSession(s)
+            s.acpToolsSignature = appliedSignature
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
@@ -2567,14 +2619,10 @@ export class SessionBridgeManager {
       if (this.disposed) throw new PluginDisposedError()
       const preResolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
       this.ensureFreshDescriptors(s, preResolvedMcps)
-      let relayUrl = ""
       const preMountOc = this.shouldMountOcRelay(s)
       if (preMountOc || this.hasActiveHttpPassthrough(preResolvedMcps)) {
         await this.mcpRelay.start()
         if (this.disposed) throw new PluginDisposedError()
-        if (preMountOc) {
-          relayUrl = this.mcpRelay.urlForSession(s.sessionID)
-        }
       }
       if (this.disposed) throw new PluginDisposedError()
       const extraDirs = await this.resolveSessionExtraDirs(s.cwd)
@@ -2647,25 +2695,10 @@ export class SessionBridgeManager {
         // Code Mode by default (or Pure ACP when host/OpenChamber custom tools
         // are present): attaches the single 'oc' MCP relay when needed, plus any
         // direct passthrough MCP servers selected by the active mode.
-        s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
-        const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
-        this.ensureFreshDescriptors(s, resolvedMcps)
-        const mountOc = this.shouldMountOcRelay(s)
-        const needHttpProxy = this.hasActiveHttpPassthrough(resolvedMcps)
-        if ((mountOc && !relayUrl) || (needHttpProxy && !this.mcpRelay.isStarted())) {
-          await this.mcpRelay.start()
-          if (this.disposed) throw new PluginDisposedError()
-        }
-        if (mountOc && !relayUrl) {
-          relayUrl = this.mcpRelay.urlForSession(s.sessionID)
-        }
-        const mcpServers = this.buildMcpServersForSession(
-          s.cwd,
-          mountOc,
-          relayUrl,
-          resolvedMcps,
-        )
-        const systemPromptAppend = this.systemPromptAppendForSession(s, proc)
+        let launch = await this.prepareAcpSessionLaunch(s, proc)
+        if (this.disposed) throw new PluginDisposedError()
+        throwIfStale()
+        let appliedSignature = launch.appliedSignature
 
         const storedId = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
@@ -2685,8 +2718,10 @@ export class SessionBridgeManager {
               res = await proc.resumeSession({
                 sessionId: storedId,
                 cwd: s.cwd,
-                mcpServers,
-                ...(systemPromptAppend ? { systemPromptAppend } : {}),
+                mcpServers: launch.mcpServers,
+                ...(launch.systemPromptAppend
+                  ? { systemPromptAppend: launch.systemPromptAppend }
+                  : {}),
               })
               this.capturePlanTier(res)
             } catch {
@@ -2703,16 +2738,60 @@ export class SessionBridgeManager {
         if (this.disposed) throw new PluginDisposedError()
         if (!res?.sessionId) {
           freshSession = true
+          if (this.acpToolsSignatureForSession(s) !== appliedSignature) {
+            launch = await this.prepareAcpSessionLaunch(s, proc)
+            if (this.disposed) throw new PluginDisposedError()
+            throwIfStale()
+            appliedSignature = launch.appliedSignature
+          }
           res = await proc.newSession({
             cwd: s.cwd,
-            mcpServers,
-            ...(systemPromptAppend ? { systemPromptAppend } : {}),
+            mcpServers: launch.mcpServers,
+            ...(launch.systemPromptAppend
+              ? { systemPromptAppend: launch.systemPromptAppend }
+              : {}),
           })
           this.capturePlanTier(res)
           if (res?.sessionId) {
             const newId = String(res.sessionId)
             this.sessionLease.tryAcquire(newId, s.sessionID)
             leasedAcpSessionId = newId
+          }
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+          // If a remote HTTP MCP proxy tripped 401 (OAuth required) while `agy`
+          // connected `mcpServers` during `session/new`, immediately re-create
+          // this brand-new (0-turn) session once on the same proc so Turn 1
+          // sees the restored Code Mode catalog and `oc` relay tools right away.
+          if (
+            res?.sessionId &&
+            !proc.isClosed &&
+            s.contextSnapshot &&
+            this.acpToolsSignatureForSession(s) !== appliedSignature
+          ) {
+            const staleNewId = String(res.sessionId)
+            await proc.closeSession(staleNewId).catch(() => {})
+            if (leasedAcpSessionId) {
+              this.sessionLease.release(leasedAcpSessionId)
+              leasedAcpSessionId = undefined
+            }
+            launch = await this.prepareAcpSessionLaunch(s, proc)
+            if (this.disposed) throw new PluginDisposedError()
+            throwIfStale()
+            appliedSignature = launch.appliedSignature
+            res = await proc.newSession({
+              cwd: s.cwd,
+              mcpServers: launch.mcpServers,
+              ...(launch.systemPromptAppend
+                ? { systemPromptAppend: launch.systemPromptAppend }
+                : {}),
+            })
+            this.capturePlanTier(res)
+            if (res?.sessionId) {
+              const retryId = String(res.sessionId)
+              this.sessionLease.tryAcquire(retryId, s.sessionID)
+              leasedAcpSessionId = retryId
+            }
           }
         } else if (String(res.sessionId) !== storedId) {
           const returnedId = String(res.sessionId)
@@ -2749,7 +2828,7 @@ export class SessionBridgeManager {
         }
         s.pendingPreambleSessionId =
           freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
-        s.acpToolsSignature = this.acpToolsSignatureForSession(s)
+        s.acpToolsSignature = appliedSignature
         s.lastError = leaseConflictWarning ?? null
         if (leaseConflictWarning) {
           s.pendingFreshHandoff = true

@@ -92,15 +92,20 @@ function makeMockCtx(dir = "/tmp/acp-codemode-test") {
 function makeFakeProc(opts?: {
   readonly supportsAppend?: boolean
   readonly onNewSession?: (params: any) => Promise<void> | void
+  readonly onResumeSession?: (params: any) => Promise<void> | void
 }) {
   let seq = 0
   const newSessionCalls: any[] = []
   const resumeSessionCalls: any[] = []
+  const closedSessionIds: string[] = []
+  const promptCalls: Array<{ readonly sessionId: string }> = []
   const supportsAppend = opts?.supportsAppend ?? true
   const proc: any = {
     isClosed: false,
     newSessionCalls,
     resumeSessionCalls,
+    closedSessionIds,
+    promptCalls,
     agentCapabilities: supportsAppend
       ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
       : {},
@@ -116,12 +121,18 @@ function makeFakeProc(opts?: {
     },
     resumeSession: async (params: any) => {
       resumeSessionCalls.push(params)
+      await opts?.onResumeSession?.(params)
       return { sessionId: params.sessionId }
     },
-    closeSession: async () => {},
+    closeSession: async (sessionId: string) => {
+      closedSessionIds.push(sessionId)
+    },
     setMode: async () => {},
     setModel: async () => {},
-    prompt: async () => ({ stopReason: "end_turn" }),
+    prompt: async (sessionId: string) => {
+      promptCalls.push({ sessionId })
+      return { stopReason: "end_turn" }
+    },
     notifyCancel: () => {},
     dispose: async () => {
       proc.isClosed = true
@@ -946,6 +957,365 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
       expect(byName.get("openchamber_preview")?._meta).toBeUndefined()
     } finally {
       await relay.stop()
+    }
+  })
+
+  test("filterCodeModeCatalog cleanly strips multi-line signatures with column-0 closers and full opencode.session_move blocks", () => {
+    const multilineRawCatalog = [
+      "# Code Mode",
+      "",
+      "- search(query: string | {",
+      "  query?: string,",
+      "  /** @integer @minimum 0 */",
+      "  offset?: number,",
+      "}): {",
+      "  items: Array<{ path: string }>,",
+      "}",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- figma (50 tools, 1 shown) // Figma design tools",
+      "  - tools.figma.add_code_connect_map({",
+      "  /** Node ID (don't guess). */",
+      "  nodeId: string,",
+      "  fileKey: string,",
+      "}): Promise<unknown> // Map a Figma node to a code component.",
+      "- galileo-mcp (17 tools, 1 shown) // Observability",
+      "  - tools[\"galileo-mcp\"].get_alert_detail({",
+      "  alert_id?: string,",
+      "}): Promise<unknown> // Get alert detail.",
+      "- openchamber (1 tool, none shown) // OpenChamber sessions",
+      "- openchamber_notify (1 tool) // Notify outside chat",
+      "  - tools.openchamber_notify({",
+      "  /** notify.send: Requires title */",
+      "  action?: string,",
+      "  parameters?: {",
+      "    /**",
+      "     * Show it while focused (optional)",
+      "     */",
+      "    showWhenFocused?: boolean,",
+      "  },",
+      "}): Promise<string | null> // Notify the user outside the chat.",
+      "- opencode (7 tools, 3 shown) // Tools for managing OpenCode itself",
+      "  - tools.opencode.session_move({",
+      "  /** Omit to move the current session. @pattern ^ses */",
+      "  sessionID?: string,",
+      "  /** Destination directory. @minLength 1 */",
+      "  directory: string,",
+      "}): Promise<{",
+      "  /** @pattern ^ses */",
+      "  sessionID: string,",
+      "  directory: string,",
+      "}> // Move a session to another directory.",
+      "  - tools.opencode.worktree_list(): Promise<{",
+      "  worktrees: Array<{",
+      "      directory: string,",
+      "      strategy?: string,",
+      "    }>,",
+      "}> // List a repository's worktrees.",
+      "  - tools.opencode.worktree_remove({",
+      "  directory: string,",
+      "  force?: boolean,",
+      "}): Promise<{",
+      "  directory: string,",
+      "  removed: boolean,",
+      "}> // Remove a worktree.",
+      "",
+      "Trailing note outside namespace blocks.",
+    ].join("\n")
+
+    const filtered = filterCodeModeCatalog(multilineRawCatalog, {
+      excludedNamespaces: new Set(["figma", "galileo-mcp"]),
+    })
+
+    // Zero leaked column-0 closing lines from excluded namespaces
+    expect(filtered).not.toContain("figma")
+    expect(filtered).not.toContain("Map a Figma node")
+    expect(filtered).not.toContain("galileo-mcp")
+    expect(filtered).not.toContain("Get alert detail")
+
+    // Multi-line intro `- search(...)` preserved intact
+    expect(filtered).toContain("- search(query: string | {")
+    expect(filtered).toContain("items: Array<{ path: string }>,")
+
+    // Non-excluded multi-line namespaces preserved intact
+    expect(filtered).toContain("- openchamber (1 tool, none shown)")
+    expect(filtered).toContain("tools.openchamber_notify({")
+    expect(filtered).toContain("}): Promise<string | null> // Notify the user outside the chat.")
+
+    // Entire multi-line `opencode.session_move` block stripped with zero dangling body/return lines
+    expect(filtered).toContain("- opencode (6 tools, 2 shown)")
+    expect(filtered).not.toContain("session_move")
+    expect(filtered).not.toContain("Omit to move the current session")
+    expect(filtered).not.toContain("Destination directory")
+    expect(filtered).not.toContain("Move a session to another directory")
+    expect(filtered).not.toContain("@pattern ^ses")
+
+    // Sibling multi-line `opencode` tools preserved 100% intact
+    expect(filtered).toContain("  - tools.opencode.worktree_list(): Promise<{")
+    expect(filtered).toContain("}> // List a repository's worktrees.")
+    expect(filtered).toContain("  - tools.opencode.worktree_remove({")
+    expect(filtered).toContain("}> // Remove a worktree.")
+
+    // Trailing prose after blank line is not swallowed
+    expect(filtered).toContain("Trailing note outside namespace blocks.")
+
+    // When `opencode` had only `1 shown` and that shown tool was multi-line `session_move`,
+    // header becomes `(6 tools, none shown)` and the namespace remains discoverable via search()
+    const oneShownOnly = [
+      "## Code Mode tools (call only inside `execute`)",
+      "- opencode (7 tools, 1 shown) // OpenCode tools",
+      "  - tools.opencode.session_move({",
+      "  directory: string,",
+      "}): Promise<{",
+      "  directory: string,",
+      "}> // Move a session.",
+    ].join("\n")
+    const filteredOneShown = filterCodeModeCatalog(oneShownOnly, {
+      excludedNamespaces: new Set(),
+    })
+    expect(filteredOneShown).toContain("- opencode (6 tools, none shown)")
+    expect(filteredOneShown).not.toContain("session_move")
+    expect(filteredOneShown).not.toContain("directory: string")
+    expect(filteredOneShown).not.toContain("Move a session")
+  })
+
+  test("heals Turn 1 immediately on the same proc when a direct HTTP MCP proxy trips 401 during session/new", async () => {
+    const upstream = await startTestServer((req, res) => {
+      req.resume()
+      res.writeHead(401, {
+        "content-type": "application/json",
+        "www-authenticate": 'Bearer resource_metadata="https://mcp.figma.com/.well-known/oauth"',
+      })
+      res.end(JSON.stringify({ error: "unauthorized" }))
+    })
+
+    const { ctx } = makeMockCtx()
+    const procs: any[] = []
+    const probeHttpMcps = async (params: any) => {
+      for (const srv of params.mcpServers ?? []) {
+        if (srv.type === "http" && srv.name !== "oc") {
+          await fetch(srv.url, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...Object.fromEntries((srv.headers ?? []).map((h: any) => [h.name, h.value])),
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+          })
+        }
+      }
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-codemode-test", undefined, {
+      pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({
+          supportsAppend: true,
+          onNewSession: probeHttpMcps,
+        })
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["figma", { type: "remote", url: `${upstream.url}/mcp` }],
+      ])
+
+      const sid = "ses-turn1-401-heal"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: {
+          execute: { description: "Run JS", input: { type: "object" } },
+          subagent: { description: "Spawn subagent", input: { type: "object" } },
+        },
+        codeModeCatalog: SAMPLE_RAW_CATALOG,
+      })
+
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const runTurn = async (text: string) =>
+        readAllParts(
+          (
+            await lm.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text }] }],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+
+      // Turn 1: initial session/new excludes figma -> agy hits /proxy/figma -> 401 ->
+      // bridge immediately closes acp-ses-1 and creates acp-ses-2 on the SAME proc with figma restored!
+      await runTurn("Turn 1")
+      expect(procs).toHaveLength(1)
+      expect(procs[0].newSessionCalls).toHaveLength(2)
+      expect(procs[0].closedSessionIds).toEqual(["acp-ses-1"])
+      expect(String(procs[0].newSessionCalls[0].systemPromptAppend ?? "")).not.toContain("- figma (")
+      expect(String(procs[0].newSessionCalls[1].systemPromptAppend ?? "")).toContain(
+        "- figma (50 tools, 2 shown)",
+      )
+      expect(procs[0].promptCalls).toEqual([{ sessionId: "acp-ses-2" }])
+
+      // Turn 2: reuses acp-ses-2 cleanly with NO extra session/new!
+      await runTurn("Turn 2")
+      expect(procs[0].newSessionCalls).toHaveLength(2)
+      expect(procs[0].promptCalls).toEqual([
+        { sessionId: "acp-ses-2" },
+        { sessionId: "acp-ses-2" },
+      ])
+    } finally {
+      await bridge.disposeAll()
+      await upstream.close()
+    }
+  })
+
+  test("in-place refresh heals Turn 1 on 401, and resumeSession records pre-401 appliedSignature so drift is never lost", async () => {
+    const upstream = await startTestServer((req, res) => {
+      req.resume()
+      res.writeHead(401, { "content-type": "application/json" })
+      res.end(JSON.stringify({ error: "unauthorized" }))
+    })
+
+    const { ctx, store } = makeMockCtx()
+    const procs: any[] = []
+    let probeEnabled = false
+    const probeHttpMcps = async (params: any) => {
+      if (!probeEnabled) return
+      for (const srv of params.mcpServers ?? []) {
+        if (srv.type === "http" && srv.name !== "oc") {
+          await fetch(srv.url, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              ...Object.fromEntries((srv.headers ?? []).map((h: any) => [h.name, h.value])),
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+          })
+        }
+      }
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-codemode-test", undefined, {
+      pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({
+          supportsAppend: true,
+          onNewSession: probeHttpMcps,
+          onResumeSession: probeHttpMcps,
+        })
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["figma", { type: "remote", url: `${upstream.url}/mcp` }],
+      ])
+
+      // 1. Pre-warmed session -> Turn 1 enters in-place refresh -> 401 during refresh heals immediately!
+      const sidWarm = "ses-warm-401-heal"
+      await bridge.warmSession(sidWarm)
+      await new Promise((r) => setTimeout(r, 30))
+      expect(procs).toHaveLength(1)
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+
+      probeEnabled = true
+      bridge.updateContextSnapshot(sidWarm, {
+        systemText: "",
+        agent: "build",
+        tools: {
+          execute: { description: "Run JS", input: { type: "object" } },
+          subagent: { description: "Spawn subagent", input: { type: "object" } },
+        },
+        codeModeCatalog: SAMPLE_RAW_CATALOG,
+      })
+
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1 after warm" }] }],
+            headers: { "x-opencode-session-id": sidWarm },
+          } as any)
+        ).stream,
+      )
+      // 1 warm + 1 initial refresh (excluded figma, tripped 401) + 1 immediate heal (includes figma)
+      expect(procs[0].newSessionCalls).toHaveLength(3)
+      expect(String(procs[0].newSessionCalls[1].systemPromptAppend ?? "")).not.toContain("- figma (")
+      expect(String(procs[0].newSessionCalls[2].systemPromptAppend ?? "")).toContain(
+        "- figma (50 tools, 2 shown)",
+      )
+      expect(procs[0].promptCalls).toEqual([{ sessionId: "acp-ses-3" }])
+
+      // 2. Resumed session where 401 trips during resumeSession: preserves resumed trajectory on Turn 1,
+      //    and stamps pre-401 appliedSignature so Turn 2 detects the drift and refreshes with figma!
+      const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-codemode-test", undefined, {
+        pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}),
+        discoverAgyMcps: () => [],
+        createProc: () => {
+          const p = makeFakeProc({
+            supportsAppend: true,
+            onNewSession: probeHttpMcps,
+            onResumeSession: probeHttpMcps,
+          })
+          procs.push(p)
+          return p
+        },
+      })
+      try {
+        bridge2.updateAvailableMcpServers([
+          ["figma", { type: "remote", url: `${upstream.url}/mcp` }],
+        ])
+        const sidResume = "ses-resume-401-drift"
+        store.set(`antigravity-acp:session:${sidResume}`, "acp-persisted-9")
+        bridge2.updateContextSnapshot(sidResume, {
+          systemText: "",
+          agent: "build",
+          tools: {
+            execute: { description: "Run JS", input: { type: "object" } },
+            subagent: { description: "Spawn subagent", input: { type: "object" } },
+          },
+          codeModeCatalog: SAMPLE_RAW_CATALOG,
+        })
+
+        const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+        await readAllParts(
+          (
+            await lm2.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "Resumed Turn 1" }] }],
+              headers: { "x-opencode-session-id": sidResume },
+            } as any)
+          ).stream,
+        )
+        const proc2 = procs[1]
+        expect(proc2.resumeSessionCalls).toHaveLength(1)
+        expect(proc2.newSessionCalls).toHaveLength(0)
+        expect(proc2.promptCalls).toEqual([{ sessionId: "acp-persisted-9" }])
+
+        // Turn 2 detects pre-401 appliedSignature != post-401 live signature and refreshes cleanly!
+        await readAllParts(
+          (
+            await lm2.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "Turn 2" }] }],
+              headers: { "x-opencode-session-id": sidResume },
+            } as any)
+          ).stream,
+        )
+        expect(proc2.newSessionCalls).toHaveLength(1)
+        expect(String(proc2.newSessionCalls[0].systemPromptAppend ?? "")).toContain(
+          "- figma (50 tools, 2 shown)",
+        )
+      } finally {
+        await bridge2.disposeAll()
+      }
+    } finally {
+      await bridge.disposeAll()
+      await upstream.close()
     }
   })
 })
