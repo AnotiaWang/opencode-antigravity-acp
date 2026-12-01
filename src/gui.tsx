@@ -212,6 +212,10 @@ const css = `
   gap: 5px;
 }
 
+.agy-seg-btn[data-mode="turbo"] {
+  grid-column: 1 / -1;
+}
+
 .agy-seg-btn {
   display: inline-flex;
   align-items: center;
@@ -809,6 +813,7 @@ export default Plugin.define({
                     <button
                       type="button"
                       class="agy-seg-btn"
+                      data-mode={opt.id}
                       aria-pressed={selected()}
                       aria-describedby={modeHintId}
                       disabled={modeSaving() !== null}

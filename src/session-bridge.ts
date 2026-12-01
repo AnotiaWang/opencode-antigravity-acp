@@ -440,6 +440,7 @@ export class SessionBridgeManager {
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
+  private procTurboFlag = new WeakMap<AcpProcess, boolean>()
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
   /**
@@ -843,7 +844,7 @@ export class SessionBridgeManager {
     if (had !== enabled) {
       await this.persistPassthroughMcps()
       const s = this.sessions.get(sessionID)
-      if (s && (s.proc || s.acpSessionId)) {
+      if (s && (s.proc || s.startLock || s.acpSessionId)) {
         await this.softResetForHandoff(sessionID)
         s.pendingFreshHandoff = true
       }
@@ -860,7 +861,7 @@ export class SessionBridgeManager {
       this.passthroughMcpNames.clear()
       await this.persistPassthroughMcps()
       const s = this.sessions.get(sessionID)
-      if (s && (s.proc || s.acpSessionId)) {
+      if (s && (s.proc || s.startLock || s.acpSessionId)) {
         await this.softResetForHandoff(sessionID)
         s.pendingFreshHandoff = true
       }
@@ -1013,6 +1014,7 @@ export class SessionBridgeManager {
           }
         },
       })
+      this.procTurboFlag.set(proc, dangerouslySkipPermissions)
       this.activeProcs.add(proc)
       try {
         await proc.initialize()
@@ -1131,14 +1133,17 @@ export class SessionBridgeManager {
     const s = this.getOrCreateSession(sessionID)
     const prevTurbo = s.mode === "turbo"
     const nextTurbo = mode === "turbo"
+    const liveProcTurbo = s.proc && !s.proc.isClosed ? this.procTurboFlag.get(s.proc) : undefined
+    const needsRespawn =
+      (liveProcTurbo !== undefined && liveProcTurbo !== nextTurbo) ||
+      (prevTurbo !== nextTurbo && Boolean(s.proc || s.startLock || s.acpSessionId))
     s.mode = mode
-    if (prevTurbo !== nextTurbo) {
+    if (needsRespawn) {
       // `--dangerously-skip-permissions` is a process-level launch flag on
-      // `agy acp`, so crossing into/out of Turbo respawns cleanly with handoff.
-      if (s.proc || s.startLock || s.acpSessionId) {
-        await this.resetSession(sessionID)
-        s.pendingFreshHandoff = true
-      }
+      // `agy acp`, so crossing into/out of Turbo (even after a mid-session
+      // `current_mode_update` such as "plan") respawns cleanly with handoff.
+      await this.resetSession(sessionID)
+      s.pendingFreshHandoff = true
       this.notifyChanged(sessionID)
       return this.getState(sessionID)
     }
@@ -1742,6 +1747,7 @@ export class SessionBridgeManager {
             this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
           },
         })
+        this.procTurboFlag.set(proc, startTurbo)
       }
       this.activeProcs.add(proc)
 

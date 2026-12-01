@@ -449,6 +449,58 @@ describe("Turbo mode, sandbox, --add-dir, and current_mode_update", () => {
       await bridge.disposeAll()
     }
   })
+
+  test("leaving turbo after current_mode_update('plan') still respawns without --dangerously-skip-permissions", async () => {
+    const callbacks: Array<(sid: string, update: AcpSessionUpdate) => void> = []
+    const spawnOpts: AcpProcessOptions[] = []
+    const procs: any[] = []
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig({ turbo: true }, {}),
+      createProc: (opts) => {
+        spawnOpts.push(opts)
+        callbacks.push(opts.onUpdate!)
+        const p = makeFakeProc()
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": "ses-turbo-plan-exit" }
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers,
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(spawnOpts[0].dangerouslySkipPermissions).toBe(true)
+
+      // agy switches to plan mode mid-session while still running the turbo proc.
+      callbacks[0]("acp-sess-1", { sessionUpdate: "current_mode_update", currentModeId: "plan" })
+      expect(bridge.getState("ses-turbo-plan-exit").mode).toBe("plan")
+
+      // User explicitly switches to Ask (default): must dispose turbo proc and respawn safely.
+      await bridge.setMode("ses-turbo-plan-exit", "default")
+      expect(procs[0].disposed).toBe(true)
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers,
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 2" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(spawnOpts).toHaveLength(2)
+      expect(spawnOpts[1].dangerouslySkipPermissions).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })
 
 describe("Custom MCP passthrough and lifecycle hooks", () => {
