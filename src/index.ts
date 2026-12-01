@@ -1,12 +1,15 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
+import { parseAcpMode } from "./config.js"
 import {
   ACP_PROVIDER_ID,
+  buildLocalCompactionSummary,
+  isNonRetryableAcpError,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
-import { AcpRpc } from "./rpc.js"
+import { AcpRpc, type AcpMode } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
@@ -57,6 +60,37 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
   return undefined
 }
 
+function parseCommandArgs(commandName: string, rawText: string | undefined): string[] {
+  const trimmed = (rawText ?? "").trim()
+  if (!trimmed) return []
+  const escaped = commandName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const withoutPrefix = trimmed.replace(new RegExp(`^\\/?${escaped}\\b`, "i"), "").trim()
+  return withoutPrefix ? withoutPrefix.split(/\s+/).filter(Boolean) : []
+}
+
+function formatMcpStatusNotice(state: ReturnType<SessionBridgeManager["getState"]>): string {
+  const lines = [
+    `Antigravity ACP direct MCP passthrough (Code Mode: ${state.codeModeEnabled ? "on" : "off"}):`,
+  ]
+  if (state.availableMcpServers.length === 0) {
+    lines.push("- No OpenCode MCP servers detected.")
+  } else {
+    for (const srv of state.availableMcpServers) {
+      const flag = srv.disabled
+        ? "disabled in OpenCode"
+        : srv.enabled
+          ? "DIRECT ON"
+          : "off (via Code Mode)"
+      lines.push(`- ${srv.name} (${srv.type}): ${flag}`)
+    }
+  }
+  lines.push(
+    "Note: agy acp enforces a shared ~20k-token eager schema budget across direct MCP servers (excess tools are dropped). Only enable high-frequency servers directly.",
+    "Usage: /agy-mcp [on <name> | off <name> | toggle <name> | clear]",
+  )
+  return lines.join("\n")
+}
+
 export default Plugin.define({
   id: ACP_PROVIDER_ID,
   effect: (ctx) =>
@@ -70,7 +104,16 @@ export default Plugin.define({
 
       yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
 
+      yield* Effect.promise(() => bridge.loadPersistedPassthroughMcps())
       const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
+
+      // Read-only observer of OpenCode's configured MCP servers so users can
+      // selectively enable direct MCP passthrough to `agy acp`.
+      if (ctx.mcp?.transform) {
+        yield* ctx.mcp.transform((editor) => {
+          bridge.updateAvailableMcpServers(editor.list() as any)
+        })
+      }
 
       yield* ctx.provider.transform((editor) => {
         if (editor.get(ACP_PROVIDER_ID as any)) {
@@ -164,6 +207,165 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
+      // Keep outer OpenCode compaction local: agy acp manages its own native
+      // context window and should not receive synthetic summary turns.
+      yield* ctx.session.hook(
+        "compaction",
+        (input) =>
+          Effect.sync(() => {
+            if (input.result) return
+            input.result = {
+              summary: buildLocalCompactionSummary(input.messages as any[]),
+            }
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      // Prevent outer OpenCode retry loops on quota/rate-limit/auth/missing-binary errors.
+      yield* ctx.session.hook(
+        "retry",
+        (input) =>
+          Effect.sync(() => {
+            const modelId = String(input.model.id)
+            if (
+              bridge.isCircuitOpenForModel(modelId) ||
+              isNonRetryableAcpError(input.error)
+            ) {
+              input.decision = { retry: false }
+            }
+          }),
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
+      // Ensure forked sessions start a fresh ACP thread with a clean plain-text handoff.
+      yield* ctx.session.hook("fork", (input) =>
+        Effect.sync(() => {
+          bridge.handleSessionFork(String(input.sessionID))
+        }),
+      )
+
+      const postNotice = (sessionID: any, text: string) =>
+        ctx.session
+          .synthetic({ sessionID, text, resume: false })
+          .pipe(Effect.catch(() => Effect.void))
+
+      // Cross-client slash commands (work in OpenChamber, OpenCode TUI, and OpenCode Desktop).
+      if (ctx.command?.transform) {
+        yield* ctx.command.transform((editor) => {
+          editor.add({
+            name: "agy-mode",
+            description: "Show or set Antigravity ACP mode (turbo, auto, accept-edits, ask, plan)",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const args = parseCommandArgs("agy-mode", input.prompt?.text)
+                if (args.length === 0) {
+                  const st = bridge.getState(input.sessionID)
+                  yield* postNotice(
+                    input.sessionID,
+                    `Antigravity ACP mode: ${st.mode} (sandbox: ${st.sandboxEnabled ? "on" : "off"}, Code Mode: ${st.codeModeEnabled ? "on" : "off"}).\nUsage: /agy-mode <turbo|auto|accept-edits|ask|plan>`,
+                  )
+                  return
+                }
+                const parsed = parseAcpMode(args[0])
+                if (!parsed) {
+                  yield* postNotice(
+                    input.sessionID,
+                    `Unknown Antigravity mode "${args[0]}". Valid modes: turbo, auto, accept-edits, ask, plan.`,
+                  )
+                  return
+                }
+                const next = yield* Effect.promise(() => bridge.setMode(input.sessionID, parsed))
+                yield* postNotice(
+                  input.sessionID,
+                  `Antigravity ACP mode set to "${next.mode}"${next.mode === "turbo" ? " (--dangerously-skip-permissions, auto-sandbox bypassed)" : ""}.`,
+                )
+              }),
+          })
+
+          editor.add({
+            name: "agy-codemode",
+            description: "Show or toggle Antigravity ACP Code Mode (on / off)",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const args = parseCommandArgs("agy-codemode", input.prompt?.text)
+                if (args.length === 0) {
+                  const st = bridge.getState(input.sessionID)
+                  yield* postNotice(
+                    input.sessionID,
+                    `Antigravity ACP Code Mode is currently ${st.codeModeEnabled ? "ON (+ Code Mode)" : "OFF (Pure ACP)"}.\nUsage: /agy-codemode <on|off>`,
+                  )
+                  return
+                }
+                const flag = args[0].toLowerCase()
+                if (flag !== "on" && flag !== "off" && flag !== "true" && flag !== "false") {
+                  yield* postNotice(
+                    input.sessionID,
+                    `Invalid argument "${args[0]}". Usage: /agy-codemode <on|off>`,
+                  )
+                  return
+                }
+                const enabled = flag === "on" || flag === "true"
+                const next = yield* Effect.promise(() =>
+                  bridge.setCodeMode(input.sessionID, enabled),
+                )
+                yield* postNotice(
+                  input.sessionID,
+                  `Antigravity ACP switched to ${next.codeModeEnabled ? "+ Code Mode" : "Pure ACP"} (reconnects cleanly on next turn).`,
+                )
+              }),
+          })
+
+          editor.add({
+            name: "agy-mcp",
+            description: "Inspect or toggle direct OpenCode MCP passthrough to agy acp",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const args = parseCommandArgs("agy-mcp", input.prompt?.text)
+                if (args.length === 0 || args[0].toLowerCase() === "list") {
+                  const st = bridge.getState(input.sessionID)
+                  yield* postNotice(input.sessionID, formatMcpStatusNotice(st))
+                  return
+                }
+                const action = args[0].toLowerCase()
+                if (action === "clear") {
+                  const next = yield* Effect.promise(() =>
+                    bridge.clearPassthroughMcps(input.sessionID),
+                  )
+                  yield* postNotice(
+                    input.sessionID,
+                    `Cleared all direct MCP passthrough servers.\n${formatMcpStatusNotice(next)}`,
+                  )
+                  return
+                }
+                const serverName = args[1]
+                if ((action === "on" || action === "off" || action === "toggle") && serverName) {
+                  const cur = bridge.getState(input.sessionID)
+                  const enabled =
+                    action === "toggle"
+                      ? !cur.passthroughMcpServers.includes(serverName)
+                      : action === "on"
+                  const next = yield* Effect.promise(() =>
+                    bridge.setPassthroughMcp(input.sessionID, serverName, enabled),
+                  )
+                  const known = next.availableMcpServers.some((s) => s.name === serverName)
+                  const note = known
+                    ? ""
+                    : ` (warning: "${serverName}" is not currently in OpenCode's MCP list)`
+                  yield* postNotice(
+                    input.sessionID,
+                    `Direct MCP passthrough for "${serverName}": ${enabled ? "ON" : "OFF"}${note}.\n${formatMcpStatusNotice(next)}`,
+                  )
+                  return
+                }
+                yield* postNotice(
+                  input.sessionID,
+                  "Usage: /agy-mcp [list | on <name> | off <name> | toggle <name> | clear]",
+                )
+              }),
+          })
+        })
+      }
+
       yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
           const { sessionID } = input as { sessionID: string }
@@ -172,7 +374,7 @@ export default Plugin.define({
         setMode: (input) => {
           const { sessionID, mode } = input as {
             sessionID: string
-            mode: "auto" | "accept-edits" | "default" | "plan"
+            mode: AcpMode
           }
           return Effect.promise(() => bridge.setMode(sessionID, mode))
         },
@@ -182,6 +384,14 @@ export default Plugin.define({
             codeModeEnabled: boolean
           }
           return Effect.promise(() => bridge.setCodeMode(sessionID, codeModeEnabled))
+        },
+        setPassthroughMcp: (input) => {
+          const { sessionID, serverName, enabled } = input as {
+            sessionID: string
+            serverName: string
+            enabled: boolean
+          }
+          return Effect.promise(() => bridge.setPassthroughMcp(sessionID, serverName, enabled))
         },
         resetSession: (input) => {
           const { sessionID } = input as { sessionID: string }

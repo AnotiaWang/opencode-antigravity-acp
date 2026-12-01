@@ -24,6 +24,7 @@ const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
 
 const MODE_LABELS: Record<AcpMode, string> = {
+  turbo: "Turbo",
   auto: "Auto",
   "accept-edits": "Accept edits",
   default: "Ask",
@@ -35,6 +36,11 @@ const MODE_OPTIONS: ReadonlyArray<{
   readonly label: string
   readonly detail: string
 }> = [
+  {
+    id: "turbo",
+    label: "Turbo",
+    detail: "Runs with --dangerously-skip-permissions and bypasses Auto's terminal sandbox.",
+  },
   { id: "auto", label: "Auto", detail: "Approves edits and shell commands automatically." },
   {
     id: "accept-edits",
@@ -206,6 +212,10 @@ const css = `
   gap: 5px;
 }
 
+.agy-seg-btn[data-mode="turbo"] {
+  grid-column: 1 / -1;
+}
+
 .agy-seg-btn {
   display: inline-flex;
   align-items: center;
@@ -302,6 +312,58 @@ const css = `
   color: var(--v2-text-text-muted, #9a9a9a);
 }
 
+.agy-mcp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.agy-mcp-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-block-size: 28px;
+  padding: 4px 8px;
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+  border-radius: 6px;
+  background: var(--v2-background-bg-base, #161616);
+  color: var(--v2-text-text-muted, #aeaeae);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+.agy-mcp-btn:hover:not(:disabled) {
+  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
+  color: var(--v2-text-text-base, #fafafa);
+}
+.agy-mcp-btn[aria-pressed="true"] {
+  background: var(--v2-background-bg-layer-02, #2e2e2e);
+  color: var(--v2-text-text-base, #fafafa);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+.agy-mcp-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.agy-mcp-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agy-mcp-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--v2-text-text-faint, #888888);
+}
+
 .agy-actions {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -332,6 +394,14 @@ interface AcpRpcClient {
     input: {
       readonly sessionID: string
       readonly codeModeEnabled: boolean
+    },
+    options?: RpcCallOptions,
+  ): Promise<AcpSessionState>
+  setPassthroughMcp(
+    input: {
+      readonly sessionID: string
+      readonly serverName: string
+      readonly enabled: boolean
     },
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
@@ -520,6 +590,7 @@ export default Plugin.define({
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<AcpMode | null>(null)
       const [codeModeSaving, setCodeModeSaving] = createSignal(false)
+      const [mcpSaving, setMcpSaving] = createSignal<string | null>(null)
       const [reloading, setReloading] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
       const [now, setNow] = createSignal(Date.now())
@@ -550,7 +621,9 @@ export default Plugin.define({
 
       const activeMode = (): AcpMode => state()?.mode ?? "auto"
       const codeModeEnabled = () => state()?.codeModeEnabled ?? true
-      const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[0]
+      const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[1]
+      const availableMcps = () => state()?.availableMcpServers ?? []
+      const directMcpCount = () => state()?.passthroughMcpServers?.length ?? 0
 
       const cooldownSeconds = () => {
         const until = state()?.cooldownUntil
@@ -648,6 +721,26 @@ export default Plugin.define({
         }
       }
 
+      const togglePassthroughMcp = async (serverName: string, nextEnabled: boolean) => {
+        if (mcpSaving() !== null) return
+        const sid = sessionID()
+        const dir = directory()
+        setActionError(null)
+        setMcpSaving(serverName)
+        const gen = nextGen(sid)
+        try {
+          const next = await getRpc().setPassthroughMcp(
+            { sessionID: sid, serverName, enabled: nextEnabled },
+            buildOpts(dir),
+          )
+          updateSessionState(sid, next, gen)
+        } catch (err) {
+          setActionError(fmtErr(err))
+        } finally {
+          setMcpSaving(null)
+        }
+      }
+
       const handleReloadModels = async () => {
         if (reloading()) return
         const sid = sessionID()
@@ -673,6 +766,8 @@ export default Plugin.define({
       const modeHintId = `${uid}-mode-hint`
       const bridgeHeadingId = `${uid}-bridge`
       const bridgeHintId = `${uid}-bridge-hint`
+      const mcpHeadingId = `${uid}-mcp`
+      const mcpHintId = `${uid}-mcp-hint`
 
       return (
         <div class="agy-pop">
@@ -682,6 +777,9 @@ export default Plugin.define({
               <span class="agy-status-text">{statusText()}</span>
             </div>
             <div class="agy-meta-chips">
+              <Show when={state()?.sandboxEnabled}>
+                <span class="agy-chip">Sandbox</span>
+              </Show>
               <span class="agy-chip">{bridgeBadgeText()}</span>
             </div>
           </div>
@@ -715,6 +813,7 @@ export default Plugin.define({
                     <button
                       type="button"
                       class="agy-seg-btn"
+                      data-mode={opt.id}
                       aria-pressed={selected()}
                       aria-describedby={modeHintId}
                       disabled={modeSaving() !== null}
@@ -782,6 +881,49 @@ export default Plugin.define({
                 : "Pure ACP opt-out: mcpServers [], zero bridged MCPs, 100% native agy acp (switching reconnects with a plain-text handoff of conversation context)."}
             </p>
           </div>
+
+          <Show when={availableMcps().length > 0}>
+            <div class="agy-sec">
+              <div class="agy-sec-head">
+                <span id={mcpHeadingId} class="agy-sec-title">
+                  Direct MCP passthrough
+                </span>
+                <span class="agy-sec-badge">
+                  {directMcpCount() > 0 ? `${directMcpCount()} active` : "None"}
+                </span>
+              </div>
+              <div role="group" aria-labelledby={mcpHeadingId} class="agy-mcp-list">
+                <For each={availableMcps()}>
+                  {(srv) => {
+                    const saving = () => mcpSaving() === srv.name
+                    return (
+                      <button
+                        type="button"
+                        class="agy-mcp-btn"
+                        aria-pressed={srv.enabled}
+                        aria-describedby={mcpHintId}
+                        disabled={srv.disabled || mcpSaving() !== null}
+                        onClick={() => void togglePassthroughMcp(srv.name, !srv.enabled)}
+                      >
+                        <span class="agy-mcp-name">{srv.name}</span>
+                        <span class="agy-mcp-tag">
+                          <Show
+                            when={!saving()}
+                            fallback={<ctx.ui.Loader size="small" />}
+                          >
+                            {srv.disabled ? "disabled" : srv.enabled ? `${srv.type} · ON` : srv.type}
+                          </Show>
+                        </span>
+                      </button>
+                    )
+                  }}
+                </For>
+              </div>
+              <p id={mcpHintId} class="agy-hint">
+                Selected servers attach directly to agy acp (~20k-token shared eager schema budget; keep to high-frequency servers).
+              </p>
+            </div>
+          </Show>
 
           <div class="agy-actions">
             <ctx.ui.Button

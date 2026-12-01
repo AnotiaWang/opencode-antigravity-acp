@@ -112,19 +112,24 @@ After restarting the OpenCode service, press `Ctrl+R` in OpenCode Desktop (if al
 
 ## Controls & Slash Commands
 
-When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer:
+When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer in OpenCode Desktop (and cross-client slash commands work across OpenCode Desktop, OpenCode TUI, and OpenChamber):
 
-- **Approval mode:**
+- **Approval mode (bidirectionally synced via `current_mode_update`):**
+  - `Turbo` — Launches `agy acp` with `--dangerously-skip-permissions` and keeps `agy` out of `auto` mode so the terminal sandbox is not auto-enabled.
   - `Auto` — Approves edits and shell commands automatically.
   - `Accept edits` — Approves file edits; prompts before shell commands.
   - `Ask` — Prompts before file edits and shell commands.
   - `Plan` — Creates a plan before executing changes.
-- **Tool bridge:**
-  - `+ Code Mode` *(default)* — Attaches only the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected)*.
-  - `Pure ACP` — `mcpServers: []`, zero bridged MCPs, 100% native `agy acp`.
+- **Tool bridge & Direct MCP passthrough:**
+  - `+ Code Mode` *(default)* — Attaches the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected)*.
+  - `Pure ACP` — Zero bridged `oc` MCP, 100% native `agy acp`.
+  - **Direct MCP passthrough *(opt-in)*:** Selectively attach specific OpenCode MCP servers (`local` stdio or `remote` HTTP) directly to `agy acp` via `/agy-mcp` or the Desktop popover (`agy acp` shares a ~20k-token eager schema budget across direct MCPs, so only enable high-frequency servers directly).
 - **Actions & Slash commands:**
-  - `/agy-reset` — Disposes and resets the active Antigravity ACP session for the current session (background command).
-  - `/agy-reload` — Forces live model & reasoning-effort discovery from `agy acp` and reloads providers.
+  - `/agy-mode [turbo|auto|accept-edits|ask|plan]` — Show or switch approval mode (Desktop, TUI, OpenChamber).
+  - `/agy-codemode [on|off]` — Show or toggle `+ Code Mode` vs `Pure ACP` (Desktop, TUI, OpenChamber).
+  - `/agy-mcp [list | on <name> | off <name> | toggle <name> | clear]` — Inspect or toggle direct OpenCode MCP passthrough (Desktop, TUI, OpenChamber).
+  - `/agy-reset` — Disposes and resets the active Antigravity ACP session for the current session (Desktop).
+  - `/agy-reload` — Forces live model & reasoning-effort discovery from `agy acp` and reloads providers (Desktop).
 
 ---
 
@@ -164,17 +169,21 @@ Set `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` to log native tool shapes as JSON Lines. The
 
 **Privacy:** Redaction is best-effort and the log can still contain command and file snippets. Keep it private and review it before sharing any excerpt. The bridge skips files it cannot open safely.
 
-### Environment variables
+### Plugin options & environment variables
 
-Set these in the environment of the process that loads the plugin.
+Most runtime options can be configured either via OpenCode plugin `options` in `opencode.json` (`turbo`, `sandbox`, `extraDirs`, `passthroughMcpServers`, `defaultMode`) or via environment variables (environment variables take precedence when set).
 
-| Variable | Behavior |
-| :--- | :--- |
-| `ANTIGRAVITY_ACP_NATIVE_TOOLS` | On by default; `off` restores `acp_<name>` and raw inputs. |
-| `ANTIGRAVITY_ACP_PREAMBLE` | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
-| `ANTIGRAVITY_ACP_PREAMBLE_FILE` | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
-| `ANTIGRAVITY_ACP_DEBUG_TOOLS` | Only `1` enables logging. |
-| `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
+| Variable | Plugin option | Behavior |
+| :--- | :--- | :--- |
+| `ANTIGRAVITY_ACP_TURBO` | `turbo` | Off by default; `1`/`true` starts sessions in `Turbo` mode (`--dangerously-skip-permissions`, avoids `auto` sandbox). |
+| `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | Off by default; `1`/`true` passes `--sandbox` to `agy acp`. |
+| `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` | Additional workspace directories passed via `--add-dir` (`PATH`-delimited env var or string array; OpenCode worktrees are also included automatically). |
+| `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` | Default allowlist of OpenCode MCP server names to attach directly to `agy acp` (comma-separated env var or string array; toggleable at runtime via `/agy-mcp` or the Desktop popover). |
+| `ANTIGRAVITY_ACP_NATIVE_TOOLS` | — | On by default; `off` restores `acp_<name>` and raw inputs. |
+| `ANTIGRAVITY_ACP_PREAMBLE` | — | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
+| `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
+| `ANTIGRAVITY_ACP_DEBUG_TOOLS` | — | Only `1` enables logging. |
+| `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | — | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
 
 ## Development
 

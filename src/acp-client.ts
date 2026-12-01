@@ -85,6 +85,15 @@ export interface AcpMcpServerHttp {
   readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
 }
 
+export interface AcpMcpServerStdio {
+  readonly name: string
+  readonly command: string
+  readonly args: readonly string[]
+  readonly env: ReadonlyArray<{ readonly name: string; readonly value: string }>
+}
+
+export type AcpMcpServer = AcpMcpServerHttp | AcpMcpServerStdio
+
 export interface AcpPermissionOption {
   readonly optionId: string
   readonly name?: string
@@ -140,6 +149,9 @@ export interface AcpSessionUpdate {
   readonly locations?: unknown
   readonly used?: number
   readonly size?: number
+  readonly currentModeId?: string
+  readonly modeId?: string
+  readonly mode?: string
   readonly [key: string]: unknown
 }
 
@@ -379,6 +391,8 @@ export interface AcpProcessOptions {
   readonly binaryPath?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
+  /** Enables `agy acp --sandbox` terminal sandbox containment. Defaults to `false`. */
+  readonly sandbox?: boolean
   /** Disables telemetry on the spawned `agy acp` server. Defaults to `true`. */
   readonly disableTelemetry?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
@@ -476,11 +490,17 @@ export function buildAgySpawnEnv(
  * Automatically passes `--disable-telemetry` unless explicitly disabled.
  */
 export function buildAgySpawnArgs(
-  options?: Pick<AcpProcessOptions, "dangerouslySkipPermissions" | "extraDirs" | "disableTelemetry">,
+  options?: Pick<
+    AcpProcessOptions,
+    "dangerouslySkipPermissions" | "sandbox" | "extraDirs" | "disableTelemetry"
+  >,
 ): string[] {
   const args = ["acp", "--stdio", "--process-per-session"]
   if (options?.disableTelemetry !== false) {
     args.push("--disable-telemetry")
+  }
+  if (options?.sandbox) {
+    args.push("--sandbox")
   }
   if (options?.dangerouslySkipPermissions) {
     args.push("--dangerously-skip-permissions")
@@ -867,7 +887,7 @@ export class AcpProcess {
 
   newSession(params: {
     readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly mcpServers?: readonly AcpMcpServer[]
   }): Promise<any> {
     const payload: any = {
       cwd: params.cwd,
@@ -879,7 +899,7 @@ export class AcpProcess {
   resumeSession(params: {
     readonly sessionId: string
     readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly mcpServers?: readonly AcpMcpServer[]
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,
