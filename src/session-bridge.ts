@@ -13,6 +13,7 @@ import {
   FALLBACK_MODELS,
   buildModelCatalog,
   discoverAcpModels,
+  extractAcpPlanTier,
   resolveAcpModelTarget,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
@@ -118,6 +119,7 @@ export interface SessionPublicState {
   readonly extraDirs: readonly string[]
   readonly passthroughMcpServers: readonly string[]
   readonly availableMcpServers: readonly AcpMcpServerSummary[]
+  readonly planTier: string | null
 }
 
 interface PendingMcpCall {
@@ -455,6 +457,7 @@ export class SessionBridgeManager {
   private availableMcpConfigs = new Map<string, OpenCodeMcpServerConfig>()
   private passthroughMcpNames = new Set<string>()
   private passthroughLoadPromise?: Promise<void> | null
+  private planTier: string | null = null
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -505,6 +508,15 @@ export class SessionBridgeManager {
 
   getModels(): readonly AcpDiscoveredModel[] {
     return this.catalog
+  }
+
+  getPlanTier(): string | null {
+    return this.planTier
+  }
+
+  private capturePlanTier(response: unknown): void {
+    const tier = extractAcpPlanTier(response)
+    if (tier) this.planTier = tier
   }
 
   async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
@@ -1020,7 +1032,8 @@ export class SessionBridgeManager {
         await proc.initialize()
         if (this.disposed) throw new PluginDisposedError()
         try {
-          await proc.authenticate()
+          const authRes = await proc.authenticate()
+          this.capturePlanTier(authRes)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
@@ -1126,6 +1139,7 @@ export class SessionBridgeManager {
       extraDirs: normalizeExtraDirs(this.pluginConfig.extraDirs, s?.cwd ?? this.defaultCwd),
       passthroughMcpServers: [...this.passthroughMcpNames].sort(),
       availableMcpServers,
+      planTier: this.planTier,
     }
   }
 
@@ -1629,6 +1643,7 @@ export class SessionBridgeManager {
               await proc.closeSession(staleId).catch(() => {})
             }
             const res = await proc.newSession({ cwd: s.cwd, mcpServers })
+            this.capturePlanTier(res)
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
             s.pendingPreambleSessionId = s.acpSessionId
@@ -1759,7 +1774,8 @@ export class SessionBridgeManager {
           // else ANTIGRAVITY_ACP_AUTH_METHOD override, else oauth-personal.
           // Benign already-authenticated errors are ignored so cached/env auth works.
           try {
-            await proc.authenticate()
+            const authRes = await proc.authenticate()
+            this.capturePlanTier(authRes)
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err)
             if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
@@ -1784,6 +1800,7 @@ export class SessionBridgeManager {
               cwd: s.cwd,
               mcpServers,
             })
+            this.capturePlanTier(res)
           } catch {
             res = undefined
           }
@@ -1797,6 +1814,7 @@ export class SessionBridgeManager {
             cwd: s.cwd,
             mcpServers,
           })
+          this.capturePlanTier(res)
         }
 
         const deliveredPreambleId = freshSession

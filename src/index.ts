@@ -10,6 +10,7 @@ import {
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
 import { AcpRpc, type AcpMode } from "./rpc.js"
+import { AgyQuotaService, formatQuotaMarkdown } from "./quota.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
@@ -100,6 +101,10 @@ export default Plugin.define({
         onCatalogChanged: () => {
           Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
         },
+      })
+      const quotaService = new AgyQuotaService({
+        cwd: ctx.location.directory,
+        getPlanTier: () => bridge.getPlanTier(),
       })
 
       yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
@@ -363,6 +368,45 @@ export default Plugin.define({
                 )
               }),
           })
+
+          editor.add({
+            name: "agy-usage",
+            description:
+              "Show Antigravity subscription quota (5h & weekly limits); pass 'refresh' or 'force' to bypass cache",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const args = parseCommandArgs("agy-usage", input.prompt?.text)
+                const arg0 = args[0]?.toLowerCase()
+                if (arg0 && arg0 !== "refresh" && arg0 !== "force") {
+                  yield* postNotice(
+                    input.sessionID,
+                    `Unknown argument "${args[0]}". Usage: /agy-usage [refresh | force]`,
+                  )
+                  return
+                }
+                const force = arg0 === "refresh" || arg0 === "force"
+                const result = yield* Effect.promise(() =>
+                  quotaService
+                    .getSnapshot({ force })
+                    .then((res) => ({ ok: true as const, ...res }))
+                    .catch((err) => ({
+                      ok: false as const,
+                      error: err instanceof Error ? err.message : String(err),
+                    })),
+                )
+                if (!result.ok) {
+                  yield* postNotice(
+                    input.sessionID,
+                    `Antigravity quota check failed: ${result.error}`,
+                  )
+                  return
+                }
+                yield* postNotice(
+                  input.sessionID,
+                  formatQuotaMarkdown(result.snapshot, { cached: result.cached }),
+                )
+              }),
+          })
         })
       }
 
@@ -407,6 +451,22 @@ export default Plugin.define({
             yield* ctx.provider.reload()
             return { modelCount: models.length }
           }).pipe(Effect.orDie),
+        getUsage: (input) => {
+          const { force } = (input ?? {}) as { force?: boolean }
+          return Effect.promise(async () => {
+            try {
+              const { snapshot, cached } = await quotaService.getSnapshot({ force: Boolean(force) })
+              return { ok: true, snapshot, error: null, cached }
+            } catch (err) {
+              return {
+                ok: false,
+                snapshot: null,
+                error: err instanceof Error ? err.message : String(err),
+                cached: false,
+              }
+            }
+          })
+        },
       })
 
       if (cacheStatus.stale) {

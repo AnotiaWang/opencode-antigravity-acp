@@ -1,0 +1,716 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { Effect, Scope } from "effect"
+import { extractAcpPlanTier, type AcpProcessOptions } from "../src/acp-client.js"
+import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
+import pluginDef from "../src/index.js"
+import {
+  AgyQuotaError,
+  AgyQuotaService,
+  buildAgyUsageArgs,
+  formatQuotaMarkdown,
+  formatQuotaPercent,
+  formatResetCountdown,
+  normalizeResetAt,
+  parseAgyUsageOutput,
+  parseWindowSeconds,
+  renderQuotaBar,
+  setQuotaRunnerForTests,
+  type QuotaCommandRequest,
+  type QuotaCommandResult,
+} from "../src/quota.js"
+import { SessionBridgeManager } from "../src/session-bridge.js"
+
+const SAMPLE_LIVE_USAGE_JSON = JSON.stringify({
+  status: "SUCCESS",
+  conversation_id: "",
+  num_turns: 0,
+  duration_seconds: 0,
+  response: "Gemini Models\tweekly\t98.6%\nGemini Models\t5h\t94.5%",
+  command: {
+    name: "usage",
+    data: {
+      description: "Current usage limits across model pools.",
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "Models within this group: Gemini 4 Neon, Gemini 4 Argon",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              name: "Weekly Limit Remaining",
+              window: "weekly",
+              remaining_fraction: 0.9855,
+              reset_time: "2026-12-08T08:27:59Z",
+            },
+            {
+              id: "gemini-5h",
+              name: "Five Hour Limit Remaining",
+              window: "5h",
+              remaining_fraction: 0.9449,
+              reset_time: "2026-12-01T13:27:59Z",
+            },
+          ],
+        },
+        {
+          name: "Claude and GPT models",
+          buckets: [
+            {
+              id: "3p-weekly",
+              window: "weekly",
+              remaining_fraction: 1,
+              reset_time: "2026-12-02T06:39:49Z",
+            },
+            {
+              id: "3p-5h",
+              window: "5h",
+              remaining_fraction: 1,
+              reset_time: "1970-01-01T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    },
+  },
+})
+
+function makeFakeProc(overrides?: {
+  readonly authResult?: unknown
+  readonly newSessionResult?: unknown
+}) {
+  return {
+    isClosed: false,
+    async initialize() {
+      return { protocolVersion: 1 }
+    },
+    async authenticate() {
+      return overrides?.authResult ?? {}
+    },
+    async newSession() {
+      return (
+        overrides?.newSessionResult ?? {
+          sessionId: "acp-tier-sess-1",
+          models: { availableModels: [] },
+        }
+      )
+    },
+    async resumeSession() {
+      throw new Error("not resumable")
+    },
+    async setMode() {
+      return {}
+    },
+    async setModel() {
+      return {}
+    },
+    async setConfigOption() {
+      return {}
+    },
+    async prompt() {
+      return { stopReason: "end_turn" }
+    },
+    async closeSession() {
+      return {}
+    },
+    async dispose() {
+      this.isClosed = true
+    },
+    killImmediate() {
+      this.isClosed = true
+    },
+    notifyCancel() {},
+    async cancel() {
+      return true
+    },
+  } as any
+}
+
+function makePluginMockCtx() {
+  const store = new Map<string, any>()
+  const commands = new Map<
+    string,
+    { name: string; description?: string; execute: (input: any) => Effect.Effect<void, unknown> }
+  >()
+  const notices: Array<{ sessionID: string; text: string; resume?: boolean }> = []
+  let rpcHandlers: Record<string, (input: any) => Effect.Effect<any, any>> = {}
+
+  const ctx: any = {
+    location: { directory: "/tmp/acp-quota-test" },
+    options: {},
+    storage: {
+      get: (key: string) => Effect.sync(() => store.get(key)),
+      set: (key: string, val: any) =>
+        Effect.sync(() => {
+          store.set(key, val)
+        }),
+      remove: (key: string) =>
+        Effect.sync(() => {
+          store.delete(key)
+        }),
+    },
+    session: {
+      get: () => Effect.succeed({ location: { directory: "/tmp/acp-quota-test" } }),
+      update: () => Effect.void,
+      synthetic: (input: any) =>
+        Effect.sync(() => {
+          notices.push(input)
+          return {}
+        }),
+      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
+    },
+    permission: {
+      assert: () => Effect.void,
+    },
+    provider: {
+      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
+      reload: () => Effect.void,
+    },
+    aisdk: {
+      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
+    },
+    rpc: {
+      register: (_def: any, handlers: Record<string, (input: any) => Effect.Effect<any, any>>) =>
+        Effect.sync(() => {
+          rpcHandlers = handlers
+          return { dispose: Effect.void }
+        }),
+    },
+    event: {
+      subscribe: () => ({ pipe: () => Effect.void }),
+    },
+    mcp: {
+      transform: (cb: (editor: any) => void) =>
+        Effect.sync(() => {
+          cb({ list: () => [] })
+          return { dispose: Effect.void }
+        }),
+    },
+    command: {
+      transform: (cb: (editor: any) => void) =>
+        Effect.sync(() => {
+          cb({
+            add: (cmd: any) => commands.set(cmd.name, cmd),
+          })
+          return { dispose: Effect.void }
+        }),
+    },
+  }
+
+  return {
+    ctx,
+    commands,
+    notices,
+    getRpcHandlers: () => rpcHandlers,
+  }
+}
+
+afterEach(() => {
+  setQuotaRunnerForTests(undefined)
+})
+
+describe("quota parser & helpers", () => {
+  test("parseAgyUsageOutput normalizes groups, buckets, epoch-0 reset times, and window ordering", () => {
+    const fetchedAt = Date.parse("2026-12-01T11:16:00Z")
+    const snap = parseAgyUsageOutput(SAMPLE_LIVE_USAGE_JSON, {
+      fetchedAt,
+      planTier: "Google AI Ultra",
+    })
+
+    expect(snap.fetchedAt).toBe(fetchedAt)
+    expect(snap.planTier).toBe("Google AI Ultra")
+    expect(snap.groups).toHaveLength(2)
+
+    const gemini = snap.groups[0]
+    expect(gemini.name).toBe("Gemini Models")
+    expect(gemini.description).toBe("Models within this group: Gemini 4 Neon, Gemini 4 Argon")
+    expect(gemini.buckets).toHaveLength(2)
+    // Shorter window (5h) sorted before weekly
+    expect(gemini.buckets[0]).toEqual({
+      id: "gemini-5h",
+      name: "Five Hour Limit Remaining",
+      window: "5h",
+      windowSeconds: 18_000,
+      remainingFraction: 0.9449,
+      remainingPercent: 94.5,
+      usedPercent: 5.5,
+      resetAt: "2026-12-01T13:27:59Z",
+    })
+    expect(gemini.buckets[1]).toEqual({
+      id: "gemini-weekly",
+      name: "Weekly Limit Remaining",
+      window: "weekly",
+      windowSeconds: 604_800,
+      remainingFraction: 0.9855,
+      remainingPercent: 98.6,
+      usedPercent: 1.4,
+      resetAt: "2026-12-08T08:27:59Z",
+    })
+
+    const thirdParty = snap.groups[1]
+    expect(thirdParty.name).toBe("Claude and GPT models")
+    expect(thirdParty.description).toBeNull()
+    expect(thirdParty.buckets).toHaveLength(2)
+    // Untouched 5h bucket has 1970-01-01T00:00:00Z -> normalized to null, default name filled
+    expect(thirdParty.buckets[0]).toEqual({
+      id: "3p-5h",
+      name: "Five Hour Limit Remaining",
+      window: "5h",
+      windowSeconds: 18_000,
+      remainingFraction: 1,
+      remainingPercent: 100,
+      usedPercent: 0,
+      resetAt: null,
+    })
+    expect(thirdParty.buckets[1]).toEqual({
+      id: "3p-weekly",
+      name: "Weekly Limit Remaining",
+      window: "weekly",
+      windowSeconds: 604_800,
+      remainingFraction: 1,
+      remainingPercent: 100,
+      usedPercent: 0,
+      resetAt: "2026-12-02T06:39:49Z",
+    })
+  })
+
+  test("parseWindowSeconds, normalizeResetAt, clamping, and warning-prefixed JSON recovery", () => {
+    expect(parseWindowSeconds("5h")).toBe(18_000)
+    expect(parseWindowSeconds("weekly")).toBe(604_800)
+    expect(parseWindowSeconds("daily")).toBe(86_400)
+    expect(parseWindowSeconds("30m")).toBe(1_800)
+    expect(parseWindowSeconds("2d")).toBe(172_800)
+    expect(parseWindowSeconds("unknown")).toBeNull()
+
+    expect(normalizeResetAt("1970-01-01T00:00:00Z")).toBeNull()
+    expect(normalizeResetAt("1970-01-01T00:00:00.000Z")).toBeNull()
+    expect(normalizeResetAt("1969-12-31T23:59:59Z")).toBeNull()
+    expect(normalizeResetAt("")).toBeNull()
+    expect(normalizeResetAt("not-a-date")).toBeNull()
+    expect(normalizeResetAt("2026-12-08T08:27:59Z")).toBe("2026-12-08T08:27:59Z")
+
+    const noisyStdout =
+      "Warning: experimental flag\n" +
+      JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            planTier: "Google AI Pro",
+            groups: [
+              {
+                name: "Test Pool",
+                buckets: [
+                  {
+                    window: "5h",
+                    remaining_fraction: 1.5,
+                    reset_time: "1970-01-01T00:00:00Z",
+                  },
+                  {
+                    window: "weekly",
+                    remaining_fraction: -0.2,
+                    reset_time: "2026-12-08T00:00:00Z",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      })
+
+    const snap = parseAgyUsageOutput(noisyStdout, { fetchedAt: 1000 })
+    expect(snap.planTier).toBe("Google AI Pro")
+    expect(snap.groups[0].buckets[0].remainingFraction).toBe(1)
+    expect(snap.groups[0].buckets[0].remainingPercent).toBe(100)
+    expect(snap.groups[0].buckets[0].usedPercent).toBe(0)
+    expect(snap.groups[0].buckets[0].resetAt).toBeNull()
+    expect(snap.groups[0].buckets[1].remainingFraction).toBe(0)
+    expect(snap.groups[0].buckets[1].remainingPercent).toBe(0)
+    expect(snap.groups[0].buckets[1].usedPercent).toBe(100)
+  })
+
+  test("parseAgyUsageOutput throws typed AgyQuotaError on malformed JSON, invalid payload, and error status", () => {
+    expect(() => parseAgyUsageOutput("")).toThrow(AgyQuotaError)
+    try {
+      parseAgyUsageOutput("{truncated")
+    } catch (err) {
+      expect(err).toBeInstanceOf(AgyQuotaError)
+      expect((err as AgyQuotaError).code).toBe("malformed_json")
+    }
+
+    try {
+      parseAgyUsageOutput(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: {} } }))
+    } catch (err) {
+      expect(err).toBeInstanceOf(AgyQuotaError)
+      expect((err as AgyQuotaError).code).toBe("invalid_payload")
+    }
+
+    try {
+      parseAgyUsageOutput(
+        JSON.stringify({
+          status: "ERROR",
+          error: "User is not authenticated. Please sign in with agy.",
+        }),
+      )
+    } catch (err) {
+      expect(err).toBeInstanceOf(AgyQuotaError)
+      expect((err as AgyQuotaError).code).toBe("auth_required")
+    }
+
+    try {
+      parseAgyUsageOutput(
+        JSON.stringify({
+          status: "ERROR",
+          error: "context deadline exceeded (--print-timeout)",
+        }),
+      )
+    } catch (err) {
+      expect(err).toBeInstanceOf(AgyQuotaError)
+      expect((err as AgyQuotaError).code).toBe("timeout")
+    }
+  })
+
+  test("formatQuotaMarkdown renders plan tier, bars, low-quota warning, and reset countdowns", () => {
+    const now = Date.parse("2026-12-01T11:16:00Z")
+    const snap = parseAgyUsageOutput(SAMPLE_LIVE_USAGE_JSON, {
+      fetchedAt: now - 30_000,
+      planTier: "Google AI Ultra",
+    })
+    const lowSnap = {
+      ...snap,
+      groups: [
+        {
+          ...snap.groups[0],
+          buckets: [
+            {
+              ...snap.groups[0].buckets[0],
+              remainingFraction: 0.15,
+              remainingPercent: 15,
+              usedPercent: 85,
+            },
+            snap.groups[0].buckets[1],
+          ],
+        },
+        snap.groups[1],
+      ],
+    }
+
+    const md = formatQuotaMarkdown(lowSnap, { cached: true, now })
+    expect(md).toContain("### Antigravity Quota (Google AI Ultra)")
+    expect(md).toContain("| Gemini Models | 5h | 15% ⚠️ | `██░░░░░░░░` | in 2h 11m |")
+    expect(md).toContain("| Gemini Models | Weekly | 98.6% | `██████████` | in 6d 21h |")
+    expect(md).toContain("| Claude and GPT models | 5h | 100% | `██████████` | — |")
+    expect(md).toContain("Cached 30s ago")
+    expect(md).toContain("/agy-usage refresh")
+
+    expect(formatQuotaPercent(100)).toBe("100%")
+    expect(formatQuotaPercent(94.5)).toBe("94.5%")
+    expect(renderQuotaBar(0.5, 10)).toBe("█████░░░░░")
+    expect(formatResetCountdown("2026-12-01T11:16:20Z", now)).toBe("in <1m")
+    expect(formatResetCountdown("2026-12-01T11:10:00Z", now)).toBe("soon")
+    expect(formatResetCountdown(null, now)).toBeNull()
+  })
+})
+
+describe("AgyQuotaService caching, single-flight, env hygiene, and error handling", () => {
+  test("passes exact args and scrubbed oauth env to runner", async () => {
+    const calls: QuotaCommandRequest[] = []
+    const svc = new AgyQuotaService({
+      binaryPath: "/custom/bin/agy",
+      cwd: "/tmp/work",
+      env: {
+        PATH: "/usr/bin",
+        ANTIGRAVITY_ACP_AUTH_METHOD: "oauth-personal",
+        GEMINI_API_KEY: "stray-key-should-be-scrubbed",
+        GOOGLE_API_KEY: "stray-google-key",
+      },
+      getPlanTier: () => "Google AI Ultra",
+      runner: async (req) => {
+        calls.push(req)
+        return { stdout: SAMPLE_LIVE_USAGE_JSON, stderr: "", exitCode: 0 }
+      },
+    })
+
+    const { snapshot, cached } = await svc.getSnapshot()
+    expect(cached).toBe(false)
+    expect(snapshot.planTier).toBe("Google AI Ultra")
+    expect(calls).toHaveLength(1)
+    expect(calls[0].binary).toBe("/custom/bin/agy")
+    expect(calls[0].args).toEqual(buildAgyUsageArgs(15))
+    expect(calls[0].args).toEqual(["-p", "/usage", "--output-format", "json", "--print-timeout", "15s"])
+    expect(calls[0].cwd).toBe("/tmp/work")
+    expect(calls[0].env.GEMINI_API_KEY).toBeUndefined()
+    expect(calls[0].env.GOOGLE_API_KEY).toBeUndefined()
+  })
+
+  test("enforces TTL cache, force bypass, dynamic planTier upgrade, and single-flight deduplication", async () => {
+    let clock = 1_000_000
+    let tier: string | null = null
+    let runnerCalls = 0
+    let releaseFirst!: () => void
+
+    const svc = new AgyQuotaService({
+      ttlMs: 90_000,
+      now: () => clock,
+      getPlanTier: () => tier,
+      runner: async () => {
+        runnerCalls += 1
+        if (runnerCalls === 1) {
+          await new Promise<void>((r) => {
+            releaseFirst = r
+          })
+        }
+        return { stdout: SAMPLE_LIVE_USAGE_JSON, stderr: "", exitCode: 0 }
+      },
+    })
+
+    // Launch two concurrent calls -> single-flight coalesces them into 1 spawn
+    const p1 = svc.getSnapshot()
+    const p2 = svc.getSnapshot()
+    expect(runnerCalls).toBe(1)
+    releaseFirst()
+    const [r1, r2] = await Promise.all([p1, p2])
+    expect(r1.cached).toBe(false)
+    expect(r2.cached).toBe(false)
+    expect(r1.snapshot.planTier).toBeNull()
+
+    // Within 90s TTL -> cached hit, and newly discovered planTier is surfaced immediately
+    clock += 30_000
+    tier = "Google AI Ultra"
+    const r3 = await svc.getSnapshot()
+    expect(r3.cached).toBe(true)
+    expect(r3.snapshot.planTier).toBe("Google AI Ultra")
+    expect(runnerCalls).toBe(1)
+
+    // Force bypasses unexpired TTL cache
+    const r4 = await svc.getSnapshot({ force: true })
+    expect(r4.cached).toBe(false)
+    expect(runnerCalls).toBe(2)
+
+    // After TTL expires -> refetches automatically
+    clock += 95_000
+    const r5 = await svc.getSnapshot()
+    expect(r5.cached).toBe(false)
+    expect(runnerCalls).toBe(3)
+  })
+
+  test("maps ENOENT, timeout, auth errors, malformed JSON, and non-zero exits to clean AgyQuotaError codes", async () => {
+    const cases: ReadonlyArray<{
+      readonly name: string
+      readonly result: QuotaCommandResult
+      readonly expectedCode: AgyQuotaError["code"]
+      readonly matchMessage: RegExp
+    }> = [
+      {
+        name: "missing binary",
+        result: { stdout: "", stderr: "", exitCode: null, errorCode: "ENOENT" },
+        expectedCode: "missing_binary",
+        matchMessage: /was not found.*AGY_BIN/i,
+      },
+      {
+        name: "timeout",
+        result: { stdout: "", stderr: "", exitCode: null, timedOut: true },
+        expectedCode: "timeout",
+        matchMessage: /timed out/i,
+      },
+      {
+        name: "auth failure on stderr",
+        result: {
+          stdout: "",
+          stderr: "Error: Not logged in. Please sign in with agy.",
+          exitCode: 1,
+        },
+        expectedCode: "auth_required",
+        matchMessage: /authentication required/i,
+      },
+      {
+        name: "malformed JSON",
+        result: { stdout: "not valid json", stderr: "", exitCode: 0 },
+        expectedCode: "malformed_json",
+        matchMessage: /parse JSON/i,
+      },
+      {
+        name: "generic non-zero exit",
+        result: { stdout: "", stderr: "unexpected backend failure", exitCode: 2 },
+        expectedCode: "command_failed",
+        matchMessage: /exited with code 2.*unexpected backend failure/i,
+      },
+    ]
+
+    for (const c of cases) {
+      const svc = new AgyQuotaService({
+        binaryPath: "/missing/agy",
+        runner: async () => c.result,
+      })
+      let caught: unknown
+      try {
+        await svc.getSnapshot()
+      } catch (err) {
+        caught = err
+      }
+      expect(caught, c.name).toBeInstanceOf(AgyQuotaError)
+      expect((caught as AgyQuotaError).code, c.name).toBe(c.expectedCode)
+      expect((caught as AgyQuotaError).message, c.name).toMatch(c.matchMessage)
+    }
+  })
+})
+
+describe("plan tier capture in ACP client & SessionBridgeManager", () => {
+  test("extractAcpPlanTier reads _meta.antigravity.tier.name cleanly", () => {
+    expect(
+      extractAcpPlanTier({
+        _meta: {
+          antigravity: {
+            tier: { name: "Google AI Ultra", id: "g1-ultra-tier", upgradeUri: "" },
+          },
+        },
+      }),
+    ).toBe("Google AI Ultra")
+    expect(extractAcpPlanTier({ _meta: { antigravity: { tier: { name: "   " } } } })).toBeNull()
+    expect(extractAcpPlanTier({})).toBeNull()
+    expect(extractAcpPlanTier(null)).toBeNull()
+  })
+
+  test("SessionBridgeManager captures planTier from authenticate and session/new responses", async () => {
+    const mock = makePluginMockCtx()
+    const bridge1 = new SessionBridgeManager(mock.ctx, "/tmp/acp-quota-test", undefined, {
+      createProc: (_opts: AcpProcessOptions) =>
+        makeFakeProc({
+          authResult: {
+            _meta: { antigravity: { tier: { name: "Google AI Ultra", id: "g1-ultra-tier" } } },
+          },
+        }),
+    })
+    try {
+      expect(bridge1.getPlanTier()).toBeNull()
+      expect(bridge1.getState("ses-tier-1").planTier).toBeNull()
+
+      await bridge1.warmSession("ses-tier-1")
+      // Wait briefly for background warm start to install session
+      for (let i = 0; i < 40 && !bridge1.getPlanTier(); i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(bridge1.getPlanTier()).toBe("Google AI Ultra")
+      expect(bridge1.getState("ses-tier-1").planTier).toBe("Google AI Ultra")
+    } finally {
+      await bridge1.disposeAll()
+    }
+
+    // Fallback: when authenticate returns no tier, capture from session/new response
+    const bridge2 = new SessionBridgeManager(mock.ctx, "/tmp/acp-quota-test", undefined, {
+      createProc: (_opts: AcpProcessOptions) =>
+        makeFakeProc({
+          authResult: {},
+          newSessionResult: {
+            sessionId: "acp-tier-sess-2",
+            _meta: { antigravity: { tier: { name: "Google AI Pro", id: "g1-pro-tier" } } },
+          },
+        }),
+    })
+    try {
+      await bridge2.warmSession("ses-tier-2")
+      for (let i = 0; i < 40 && !bridge2.getPlanTier(); i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(bridge2.getPlanTier()).toBe("Google AI Pro")
+      expect(bridge2.getState("ses-tier-2").planTier).toBe("Google AI Pro")
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+})
+
+describe("/agy-usage slash command & getUsage RPC integration", () => {
+  test("index.ts wires /agy-usage and getUsage RPC sharing single-flight TTL cache", async () => {
+    let runnerCalls = 0
+    setQuotaRunnerForTests(async () => {
+      runnerCalls += 1
+      return { stdout: SAMPLE_LIVE_USAGE_JSON, stderr: "", exitCode: 0 }
+    })
+
+    const mock = makePluginMockCtx()
+    const scope = Effect.runSync(Scope.make())
+    try {
+      await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Scope.provide(scope)))
+
+      const usageCmd = mock.commands.get("agy-usage")
+      expect(usageCmd).toBeDefined()
+
+      // First /agy-usage call runs live fetch
+      await Effect.runPromise(
+        usageCmd!.execute({
+          sessionID: "ses-usage-1",
+          prompt: { text: "/agy-usage" },
+          delivery: "now",
+        }),
+      )
+      expect(runnerCalls).toBe(1)
+      expect(mock.notices.at(-1)?.resume).toBe(false)
+      expect(mock.notices.at(-1)?.text).toContain("### Antigravity Quota")
+      expect(mock.notices.at(-1)?.text).toContain("Gemini Models")
+      expect(mock.notices.at(-1)?.text).toContain("94.5%")
+      expect(mock.notices.at(-1)?.text).toContain("Claude and GPT models")
+
+      // RPC getUsage without force hits the shared 90s cache
+      const handlers = mock.getRpcHandlers()
+      const rpcCached = await Effect.runPromise(handlers.getUsage({}))
+      expect(runnerCalls).toBe(1)
+      expect(rpcCached.ok).toBe(true)
+      expect(rpcCached.cached).toBe(true)
+      expect(rpcCached.error).toBeNull()
+      expect(rpcCached.snapshot?.groups).toHaveLength(2)
+
+      // `/agy-usage refresh` bypasses cache
+      await Effect.runPromise(
+        usageCmd!.execute({
+          sessionID: "ses-usage-1",
+          prompt: { text: "/agy-usage refresh" },
+          delivery: "now",
+        }),
+      )
+      expect(runnerCalls).toBe(2)
+
+      // RPC getUsage({ force: true }) bypasses cache
+      const rpcForced = await Effect.runPromise(handlers.getUsage({ force: true }))
+      expect(runnerCalls).toBe(3)
+      expect(rpcForced.ok).toBe(true)
+      expect(rpcForced.cached).toBe(false)
+
+      // Invalid arg produces clean usage hint without spawning runner
+      await Effect.runPromise(
+        usageCmd!.execute({
+          sessionID: "ses-usage-1",
+          prompt: { text: "/agy-usage unknown" },
+          delivery: "now",
+        }),
+      )
+      expect(runnerCalls).toBe(3)
+      expect(mock.notices.at(-1)?.text).toContain("Usage: /agy-usage [refresh | force]")
+
+      // Runner failure surfaces clean error in both /agy-usage and getUsage RPC
+      setQuotaRunnerForTests(async () => ({
+        stdout: "",
+        stderr: "Not signed in. Run agy to authenticate.",
+        exitCode: 1,
+      }))
+      const rpcErr = await Effect.runPromise(handlers.getUsage({ force: true }))
+      expect(rpcErr.ok).toBe(false)
+      expect(rpcErr.snapshot).toBeNull()
+      expect(rpcErr.error).toMatch(/authentication required/i)
+
+      await Effect.runPromise(
+        usageCmd!.execute({
+          sessionID: "ses-usage-1",
+          prompt: { text: "/agy-usage force" },
+          delivery: "now",
+        }),
+      )
+      expect(mock.notices.at(-1)?.text).toContain("Antigravity quota check failed:")
+      expect(mock.notices.at(-1)?.text).toMatch(/authentication required/i)
+    } finally {
+      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+    }
+  })
+
+  test("plugin provider ID constant remains unchanged", () => {
+    expect(ACP_PROVIDER_ID).toBe("antigravity-acp")
+  })
+})

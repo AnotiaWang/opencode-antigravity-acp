@@ -511,6 +511,24 @@ export function buildAgySpawnArgs(
   return args
 }
 
+/**
+ * Extracts Antigravity plan tier name (e.g. "Google AI Ultra") from
+ * `authenticate`, `session/new`, or `session/resume` JSON-RPC results.
+ */
+export function extractAcpPlanTier(response: unknown): string | null {
+  if (!response || typeof response !== "object") return null
+  const meta = (response as { readonly _meta?: unknown })._meta
+  if (!meta || typeof meta !== "object") return null
+  const agy = (meta as { readonly antigravity?: unknown }).antigravity
+  if (!agy || typeof agy !== "object") return null
+  const tier = (agy as { readonly tier?: unknown }).tier
+  if (!tier || typeof tier !== "object") return null
+  const name = (tier as { readonly name?: unknown }).name
+  if (typeof name !== "string") return null
+  const trimmed = name.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -522,6 +540,7 @@ export class AcpProcess {
   private closed = false
   private exitNotified = false
   private binary: string
+  private _planTier: string | null = null
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = buildAgySpawnArgs(options)
@@ -607,6 +626,15 @@ export class AcpProcess {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  get planTier(): string | null {
+    return this._planTier
+  }
+
+  private capturePlanTier(response: unknown): void {
+    const tier = extractAcpPlanTier(response)
+    if (tier) this._planTier = tier
   }
 
   private notifyExit(
@@ -893,7 +921,10 @@ export class AcpProcess {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/new", payload, 30_000)
+    return this.request("session/new", payload, 30_000).then((res) => {
+      this.capturePlanTier(res)
+      return res
+    })
   }
 
   resumeSession(params: {
@@ -906,7 +937,10 @@ export class AcpProcess {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/resume", payload, 20_000)
+    return this.request("session/resume", payload, 20_000).then((res) => {
+      this.capturePlanTier(res)
+      return res
+    })
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
@@ -949,7 +983,9 @@ export class AcpProcess {
       payload._meta = { apiKey: params.apiKey }
     }
     try {
-      return await this.request("authenticate", payload, 10_000)
+      const res = await this.request("authenticate", payload, 10_000)
+      this.capturePlanTier(res)
+      return res
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined

@@ -18,10 +18,18 @@ import {
   type ComposerPillTone,
   type ComposerPillView,
 } from "@opencode/plugin/gui"
-import { AcpRpc, type AcpMode, type AcpSessionState } from "./rpc.js"
+import {
+  AcpRpc,
+  type AcpMode,
+  type AcpSessionState,
+  type AgyQuotaSnapshot,
+  type AgyUsageRpcResult,
+} from "./rpc.js"
 
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
+const LOW_QUOTA_THRESHOLD_PERCENT = 20
+const CRITICAL_QUOTA_THRESHOLD_PERCENT = 10
 
 const MODE_LABELS: Record<AcpMode, string> = {
   turbo: "Turbo",
@@ -60,6 +68,42 @@ function fmtErr(e: unknown): string {
   } catch {
     return String(e)
   }
+}
+
+function formatQuotaWindow(window: string): string {
+  const lower = window.trim().toLowerCase()
+  if (lower === "5h") return "5h"
+  if (lower === "weekly" || lower === "7d" || lower === "1w") return "Weekly"
+  if (lower === "daily" || lower === "1d" || lower === "24h") return "Daily"
+  return window.trim() || "Limit"
+}
+
+function formatQuotaPct(percent: number): string {
+  const clamped = Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0))
+  const rounded = Math.round(clamped * 10) / 10
+  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`
+}
+
+function formatQuotaReset(resetAt: string | null, nowMs: number): string | null {
+  if (!resetAt) return null
+  const target = Date.parse(resetAt)
+  if (!Number.isFinite(target) || target <= 0) return null
+  const diffMs = target - nowMs
+  if (diffMs <= 0) return "resets soon"
+  const totalMinutes = Math.floor(diffMs / 60_000)
+  if (totalMinutes < 1) return "resets in <1m"
+  const days = Math.floor(totalMinutes / (60 * 24))
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60)
+  const minutes = totalMinutes % 60
+  if (days > 0) return hours > 0 ? `resets in ${days}d ${hours}h` : `resets in ${days}d`
+  if (hours > 0) return minutes > 0 ? `resets in ${hours}h ${minutes}m` : `resets in ${hours}h`
+  return `resets in ${minutes}m`
+}
+
+function quotaBarTone(remainingPercent: number): "ok" | "low" | "critical" {
+  if (remainingPercent <= CRITICAL_QUOTA_THRESHOLD_PERCENT) return "critical"
+  if (remainingPercent <= LOW_QUOTA_THRESHOLD_PERCENT) return "low"
+  return "ok"
 }
 
 const css = `
@@ -364,6 +408,143 @@ const css = `
   color: var(--v2-text-text-faint, #888888);
 }
 
+.agy-quota-head-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agy-quota-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+  background: transparent;
+  color: var(--v2-text-text-muted, #aeaeae);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 15px;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+.agy-quota-refresh:hover:not(:disabled) {
+  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
+  color: var(--v2-text-text-base, #fafafa);
+}
+.agy-quota-refresh:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
+  outline-offset: 1px;
+}
+.agy-quota-refresh:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.agy-quota-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  background: var(--v2-background-bg-base, #161616);
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+}
+
+.agy-quota-loading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--v2-text-text-muted, #aeaeae);
+}
+
+.agy-quota-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.agy-quota-group + .agy-quota-group {
+  padding-top: 7px;
+  border-top: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.06));
+}
+
+.agy-quota-group-name {
+  font-size: 11.5px;
+  font-weight: 540;
+  line-height: 15px;
+  color: var(--v2-text-text-base, #fafafa);
+}
+
+.agy-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.agy-quota-row-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 15px;
+}
+
+.agy-quota-win {
+  color: var(--v2-text-text-muted, #aeaeae);
+}
+
+.agy-quota-vals {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.agy-quota-pct {
+  font-weight: 550;
+  color: var(--v2-text-text-base, #fafafa);
+}
+.agy-quota-pct[data-tone="low"] {
+  color: var(--v2-state-fg-warning, #f59e0b);
+}
+.agy-quota-pct[data-tone="critical"] {
+  color: var(--v2-state-fg-danger, #f87171);
+}
+
+.agy-quota-reset {
+  font-size: 10.5px;
+  color: var(--v2-text-text-faint, #888888);
+}
+
+.agy-quota-track {
+  position: relative;
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--v2-background-bg-layer-02, rgba(255, 255, 255, 0.1));
+}
+
+.agy-quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--v2-state-fg-success, #4ade80);
+  transition: width 160ms ease;
+}
+.agy-quota-fill[data-tone="low"] {
+  background: var(--v2-state-fg-warning, #f59e0b);
+}
+.agy-quota-fill[data-tone="critical"] {
+  background: var(--v2-state-fg-danger, #f87171);
+}
+
 .agy-actions {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -411,6 +592,10 @@ interface AcpRpcClient {
     input: Record<string, never>,
     options?: RpcCallOptions,
   ): Promise<{ readonly modelCount: number }>
+  getUsage(
+    input: { readonly force?: boolean },
+    options?: RpcCallOptions,
+  ): Promise<AgyUsageRpcResult>
 }
 
 export default Plugin.define({
@@ -432,6 +617,11 @@ export default Plugin.define({
     const requestGen = new Map<string, number>()
     const appliedGen = new Map<string, number>()
     const fetchStatePromises = new Map<string, Promise<void>>()
+    const [usageSnapshot, setUsageSnapshot] = createSignal<AgyQuotaSnapshot | null>(null)
+    const [usageLoading, setUsageLoading] = createSignal(false)
+    const [usageError, setUsageError] = createSignal<string | null>(null)
+    let usageInFlight: Promise<void> | null = null
+    let usageRequestSeq = 0
 
     const nextGen = (sessionID: string): number => {
       const g = (requestGen.get(sessionID) ?? 0) + 1
@@ -586,6 +776,40 @@ export default Plugin.define({
       )
     }
 
+    // Lazily fetch Antigravity quota ONLY when the popover opens or the user
+    // clicks Refresh — never background-polled. Server side enforces 90s TTL
+    // + single-flight deduplication across callers.
+    const fetchUsage = (directory?: string, force = false): Promise<void> => {
+      if (ctx.signal.aborted) return Promise.resolve()
+      if (usageInFlight && !force) return usageInFlight
+      const seq = ++usageRequestSeq
+      setUsageLoading(true)
+      if (force) setUsageError(null)
+      const p: Promise<void> = getRpc()
+        .getUsage({ force }, buildOpts(directory))
+        .then((res: AgyUsageRpcResult) => {
+          if (ctx.signal.aborted || seq !== usageRequestSeq) return
+          if (res.ok && res.snapshot) {
+            setUsageSnapshot(res.snapshot)
+            setUsageError(null)
+          } else {
+            setUsageError(res.error ?? "Failed to load Antigravity quota.")
+          }
+        })
+        .catch((err) => {
+          if (ctx.signal.aborted || seq !== usageRequestSeq) return
+          setUsageError(fmtErr(err))
+        })
+        .finally(() => {
+          if (usageInFlight === p) usageInFlight = null
+          if (!ctx.signal.aborted && seq === usageRequestSeq) {
+            setUsageLoading(false)
+          }
+        })
+      usageInFlight = p
+      return p
+    }
+
     function AcpControlsPopover(input: ComposerPillMenuProps) {
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<AcpMode | null>(null)
@@ -599,11 +823,14 @@ export default Plugin.define({
       const directory = () => input.session.directory
       const state = () => getSessionSignal(sessionID())[0]()
 
-      // Refresh live status each time the popover opens or navigates to another session
+      // Refresh live status & lazily fetch quota when the popover opens
       createEffect(() => {
         const sid = sessionID()
         const dir = directory()
-        untrack(() => fetchState(sid, dir, true))
+        untrack(() => {
+          void fetchState(sid, dir, true)
+          void fetchUsage(dir, false)
+        })
       })
 
       // Live countdown ticker only while popover is open AND cooldown is active
@@ -616,6 +843,17 @@ export default Plugin.define({
           setNow(t)
           if (t >= until) clearInterval(id)
         }, 1000)
+        onCleanup(() => clearInterval(id))
+      })
+
+      // Gently update reset countdowns once per minute ONLY while popover is open
+      createEffect(() => {
+        const snap = usageSnapshot()
+        if (!snap || !snap.groups.some((g) => g.buckets.some((b) => Boolean(b.resetAt)))) return
+        setNow(Date.now())
+        const id = setInterval(() => {
+          setNow(Date.now())
+        }, 60_000)
         onCleanup(() => clearInterval(id))
       })
 
@@ -768,6 +1006,8 @@ export default Plugin.define({
       const bridgeHintId = `${uid}-bridge-hint`
       const mcpHeadingId = `${uid}-mcp`
       const mcpHintId = `${uid}-mcp-hint`
+      const quotaHeadingId = `${uid}-quota`
+      const displayPlanTier = () => usageSnapshot()?.planTier ?? state()?.planTier ?? null
 
       return (
         <div class="agy-pop">
@@ -925,6 +1165,112 @@ export default Plugin.define({
             </div>
           </Show>
 
+          <div class="agy-sec">
+            <div class="agy-sec-head">
+              <div class="agy-quota-head-left">
+                <span id={quotaHeadingId} class="agy-sec-title">
+                  Quota
+                </span>
+                <Show when={displayPlanTier()}>
+                  {(tier) => <span class="agy-chip">{tier()}</span>}
+                </Show>
+              </div>
+              <button
+                type="button"
+                class="agy-quota-refresh"
+                aria-label="Refresh Antigravity quota"
+                disabled={usageLoading()}
+                onClick={() => void fetchUsage(directory(), true)}
+              >
+                <Show
+                  when={usageLoading()}
+                  fallback={<ctx.ui.Icon name="refresh" size="small" />}
+                >
+                  <ctx.ui.Loader size="small" />
+                </Show>
+                <span>Refresh</span>
+              </button>
+            </div>
+
+            <div role="region" aria-labelledby={quotaHeadingId} class="agy-quota-card">
+              <Show when={usageLoading() && !usageSnapshot() && !usageError()}>
+                <div class="agy-quota-loading">
+                  <ctx.ui.Loader size="small" />
+                  <span>Checking Antigravity quota...</span>
+                </div>
+              </Show>
+
+              <Show when={usageError()}>
+                {(errText) => (
+                  <div role="alert" class="agy-alert" data-tone="danger" title={errText()}>
+                    <span class="agy-alert-icon" aria-hidden="true">
+                      <ctx.ui.Icon name="circle-exclamation" size="small" />
+                    </span>
+                    <span class="agy-alert-body">{errText()}</span>
+                  </div>
+                )}
+              </Show>
+
+              <Show when={usageSnapshot()}>
+                {(snap) => (
+                  <Show
+                    when={snap().groups.length > 0}
+                    fallback={<p class="agy-hint">No quota buckets returned.</p>}
+                  >
+                    <For each={snap().groups}>
+                      {(group) => (
+                        <div class="agy-quota-group">
+                          <div class="agy-quota-group-name">{group.name}</div>
+                          <For each={group.buckets}>
+                            {(bucket) => {
+                              const winLabel = () => formatQuotaWindow(bucket.window)
+                              const pctText = () => formatQuotaPct(bucket.remainingPercent)
+                              const tone = () => quotaBarTone(bucket.remainingPercent)
+                              const resetText = () => formatQuotaReset(bucket.resetAt, now())
+                              const fillWidth = () =>
+                                `${Math.max(0, Math.min(100, bucket.remainingPercent))}%`
+                              return (
+                                <div class="agy-quota-row">
+                                  <div class="agy-quota-row-meta">
+                                    <span class="agy-quota-win">{winLabel()}</span>
+                                    <span class="agy-quota-vals">
+                                      <span class="agy-quota-pct" data-tone={tone()}>
+                                        {pctText()}
+                                      </span>
+                                      <Show when={resetText()}>
+                                        {(reset) => (
+                                          <span class="agy-quota-reset">{`· ${reset()}`}</span>
+                                        )}
+                                      </Show>
+                                    </span>
+                                  </div>
+                                  <div
+                                    role="progressbar"
+                                    aria-label={`${group.name} ${winLabel()} remaining`}
+                                    aria-valuemin={0}
+                                    aria-valuemax={100}
+                                    aria-valuenow={Math.round(bucket.remainingPercent)}
+                                    class="agy-quota-track"
+                                  >
+                                    <div
+                                      class="agy-quota-fill"
+                                      data-tone={tone()}
+                                      style={{ width: fillWidth() }}
+                                    />
+                                  </div>
+                                </div>
+                              )
+                            }}
+                          </For>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                )}
+              </Show>
+            </div>
+          </div>
+
           <div class="agy-actions">
             <ctx.ui.Button
               size="small"
@@ -1055,6 +1401,11 @@ export default Plugin.define({
       for (const t of startingPollTimers.values()) clearTimeout(t)
       startingPollTimers.clear()
       startingPollAttempts.clear()
+      usageInFlight = null
+      usageRequestSeq += 1
+      setUsageSnapshot(null)
+      setUsageError(null)
+      setUsageLoading(false)
     }
   },
 })

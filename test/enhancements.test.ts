@@ -645,7 +645,12 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       }
 
       // Server-side slash commands work across OpenChamber, TUI, and Desktop.
-      expect([...mock.commands.keys()].sort()).toEqual(["agy-codemode", "agy-mcp", "agy-mode"])
+      expect([...mock.commands.keys()].sort()).toEqual([
+        "agy-codemode",
+        "agy-mcp",
+        "agy-mode",
+        "agy-usage",
+      ])
 
       await Effect.runPromise(
         mock.commands.get("agy-mode")!.execute({

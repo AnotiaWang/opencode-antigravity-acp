@@ -9,6 +9,36 @@ export interface AcpMcpServerSummary {
   readonly enabled: boolean
 }
 
+export interface AgyQuotaBucket {
+  readonly id: string
+  readonly name: string
+  readonly window: string
+  readonly windowSeconds: number | null
+  readonly remainingFraction: number
+  readonly remainingPercent: number
+  readonly usedPercent: number
+  readonly resetAt: string | null
+}
+
+export interface AgyQuotaGroup {
+  readonly name: string
+  readonly description: string | null
+  readonly buckets: readonly AgyQuotaBucket[]
+}
+
+export interface AgyQuotaSnapshot {
+  readonly fetchedAt: number
+  readonly planTier: string | null
+  readonly groups: readonly AgyQuotaGroup[]
+}
+
+export interface AgyUsageRpcResult {
+  readonly ok: boolean
+  readonly snapshot: AgyQuotaSnapshot | null
+  readonly error: string | null
+  readonly cached: boolean
+}
+
 export interface AcpSessionState {
   readonly sessionID: string
   readonly mode: AcpMode
@@ -25,6 +55,7 @@ export interface AcpSessionState {
   readonly extraDirs: readonly string[]
   readonly passthroughMcpServers: readonly string[]
   readonly availableMcpServers: readonly AcpMcpServerSummary[]
+  readonly planTier: string | null
 }
 
 const sessionIdSchema = {
@@ -50,6 +81,73 @@ const mcpServerSummarySchema = {
   additionalProperties: false,
 } as const
 
+const nullableStringSchema = {
+  anyOf: [{ type: "string" }, { type: "null" }],
+} as const
+
+const nullableNumberSchema = {
+  anyOf: [{ type: "number" }, { type: "null" }],
+} as const
+
+const quotaBucketSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    name: { type: "string" },
+    window: { type: "string" },
+    windowSeconds: nullableNumberSchema,
+    remainingFraction: { type: "number" },
+    remainingPercent: { type: "number" },
+    usedPercent: { type: "number" },
+    resetAt: nullableStringSchema,
+  },
+  required: [
+    "id",
+    "name",
+    "window",
+    "windowSeconds",
+    "remainingFraction",
+    "remainingPercent",
+    "usedPercent",
+    "resetAt",
+  ],
+  additionalProperties: false,
+} as const
+
+const quotaGroupSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    description: nullableStringSchema,
+    buckets: { type: "array", items: quotaBucketSchema },
+  },
+  required: ["name", "description", "buckets"],
+  additionalProperties: false,
+} as const
+
+const quotaSnapshotSchema = {
+  type: "object",
+  properties: {
+    fetchedAt: { type: "number" },
+    planTier: nullableStringSchema,
+    groups: { type: "array", items: quotaGroupSchema },
+  },
+  required: ["fetchedAt", "planTier", "groups"],
+  additionalProperties: false,
+} as const
+
+const usageResultSchema = {
+  type: "object",
+  properties: {
+    ok: { type: "boolean" },
+    snapshot: { anyOf: [quotaSnapshotSchema, { type: "null" }] },
+    error: nullableStringSchema,
+    cached: { type: "boolean" },
+  },
+  required: ["ok", "snapshot", "error", "cached"],
+  additionalProperties: false,
+} as const
+
 const stateSchema = {
   type: "object",
   properties: {
@@ -57,17 +155,18 @@ const stateSchema = {
     mode: { type: "string", enum: modeEnum },
     codeModeEnabled: { type: "boolean" },
     starting: { type: "boolean" },
-    acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
+    acpSessionId: nullableStringSchema,
     connected: { type: "boolean" },
     busy: { type: "boolean" },
     modelCount: { type: "number" },
     relayedToolCount: { type: "number" },
-    lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
-    cooldownUntil: { anyOf: [{ type: "number" }, { type: "null" }] },
+    lastError: nullableStringSchema,
+    cooldownUntil: nullableNumberSchema,
     sandboxEnabled: { type: "boolean" },
     extraDirs: { type: "array", items: { type: "string" } },
     passthroughMcpServers: { type: "array", items: { type: "string" } },
     availableMcpServers: { type: "array", items: mcpServerSummarySchema },
+    planTier: nullableStringSchema,
   },
   required: [
     "sessionID",
@@ -85,6 +184,7 @@ const stateSchema = {
     "extraDirs",
     "passthroughMcpServers",
     "availableMcpServers",
+    "planTier",
   ],
   additionalProperties: false,
 } as const
@@ -161,6 +261,16 @@ export const AcpRpc = Rpc.define({
         required: ["modelCount"],
         additionalProperties: false,
       },
+    },
+    getUsage: {
+      input: {
+        type: "object",
+        properties: {
+          force: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: usageResultSchema,
     },
   },
   events: {},
