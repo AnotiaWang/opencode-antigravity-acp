@@ -20,6 +20,7 @@ import {
 } from "@opencode/plugin/gui"
 import {
   AcpRpc,
+  type AcpMcpPassthroughMode,
   type AcpMode,
   type AcpSessionState,
   type AgyQuotaSnapshot,
@@ -57,6 +58,36 @@ const MODE_OPTIONS: ReadonlyArray<{
   },
   { id: "default", label: "Ask", detail: "Prompts before file edits and shell commands." },
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
+]
+
+const MCP_MODE_OPTIONS: ReadonlyArray<{
+  readonly id: AcpMcpPassthroughMode
+  readonly label: string
+  readonly detail: string
+}> = [
+  {
+    id: "off",
+    label: "Off",
+    detail: "Direct MCP passthrough is off (zero OpenCode MCP servers attached to agy acp).",
+  },
+  {
+    id: "manual",
+    label: "Manual",
+    detail:
+      "Selected servers attach directly to agy acp (~20k-token shared eager schema budget; keep to high-frequency servers).",
+  },
+  {
+    id: "dedup",
+    label: "Dedup",
+    detail:
+      "Auto-attaches enabled OpenCode MCPs except those already active in agy (also skips duplicate top-level tools in the oc relay).",
+  },
+  {
+    id: "all",
+    label: "All",
+    detail:
+      "Auto-attaches all enabled OpenCode MCP servers regardless of agy duplicates (~20k-token shared eager schema budget).",
+  },
 ]
 
 function fmtErr(e: unknown): string {
@@ -356,6 +387,54 @@ const css = `
   color: var(--v2-text-text-muted, #9a9a9a);
 }
 
+.agy-mcp-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--v2-background-bg-base, #161616);
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+}
+
+.agy-mcp-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-block-size: 26px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--v2-text-text-muted, #aeaeae);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 15px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+.agy-mcp-mode-btn:hover:not(:disabled, [aria-pressed="true"]) {
+  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
+  color: var(--v2-text-text-base, #fafafa);
+}
+.agy-mcp-mode-btn[aria-pressed="true"] {
+  background: var(--v2-background-bg-layer-02, #2e2e2e);
+  color: var(--v2-text-text-base, #fafafa);
+  box-shadow: var(--v2-elevation-elements, inset 0 0 0 0.5px rgba(255, 255, 255, 0.14));
+  font-weight: 540;
+}
+.agy-mcp-mode-btn:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
+  outline-offset: 1px;
+}
+.agy-mcp-mode-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .agy-mcp-list {
   display: flex;
   flex-direction: column;
@@ -393,7 +472,7 @@ const css = `
   border-color: rgba(255, 255, 255, 0.16);
 }
 .agy-mcp-btn:disabled {
-  opacity: 0.5;
+  opacity: 0.65;
   cursor: default;
 }
 .agy-mcp-name {
@@ -401,6 +480,32 @@ const css = `
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.agy-mcp-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.agy-mcp-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+  white-space: nowrap;
+  background: var(--v2-background-bg-layer-02, #2e2e2e);
+  color: var(--v2-text-text-muted, #aeaeae);
+}
+.agy-mcp-badge[data-tone="agy"] {
+  background: var(--v2-state-bg-warning, rgba(120, 53, 15, 0.35));
+  color: var(--v2-state-fg-warning, #fcd34d);
+}
+.agy-mcp-badge[data-tone="skipped"] {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--v2-text-text-faint, #888888);
 }
 .agy-mcp-tag {
   flex-shrink: 0;
@@ -583,6 +688,13 @@ interface AcpRpcClient {
       readonly sessionID: string
       readonly serverName: string
       readonly enabled: boolean
+    },
+    options?: RpcCallOptions,
+  ): Promise<AcpSessionState>
+  setMcpPassthroughMode(
+    input: {
+      readonly sessionID: string
+      readonly mode: AcpMcpPassthroughMode
     },
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
@@ -814,6 +926,7 @@ export default Plugin.define({
       const uid = createUniqueId()
       const [modeSaving, setModeSaving] = createSignal<AcpMode | null>(null)
       const [codeModeSaving, setCodeModeSaving] = createSignal(false)
+      const [mcpModeSaving, setMcpModeSaving] = createSignal<AcpMcpPassthroughMode | null>(null)
       const [mcpSaving, setMcpSaving] = createSignal<string | null>(null)
       const [reloading, setReloading] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
@@ -860,8 +973,12 @@ export default Plugin.define({
       const activeMode = (): AcpMode => state()?.mode ?? "auto"
       const codeModeEnabled = () => state()?.codeModeEnabled ?? true
       const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[1]
+      const mcpMode = (): AcpMcpPassthroughMode => state()?.mcpPassthroughMode ?? "manual"
+      const activeMcpModeMeta = () =>
+        MCP_MODE_OPTIONS.find((m) => m.id === mcpMode()) ?? MCP_MODE_OPTIONS[1]
       const availableMcps = () => state()?.availableMcpServers ?? []
       const directMcpCount = () => state()?.passthroughMcpServers?.length ?? 0
+      const agyMcpCount = () => state()?.agyMcpCount ?? 0
 
       const cooldownSeconds = () => {
         const until = state()?.cooldownUntil
@@ -956,6 +1073,26 @@ export default Plugin.define({
           setActionError(fmtErr(err))
         } finally {
           setCodeModeSaving(false)
+        }
+      }
+
+      const selectMcpMode = async (nextMode: AcpMcpPassthroughMode) => {
+        if (mcpModeSaving() !== null || mcpMode() === nextMode) return
+        const sid = sessionID()
+        const dir = directory()
+        setActionError(null)
+        setMcpModeSaving(nextMode)
+        const gen = nextGen(sid)
+        try {
+          const next = await getRpc().setMcpPassthroughMode(
+            { sessionID: sid, mode: nextMode },
+            buildOpts(dir),
+          )
+          updateSessionState(sid, next, gen)
+        } catch (err) {
+          setActionError(fmtErr(err))
+        } finally {
+          setMcpModeSaving(null)
         }
       }
 
@@ -1122,45 +1259,103 @@ export default Plugin.define({
             </p>
           </div>
 
-          <Show when={availableMcps().length > 0}>
+          <Show when={availableMcps().length > 0 || mcpMode() !== "manual"}>
             <div class="agy-sec">
               <div class="agy-sec-head">
                 <span id={mcpHeadingId} class="agy-sec-title">
                   Direct MCP passthrough
                 </span>
                 <span class="agy-sec-badge">
-                  {directMcpCount() > 0 ? `${directMcpCount()} active` : "None"}
+                  {mcpMode() === "off"
+                    ? "Off"
+                    : directMcpCount() > 0
+                      ? `${directMcpCount()} active`
+                      : "None"}
+                  {agyMcpCount() > 0 ? ` · ${agyMcpCount()} in agy` : ""}
                 </span>
               </div>
-              <div role="group" aria-labelledby={mcpHeadingId} class="agy-mcp-list">
-                <For each={availableMcps()}>
-                  {(srv) => {
-                    const saving = () => mcpSaving() === srv.name
+              <div role="group" aria-labelledby={mcpHeadingId} class="agy-mcp-mode-seg">
+                <For each={MCP_MODE_OPTIONS}>
+                  {(opt) => {
+                    const selected = () => mcpMode() === opt.id
+                    const saving = () => mcpModeSaving() === opt.id
                     return (
                       <button
                         type="button"
-                        class="agy-mcp-btn"
-                        aria-pressed={srv.enabled}
+                        class="agy-mcp-mode-btn"
+                        aria-pressed={selected()}
                         aria-describedby={mcpHintId}
-                        disabled={srv.disabled || mcpSaving() !== null}
-                        onClick={() => void togglePassthroughMcp(srv.name, !srv.enabled)}
+                        disabled={mcpModeSaving() !== null || mcpSaving() !== null}
+                        onClick={() => void selectMcpMode(opt.id)}
                       >
-                        <span class="agy-mcp-name">{srv.name}</span>
-                        <span class="agy-mcp-tag">
-                          <Show
-                            when={!saving()}
-                            fallback={<ctx.ui.Loader size="small" />}
-                          >
-                            {srv.disabled ? "disabled" : srv.enabled ? `${srv.type} · ON` : srv.type}
-                          </Show>
-                        </span>
+                        <Show when={saving()}>
+                          <ctx.ui.Loader size="small" />
+                        </Show>
+                        <span>{opt.label}</span>
                       </button>
                     )
                   }}
                 </For>
               </div>
+              <Show when={availableMcps().length > 0}>
+                <div role="group" aria-labelledby={mcpHeadingId} class="agy-mcp-list">
+                  <For each={availableMcps()}>
+                    {(srv) => {
+                      const saving = () => mcpSaving() === srv.name
+                      const dupTitle = () =>
+                        srv.duplicateOf
+                          ? `Already active in agy as "${srv.duplicateOf.agyName}" (matched by ${srv.duplicateOf.matchBy}, ${srv.duplicateOf.source})`
+                          : undefined
+                      return (
+                        <button
+                          type="button"
+                          class="agy-mcp-btn"
+                          aria-pressed={srv.enabled}
+                          aria-describedby={mcpHintId}
+                          title={dupTitle()}
+                          disabled={
+                            srv.disabled ||
+                            mcpMode() !== "manual" ||
+                            mcpSaving() !== null ||
+                            mcpModeSaving() !== null
+                          }
+                          onClick={() => void togglePassthroughMcp(srv.name, !srv.enabled)}
+                        >
+                          <span class="agy-mcp-name">{srv.name}</span>
+                          <span class="agy-mcp-tags">
+                            <Show when={srv.duplicateOf}>
+                              <span class="agy-mcp-badge" data-tone="agy" title={dupTitle()}>
+                                in agy
+                              </span>
+                            </Show>
+                            <Show when={srv.skippedByDedup}>
+                              <span class="agy-mcp-badge" data-tone="skipped" title={dupTitle()}>
+                                skipped
+                              </span>
+                            </Show>
+                            <span class="agy-mcp-tag">
+                              <Show
+                                when={!saving()}
+                                fallback={<ctx.ui.Loader size="small" />}
+                              >
+                                {srv.disabled
+                                  ? "disabled"
+                                  : srv.skippedByDedup
+                                    ? srv.type
+                                    : srv.enabled
+                                      ? `${srv.type} · ON`
+                                      : srv.type}
+                              </Show>
+                            </span>
+                          </span>
+                        </button>
+                      )
+                    }}
+                  </For>
+                </div>
+              </Show>
               <p id={mcpHintId} class="agy-hint">
-                Selected servers attach directly to agy acp (~20k-token shared eager schema budget; keep to high-frequency servers).
+                {activeMcpModeMeta().detail}
               </p>
             </div>
           </Show>

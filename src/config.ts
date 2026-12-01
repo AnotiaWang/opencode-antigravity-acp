@@ -1,6 +1,8 @@
 import path from "node:path"
 import type { AcpMcpServer } from "./acp-client.js"
-import type { AcpMode } from "./rpc.js"
+import type { AcpMcpPassthroughMode, AcpMode } from "./rpc.js"
+
+export type { AcpMcpPassthroughMode }
 
 export interface OpenCodeMcpServerConfig {
   readonly type: "local" | "remote"
@@ -17,6 +19,7 @@ export interface ResolvedPluginConfig {
   readonly sandbox: boolean
   readonly extraDirs: readonly string[]
   readonly passthroughMcpServers: readonly string[]
+  readonly mcpPassthroughMode: AcpMcpPassthroughMode
   readonly defaultMode: AcpMode
 }
 
@@ -76,6 +79,70 @@ export function parseAcpMode(raw: unknown): AcpMode | undefined {
   return undefined
 }
 
+/** Parses user-supplied MCP passthrough mode strings and friendly aliases. */
+export function parseMcpPassthroughMode(raw: unknown): AcpMcpPassthroughMode | undefined {
+  if (typeof raw !== "string") return undefined
+  const normalized = raw.trim().toLowerCase()
+  if (
+    normalized === "off" ||
+    normalized === "none" ||
+    normalized === "disabled" ||
+    normalized === "false" ||
+    normalized === "0"
+  ) {
+    return "off"
+  }
+  if (
+    normalized === "manual" ||
+    normalized === "selected" ||
+    normalized === "allowlist" ||
+    normalized === "custom"
+  ) {
+    return "manual"
+  }
+  if (
+    normalized === "dedup" ||
+    normalized === "dedupe" ||
+    normalized === "non-duplicate" ||
+    normalized === "non_duplicate" ||
+    normalized === "nonduplicate" ||
+    normalized === "unique" ||
+    normalized === "auto"
+  ) {
+    return "dedup"
+  }
+  if (normalized === "all" || normalized === "*") {
+    return "all"
+  }
+  return undefined
+}
+
+function extractMcpServerShorthand(tokens: readonly string[]): {
+  readonly mode?: AcpMcpPassthroughMode
+  readonly servers: string[]
+} {
+  if (tokens.length === 1) {
+    const normalized = tokens[0].trim().toLowerCase()
+    if (normalized === "*" || normalized === "all") {
+      return { mode: "all", servers: [] }
+    }
+    if (
+      normalized === "dedup" ||
+      normalized === "dedupe" ||
+      normalized === "non-duplicate" ||
+      normalized === "non_duplicate" ||
+      normalized === "nonduplicate" ||
+      normalized === "unique"
+    ) {
+      return { mode: "dedup", servers: [] }
+    }
+    if (normalized === "off" || normalized === "none") {
+      return { mode: "off", servers: [] }
+    }
+  }
+  return { servers: [...tokens] }
+}
+
 /**
  * Resolves plugin launch and behavior configuration from OpenCode `ctx.options`
  * and process environment variables. Environment variables take precedence when
@@ -102,11 +169,22 @@ export function resolvePluginConfig(
     ...parseStringList(env.ANTIGRAVITY_ACP_ADD_DIRS, path.delimiter),
   ])
 
-  const passthroughMcpServers = uniqueStrings([
+  const optServerTokens = uniqueStrings([
     ...parseStringList(options?.passthroughMcpServers),
     ...parseStringList(options?.mcpServers),
-    ...parseStringList(env.ANTIGRAVITY_ACP_MCP_SERVERS, ","),
   ])
+  const envServerTokens = parseStringList(env.ANTIGRAVITY_ACP_MCP_SERVERS, ",")
+  const optShorthand = extractMcpServerShorthand(optServerTokens)
+  const envShorthand = extractMcpServerShorthand(envServerTokens)
+
+  const passthroughMcpServers = uniqueStrings([...optShorthand.servers, ...envShorthand.servers])
+
+  const envMcpMode = parseMcpPassthroughMode(env.ANTIGRAVITY_ACP_MCP_MODE)
+  const optMcpMode =
+    parseMcpPassthroughMode(options?.mcpPassthroughMode) ??
+    parseMcpPassthroughMode(options?.mcpMode)
+  const mcpPassthroughMode: AcpMcpPassthroughMode =
+    envMcpMode ?? optMcpMode ?? envShorthand.mode ?? optShorthand.mode ?? "manual"
 
   const optDefaultMode = parseAcpMode(options?.defaultMode)
   const defaultMode: AcpMode = turbo ? "turbo" : (optDefaultMode ?? "auto")
@@ -116,6 +194,7 @@ export function resolvePluginConfig(
     sandbox,
     extraDirs,
     passthroughMcpServers,
+    mcpPassthroughMode,
     defaultMode,
   }
 }

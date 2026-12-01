@@ -1,12 +1,21 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
 export type AcpMode = "turbo" | "auto" | "accept-edits" | "default" | "plan"
+export type AcpMcpPassthroughMode = "off" | "manual" | "dedup" | "all"
+
+export interface AcpMcpDuplicateInfo {
+  readonly agyName: string
+  readonly matchBy: "name" | "url" | "command"
+  readonly source: "global" | "workspace" | "plugin"
+}
 
 export interface AcpMcpServerSummary {
   readonly name: string
   readonly type: "local" | "remote"
   readonly disabled: boolean
   readonly enabled: boolean
+  readonly duplicateOf?: AcpMcpDuplicateInfo
+  readonly skippedByDedup?: boolean
 }
 
 export interface AgyQuotaBucket {
@@ -53,6 +62,8 @@ export interface AcpSessionState {
   readonly cooldownUntil: number | null
   readonly sandboxEnabled: boolean
   readonly extraDirs: readonly string[]
+  readonly mcpPassthroughMode: AcpMcpPassthroughMode
+  readonly agyMcpCount: number
   readonly passthroughMcpServers: readonly string[]
   readonly availableMcpServers: readonly AcpMcpServerSummary[]
   readonly planTier: string | null
@@ -68,6 +79,18 @@ const sessionIdSchema = {
 } as const
 
 const modeEnum = ["turbo", "auto", "accept-edits", "default", "plan"] as const
+const mcpPassthroughModeEnum = ["off", "manual", "dedup", "all"] as const
+
+const mcpDuplicateInfoSchema = {
+  type: "object",
+  properties: {
+    agyName: { type: "string" },
+    matchBy: { type: "string", enum: ["name", "url", "command"] },
+    source: { type: "string", enum: ["global", "workspace", "plugin"] },
+  },
+  required: ["agyName", "matchBy", "source"],
+  additionalProperties: false,
+} as const
 
 const mcpServerSummarySchema = {
   type: "object",
@@ -76,6 +99,8 @@ const mcpServerSummarySchema = {
     type: { type: "string", enum: ["local", "remote"] },
     disabled: { type: "boolean" },
     enabled: { type: "boolean" },
+    duplicateOf: mcpDuplicateInfoSchema,
+    skippedByDedup: { type: "boolean" },
   },
   required: ["name", "type", "disabled", "enabled"],
   additionalProperties: false,
@@ -164,6 +189,8 @@ const stateSchema = {
     cooldownUntil: nullableNumberSchema,
     sandboxEnabled: { type: "boolean" },
     extraDirs: { type: "array", items: { type: "string" } },
+    mcpPassthroughMode: { type: "string", enum: mcpPassthroughModeEnum },
+    agyMcpCount: { type: "number" },
     passthroughMcpServers: { type: "array", items: { type: "string" } },
     availableMcpServers: { type: "array", items: mcpServerSummarySchema },
     planTier: nullableStringSchema,
@@ -182,6 +209,8 @@ const stateSchema = {
     "cooldownUntil",
     "sandboxEnabled",
     "extraDirs",
+    "mcpPassthroughMode",
+    "agyMcpCount",
     "passthroughMcpServers",
     "availableMcpServers",
     "planTier",
@@ -229,6 +258,18 @@ export const AcpRpc = Rpc.define({
           enabled: { type: "boolean" },
         },
         required: ["sessionID", "serverName", "enabled"],
+        additionalProperties: false,
+      },
+      output: stateSchema,
+    },
+    setMcpPassthroughMode: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          mode: { type: "string", enum: mcpPassthroughModeEnum },
+        },
+        required: ["sessionID", "mode"],
         additionalProperties: false,
       },
       output: stateSchema,

@@ -9,9 +9,16 @@ import {
 import {
   normalizeExtraDirs,
   parseAcpMode,
+  parseMcpPassthroughMode,
   resolvePluginConfig,
   toAcpMcpServer,
 } from "../src/config.js"
+import {
+  normalizeMcpServerName,
+  normalizeMcpUrl,
+  normalizeStdioSignature,
+  type AgyMcpServerDescriptor,
+} from "../src/agy-mcp-discovery.js"
 import {
   ACP_PROVIDER_ID,
   TEXT_ONLY_HANDOFF_HEADER,
@@ -191,6 +198,7 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       sandbox: false,
       extraDirs: [],
       passthroughMcpServers: [],
+      mcpPassthroughMode: "manual",
       defaultMode: "auto",
     })
 
@@ -208,16 +216,18 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       sandbox: true,
       extraDirs: ["/repo/a", "/repo/b"],
       passthroughMcpServers: ["context7", "github"],
+      mcpPassthroughMode: "manual",
       defaultMode: "turbo",
     })
 
     const envOverride = resolvePluginConfig(
-      { turbo: true, sandbox: true },
+      { turbo: true, sandbox: true, mcpPassthroughMode: "all" },
       {
         ANTIGRAVITY_ACP_TURBO: "0",
         ANTIGRAVITY_ACP_SANDBOX: "off",
         ANTIGRAVITY_ACP_ADD_DIRS: `/x${path.delimiter}/y`,
         ANTIGRAVITY_ACP_MCP_SERVERS: "linear, context7",
+        ANTIGRAVITY_ACP_MCP_MODE: "non-duplicate",
       },
     )
     expect(envOverride).toEqual({
@@ -225,7 +235,41 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       sandbox: false,
       extraDirs: ["/x", "/y"],
       passthroughMcpServers: ["linear", "context7"],
+      mcpPassthroughMode: "dedup",
       defaultMode: "auto",
+    })
+  })
+
+  test("parseMcpPassthroughMode and resolvePluginConfig support friendly aliases and shorthands", () => {
+    expect(parseMcpPassthroughMode("off")).toBe("off")
+    expect(parseMcpPassthroughMode("none")).toBe("off")
+    expect(parseMcpPassthroughMode("manual")).toBe("manual")
+    expect(parseMcpPassthroughMode("selected")).toBe("manual")
+    expect(parseMcpPassthroughMode("dedup")).toBe("dedup")
+    expect(parseMcpPassthroughMode("non-duplicate")).toBe("dedup")
+    expect(parseMcpPassthroughMode("unique")).toBe("dedup")
+    expect(parseMcpPassthroughMode("auto")).toBe("dedup")
+    expect(parseMcpPassthroughMode("all")).toBe("all")
+    expect(parseMcpPassthroughMode("*")).toBe("all")
+    expect(parseMcpPassthroughMode("bogus")).toBeUndefined()
+
+    expect(resolvePluginConfig({ mcpMode: "unique" }, {}).mcpPassthroughMode).toBe("dedup")
+    expect(resolvePluginConfig({ passthroughMcpServers: ["*"] }, {})).toMatchObject({
+      mcpPassthroughMode: "all",
+      passthroughMcpServers: [],
+    })
+    expect(resolvePluginConfig({}, { ANTIGRAVITY_ACP_MCP_SERVERS: "non-duplicate" })).toMatchObject({
+      mcpPassthroughMode: "dedup",
+      passthroughMcpServers: [],
+    })
+    expect(
+      resolvePluginConfig(
+        { passthroughMcpServers: ["all"] },
+        { ANTIGRAVITY_ACP_MCP_MODE: "off" },
+      ),
+    ).toMatchObject({
+      mcpPassthroughMode: "off",
+      passthroughMcpServers: [],
     })
   })
 
@@ -509,6 +553,7 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
     const { ctx, store } = makeMockCtx()
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
       pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
       createProc: () => {
         const p = makeFakeProc()
         procs.push(p)
@@ -524,13 +569,17 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       ])
 
       const stateAfterEnable = await bridge.setPassthroughMcp("ses-mcp", "context7", true)
+      expect(stateAfterEnable.mcpPassthroughMode).toBe("manual")
       expect(stateAfterEnable.passthroughMcpServers).toEqual(["context7"])
       expect(stateAfterEnable.availableMcpServers).toEqual([
         { name: "context7", type: "remote", disabled: false, enabled: true },
         { name: "disabledSrv", type: "remote", disabled: true, enabled: false },
         { name: "localfs", type: "local", disabled: false, enabled: false },
       ])
-      expect(store.get("antigravity-acp:passthrough-mcp:v1")).toEqual(["context7"])
+      expect(store.get("antigravity-acp:passthrough-mcp:v2")).toEqual({
+        mode: "manual",
+        servers: ["context7"],
+      })
 
       const lm = bridge.createLanguageModel("gemini-4-neon")
       await readAllParts(
@@ -673,6 +722,34 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       expect(mock.notices.at(-1)?.text).toContain("context7 (remote): DIRECT ON")
 
       await Effect.runPromise(
+        mock.commands.get("agy-mcp")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "dedup" },
+          delivery: "now",
+        }),
+      )
+      expect(mock.notices.at(-1)?.text).toContain('Direct MCP passthrough mode set to "dedup"')
+      expect(mock.notices.at(-1)?.text).toContain("mode: dedup")
+
+      await Effect.runPromise(
+        mock.commands.get("agy-mcp")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "mode all" },
+          delivery: "now",
+        }),
+      )
+      expect(mock.notices.at(-1)?.text).toContain('Direct MCP passthrough mode set to "all"')
+
+      await Effect.runPromise(
+        mock.commands.get("agy-mcp")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "off" },
+          delivery: "now",
+        }),
+      )
+      expect(mock.notices.at(-1)?.text).toContain('Direct MCP passthrough mode set to "off"')
+
+      await Effect.runPromise(
         mock.commands.get("agy-codemode")!.execute({
           sessionID: "ses-cmd",
           prompt: { text: "off" },
@@ -682,6 +759,354 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       expect(mock.notices.at(-1)?.text).toContain("Pure ACP")
     } finally {
       await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+    }
+  })
+
+  test("MCP passthrough modes (off | manual | dedup | all) deduplicate against active agy MCPs and react to live changes", async () => {
+    const procs: any[] = []
+    let activeAgyMcps: AgyMcpServerDescriptor[] = [
+      {
+        name: "Figma",
+        normalizedName: normalizeMcpServerName("Figma"),
+        transport: "http",
+        normalizedUrl: normalizeMcpUrl("https://mcp.figma.com/mcp"),
+        source: "global",
+        sourcePath: "/mock/global/mcp_config.json",
+      },
+      {
+        name: "fs-native",
+        normalizedName: "fs-native",
+        transport: "stdio",
+        normalizedCommand: normalizeStdioSignature([
+          "npx",
+          "-y",
+          "@modelcontextprotocol/server-filesystem",
+          "/repo",
+        ]),
+        source: "workspace",
+        sourcePath: "/mock/.agents/mcp_config.json",
+      },
+    ]
+
+    const { ctx, store } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => activeAgyMcps,
+      createProc: () => {
+        const p = makeFakeProc()
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["figma", { type: "remote", url: "https://mcp.figma.com/mcp/" }],
+        [
+          "localfs",
+          {
+            type: "local",
+            command: ["npx", "--yes", "@modelcontextprotocol/server-filesystem@latest", "/repo"],
+          },
+        ],
+        ["context7", { type: "remote", url: "https://mcp.context7.com/mcp" }],
+        ["disabledSrv", { type: "remote", url: "https://disabled.test/mcp", disabled: true }],
+      ])
+
+      // 1. manual mode (default): surfaces `duplicateOf` info without auto-attaching
+      const manualState = bridge.getState("ses-modes")
+      expect(manualState.mcpPassthroughMode).toBe("manual")
+      expect(manualState.agyMcpCount).toBe(2)
+      expect(manualState.passthroughMcpServers).toEqual([])
+      expect(manualState.availableMcpServers.find((s) => s.name === "figma")).toEqual({
+        name: "figma",
+        type: "remote",
+        disabled: false,
+        enabled: false,
+        duplicateOf: { agyName: "Figma", matchBy: "name", source: "global" },
+      })
+      expect(manualState.availableMcpServers.find((s) => s.name === "localfs")).toEqual({
+        name: "localfs",
+        type: "local",
+        disabled: false,
+        enabled: false,
+        duplicateOf: { agyName: "fs-native", matchBy: "command", source: "workspace" },
+      })
+
+      // 2. dedup mode: auto-attaches only non-duplicate enabled OpenCode MCPs (`context7`)
+      const dedupState = await bridge.setMcpPassthroughMode("ses-modes", "dedup")
+      expect(dedupState.mcpPassthroughMode).toBe("dedup")
+      expect(dedupState.passthroughMcpServers).toEqual(["context7"])
+      expect(dedupState.availableMcpServers.find((s) => s.name === "figma")).toMatchObject({
+        enabled: false,
+        skippedByDedup: true,
+        duplicateOf: { agyName: "Figma", matchBy: "name", source: "global" },
+      })
+      expect(dedupState.availableMcpServers.find((s) => s.name === "localfs")).toMatchObject({
+        enabled: false,
+        skippedByDedup: true,
+        duplicateOf: { agyName: "fs-native", matchBy: "command", source: "workspace" },
+      })
+      expect(dedupState.availableMcpServers.find((s) => s.name === "context7")).toEqual({
+        name: "context7",
+        type: "remote",
+        disabled: false,
+        enabled: true,
+      })
+      expect(store.get("antigravity-acp:passthrough-mcp:v2")).toEqual({
+        mode: "dedup",
+        servers: [],
+      })
+
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": "ses-modes" }
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers,
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls[0].mcpServers.map((m: any) => m.name)).toEqual([
+        "oc",
+        "context7",
+      ])
+
+      // Live change: user disables `Figma` in agy -> next turn refreshes session on same proc with `figma` added!
+      activeAgyMcps = activeAgyMcps.filter((s) => s.name !== "Figma")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers,
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "ok" }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "turn 2" }] },
+            ],
+          } as any)
+        ).stream,
+      )
+      expect(procs).toHaveLength(1)
+      expect(procs[0].newSessionCalls[1].mcpServers.map((m: any) => m.name)).toEqual([
+        "oc",
+        "context7",
+        "figma",
+      ])
+
+      // 3. all mode: injects every enabled OpenCode MCP regardless of agy duplicates
+      const allState = await bridge.setMcpPassthroughMode("ses-modes", "all")
+      expect(allState.passthroughMcpServers).toEqual(["context7", "figma", "localfs"])
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers,
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 3" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls[2].mcpServers.map((m: any) => m.name)).toEqual([
+        "oc",
+        "context7",
+        "figma",
+        "localfs",
+      ])
+
+      // 4. off mode: injects zero direct OpenCode MCPs (only `oc` relay in Code Mode)
+      const offState = await bridge.setMcpPassthroughMode("ses-modes", "off")
+      expect(offState.passthroughMcpServers).toEqual([])
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers,
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 4" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls[3].mcpServers.map((m: any) => m.name)).toEqual(["oc"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("migrates legacy v1 string[] passthrough storage seamlessly into v2 { mode, servers }", async () => {
+    const { ctx, store } = makeMockCtx({
+      "antigravity-acp:passthrough-mcp:v1": ["context7", "linear"],
+    })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+    })
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["context7", { type: "remote", url: "https://mcp.context7.com/mcp" }],
+        ["linear", { type: "remote", url: "https://mcp.linear.app/mcp" }],
+      ])
+      await bridge.loadPersistedPassthroughMcps()
+
+      const st = bridge.getState("ses-migrate")
+      expect(st.mcpPassthroughMode).toBe("manual")
+      expect(st.passthroughMcpServers).toEqual(["context7", "linear"])
+
+      // Switching mode writes v2 while preserving the migrated server allowlist
+      await bridge.setMcpPassthroughMode("ses-migrate", "dedup")
+      expect(store.get("antigravity-acp:passthrough-mcp:v2")).toEqual({
+        mode: "dedup",
+        servers: ["context7", "linear"],
+      })
+
+      // New bridge instance reads v2 directly
+      const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+        discoverAgyMcps: () => [],
+      })
+      try {
+        await bridge2.loadPersistedPassthroughMcps()
+        expect(bridge2.getState("ses-migrate").mcpPassthroughMode).toBe("dedup")
+        await bridge2.setMcpPassthroughMode("ses-migrate", "manual")
+        expect(bridge2.getState("ses-migrate").passthroughMcpServers).toEqual([
+          "context7",
+          "linear",
+        ])
+      } finally {
+        await bridge2.disposeAll()
+      }
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("dedup mode filters duplicate <server>_* tools out of Code Mode oc relay while keeping core tools intact", async () => {
+    const procs: any[] = []
+    let activeAgyMcps: AgyMcpServerDescriptor[] = [
+      {
+        name: "github",
+        normalizedName: "github",
+        transport: "http",
+        normalizedUrl: normalizeMcpUrl("https://api.githubcopilot.com/mcp"),
+        source: "global",
+        sourcePath: "/mock/mcp_config.json",
+      },
+    ]
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}),
+      discoverAgyMcps: () => activeAgyMcps,
+      createProc: () => {
+        const p = makeFakeProc()
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["github", { type: "remote", url: "https://api.githubcopilot.com/mcp" }],
+        ["linear", { type: "remote", url: "https://mcp.linear.app/mcp" }],
+      ])
+
+      const tools = {
+        execute: { description: "Run code mode JS", input: { type: "object" } },
+        search: { description: "Search tools", input: { type: "object" } },
+        subagent: { description: "Delegate subagent", input: { type: "object" } },
+        question: { description: "Ask user", input: { type: "object" } },
+        github_create_issue: { description: "Create GH issue", input: { type: "object" } },
+        github_list_prs: { description: "List GH PRs", input: { type: "object" } },
+        linear_list_issues: { description: "List Linear issues", input: { type: "object" } },
+      }
+      bridge.updateContextSnapshot("ses-relay-dedup", {
+        systemText: "",
+        agent: "build",
+        tools,
+      })
+
+      await bridge.mcpRelay.start()
+      const relayUrl = bridge.mcpRelay.urlForSession("ses-relay-dedup")
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...Object.fromEntries(bridge.mcpRelay.authHeaders().map((h) => [h.name, h.value])),
+      }
+      const listTools = async (): Promise<string[]> => {
+        const resp = await fetch(relayUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        })
+        const json = (await resp.json()) as any
+        return (json.result?.tools ?? []).map((t: any) => t.name).sort()
+      }
+
+      // In dedup mode: github_* excluded, execute/search/subagent and linear_list_issues preserved
+      expect(await listTools()).toEqual(["execute", "linear_list_issues", "search", "subagent"])
+      expect(bridge.getState("ses-relay-dedup").relayedToolCount).toBe(4)
+
+      // Start turn 1 so ACP session records the dedup signature
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": "ses-relay-dedup" },
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+
+      // Live change: github disabled in agy -> github_* tools return AND turn 2 refreshes ACP session!
+      activeAgyMcps = []
+      expect(await listTools()).toEqual([
+        "execute",
+        "github_create_issue",
+        "github_list_prs",
+        "linear_list_issues",
+        "search",
+        "subagent",
+      ])
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": "ses-relay-dedup" },
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "done" }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "turn 2" }] },
+            ],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(2)
+
+      // Switching to manual mode does NOT filter github_* even if github is active in agy
+      activeAgyMcps = [
+        {
+          name: "github",
+          normalizedName: "github",
+          transport: "http",
+          normalizedUrl: normalizeMcpUrl("https://api.githubcopilot.com/mcp"),
+          source: "global",
+          sourcePath: "/mock/mcp_config.json",
+        },
+      ]
+      await bridge.setMcpPassthroughMode("ses-relay-dedup", "manual")
+      expect(await listTools()).toEqual([
+        "execute",
+        "github_create_issue",
+        "github_list_prs",
+        "linear_list_issues",
+        "search",
+        "subagent",
+      ])
+    } finally {
+      await bridge.disposeAll()
     }
   })
 })

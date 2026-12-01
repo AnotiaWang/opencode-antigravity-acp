@@ -123,14 +123,19 @@ When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above t
 - **Tool bridge & Direct MCP passthrough:**
   - `+ Code Mode` *(default)* — Attaches the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected)*.
   - `Pure ACP` — Zero bridged `oc` MCP, 100% native `agy acp`.
-  - **Direct MCP passthrough *(opt-in)*:** Selectively attach specific OpenCode MCP servers (`local` stdio or `remote` HTTP) directly to `agy acp` via `/agy-mcp` or the Desktop popover (`agy acp` shares a ~20k-token eager schema budget across direct MCPs, so only enable high-frequency servers directly).
+  - **Direct MCP passthrough & deduplication (`off` / `manual` / `dedup` / `all`):** Control how OpenCode MCP servers (`local` stdio or `remote` HTTP) attach directly to `agy acp` via `/agy-mcp`, the Desktop popover, or config (`ANTIGRAVITY_ACP_MCP_MODE` / `mcpPassthroughMode`):
+    - `manual` *(default)* — Only explicitly selected servers attach directly; duplicates already active in `agy` are flagged with an `in agy` badge.
+    - `dedup` — Automatically attaches all enabled OpenCode MCPs **except** those matching an active `agy` MCP server (discovered live across global/workspace/enabled-plugin `mcp_config.json` files and matched by normalized name, remote URL including cross-transport `mcp-remote <url>`, or stdio command/args). When Code Mode is enabled, `dedup` also filters duplicate `<server>_*` top-level tools out of the `oc` relay while keeping `execute`/`search`/`subagent`/`question` intact.
+    - `all` — Attaches all enabled OpenCode MCP servers regardless of `agy` duplicates.
+    - `off` — Attaches zero direct OpenCode MCP servers.
+    *(Note: `agy acp` shares a ~20k-token eager schema budget across direct MCPs, so prefer `dedup` or `manual` to avoid hitting the cap.)*
 - **Quota display (zero turns, zero tokens):**
   - The Desktop `ACP` popover includes a compact **Quota** section showing your plan tier (when reported by `agy acp`), per-pool 5h & weekly remaining bars, reset countdowns, low-quota highlights (`<= 20%`), and a manual **Refresh** button. Quota is fetched lazily only when you open the popover or run `/agy-usage` (no background polling), backed by `agy -p "/usage" --output-format json` with single-flight deduplication and a 90s cache.
 - **Actions & Slash commands:**
   - `/agy-usage [refresh | force]` — Display Antigravity subscription quota (plan tier, model pools, 5h & weekly remaining %, visual bars, and reset times) without consuming LLM tokens; pass `refresh` or `force` to bypass the 90s cache (Desktop, TUI, OpenChamber).
   - `/agy-mode [turbo|auto|accept-edits|ask|plan]` — Show or switch approval mode (Desktop, TUI, OpenChamber).
   - `/agy-codemode [on|off]` — Show or toggle `+ Code Mode` vs `Pure ACP` (Desktop, TUI, OpenChamber).
-  - `/agy-mcp [list | on <name> | off <name> | toggle <name> | clear]` — Inspect or toggle direct OpenCode MCP passthrough (Desktop, TUI, OpenChamber).
+  - `/agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]` — Inspect or configure direct OpenCode MCP passthrough and deduplication (Desktop, TUI, OpenChamber).
   - `/agy-reset` — Disposes and resets the active Antigravity ACP session for the current session (Desktop).
   - `/agy-reload` — Forces live model & reasoning-effort discovery from `agy acp` and reloads providers (Desktop).
 
@@ -174,14 +179,15 @@ Set `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` to log native tool shapes as JSON Lines. The
 
 ### Plugin options & environment variables
 
-Most runtime options can be configured either via OpenCode plugin `options` in `opencode.json` (`turbo`, `sandbox`, `extraDirs`, `passthroughMcpServers`, `defaultMode`) or via environment variables (environment variables take precedence when set).
+Most runtime options can be configured either via OpenCode plugin `options` in `opencode.json` (`turbo`, `sandbox`, `extraDirs`, `mcpPassthroughMode`, `passthroughMcpServers`, `defaultMode`) or via environment variables (environment variables take precedence when set).
 
 | Variable | Plugin option | Behavior |
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_ACP_TURBO` | `turbo` | Off by default; `1`/`true` starts sessions in `Turbo` mode (`--dangerously-skip-permissions`, avoids `auto` sandbox). |
 | `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | Off by default; `1`/`true` passes `--sandbox` to `agy acp`. |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` | Additional workspace directories passed via `--add-dir` (`PATH`-delimited env var or string array; OpenCode worktrees are also included automatically). |
-| `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` | Default allowlist of OpenCode MCP server names to attach directly to `agy acp` (comma-separated env var or string array; toggleable at runtime via `/agy-mcp` or the Desktop popover). |
+| `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` / `mcpMode` | Direct MCP passthrough mode: `manual` *(default)*, `dedup` *(aliases: `non-duplicate`, `unique`, `auto`)*, `all` (`*`), or `off` (`none`). |
+| `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` | Default allowlist of OpenCode MCP server names for `manual` mode (comma-separated env var or string array; also accepts single-token mode shorthands like `dedup` or `*`; toggleable at runtime via `/agy-mcp` or the Desktop popover). |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | — | On by default; `off` restores `acp_<name>` and raw inputs. |
 | `ANTIGRAVITY_ACP_PREAMBLE` | — | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |

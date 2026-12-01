@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
-import { parseAcpMode } from "./config.js"
+import { parseAcpMode, parseMcpPassthroughMode } from "./config.js"
 import {
   ACP_PROVIDER_ID,
   buildLocalCompactionSummary,
@@ -9,7 +9,7 @@ import {
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
-import { AcpRpc, type AcpMode } from "./rpc.js"
+import { AcpRpc, type AcpMcpPassthroughMode, type AcpMode } from "./rpc.js"
 import { AgyQuotaService, formatQuotaMarkdown } from "./quota.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
@@ -71,7 +71,7 @@ function parseCommandArgs(commandName: string, rawText: string | undefined): str
 
 function formatMcpStatusNotice(state: ReturnType<SessionBridgeManager["getState"]>): string {
   const lines = [
-    `Antigravity ACP direct MCP passthrough (Code Mode: ${state.codeModeEnabled ? "on" : "off"}):`,
+    `Antigravity ACP direct MCP passthrough (mode: ${state.mcpPassthroughMode}, agy active: ${state.agyMcpCount}, Code Mode: ${state.codeModeEnabled ? "on" : "off"}):`,
   ]
   if (state.availableMcpServers.length === 0) {
     lines.push("- No OpenCode MCP servers detected.")
@@ -79,15 +79,22 @@ function formatMcpStatusNotice(state: ReturnType<SessionBridgeManager["getState"
     for (const srv of state.availableMcpServers) {
       const flag = srv.disabled
         ? "disabled in OpenCode"
-        : srv.enabled
-          ? "DIRECT ON"
-          : "off (via Code Mode)"
-      lines.push(`- ${srv.name} (${srv.type}): ${flag}`)
+        : srv.skippedByDedup
+          ? "skipped"
+          : srv.enabled
+            ? "DIRECT ON"
+            : state.codeModeEnabled
+              ? "off (via Code Mode)"
+              : "off"
+      const dupBadge = srv.duplicateOf
+        ? ` [in agy: "${srv.duplicateOf.agyName}" via ${srv.duplicateOf.matchBy}/${srv.duplicateOf.source}]`
+        : ""
+      lines.push(`- ${srv.name} (${srv.type}): ${flag}${dupBadge}`)
     }
   }
   lines.push(
-    "Note: agy acp enforces a shared ~20k-token eager schema budget across direct MCP servers (excess tools are dropped). Only enable high-frequency servers directly.",
-    "Usage: /agy-mcp [on <name> | off <name> | toggle <name> | clear]",
+    "Note: agy acp enforces a shared ~20k-token eager schema budget across direct MCP servers (excess tools are dropped). Use `dedup` to auto-skip servers already active in agy, or `manual` for high-frequency servers only.",
+    "Usage: /agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]",
   )
   return lines.join("\n")
 }
@@ -322,7 +329,8 @@ export default Plugin.define({
 
           editor.add({
             name: "agy-mcp",
-            description: "Inspect or toggle direct OpenCode MCP passthrough to agy acp",
+            description:
+              "Inspect or configure direct OpenCode MCP passthrough to agy acp (off, manual, dedup, all)",
             execute: (input) =>
               Effect.gen(function* () {
                 const args = parseCommandArgs("agy-mcp", input.prompt?.text)
@@ -332,6 +340,42 @@ export default Plugin.define({
                   return
                 }
                 const action = args[0].toLowerCase()
+                if (action === "mode") {
+                  if (!args[1]) {
+                    const st = bridge.getState(input.sessionID)
+                    yield* postNotice(input.sessionID, formatMcpStatusNotice(st))
+                    return
+                  }
+                  const parsedMode = parseMcpPassthroughMode(args[1])
+                  if (!parsedMode) {
+                    yield* postNotice(
+                      input.sessionID,
+                      `Unknown MCP passthrough mode "${args[1]}". Valid modes: off, manual, dedup, all.`,
+                    )
+                    return
+                  }
+                  const next = yield* Effect.promise(() =>
+                    bridge.setMcpPassthroughMode(input.sessionID, parsedMode),
+                  )
+                  yield* postNotice(
+                    input.sessionID,
+                    `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".\n${formatMcpStatusNotice(next)}`,
+                  )
+                  return
+                }
+                if (args.length === 1) {
+                  const shorthandMode = parseMcpPassthroughMode(action)
+                  if (shorthandMode) {
+                    const next = yield* Effect.promise(() =>
+                      bridge.setMcpPassthroughMode(input.sessionID, shorthandMode),
+                    )
+                    yield* postNotice(
+                      input.sessionID,
+                      `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".\n${formatMcpStatusNotice(next)}`,
+                    )
+                    return
+                  }
+                }
                 if (action === "clear") {
                   const next = yield* Effect.promise(() =>
                     bridge.clearPassthroughMcps(input.sessionID),
@@ -364,7 +408,7 @@ export default Plugin.define({
                 }
                 yield* postNotice(
                   input.sessionID,
-                  "Usage: /agy-mcp [list | on <name> | off <name> | toggle <name> | clear]",
+                  "Usage: /agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]",
                 )
               }),
           })
@@ -436,6 +480,13 @@ export default Plugin.define({
             enabled: boolean
           }
           return Effect.promise(() => bridge.setPassthroughMcp(sessionID, serverName, enabled))
+        },
+        setMcpPassthroughMode: (input) => {
+          const { sessionID, mode } = input as {
+            sessionID: string
+            mode: AcpMcpPassthroughMode
+          }
+          return Effect.promise(() => bridge.setMcpPassthroughMode(sessionID, mode))
         },
         resetSession: (input) => {
           const { sessionID } = input as { sessionID: string }
