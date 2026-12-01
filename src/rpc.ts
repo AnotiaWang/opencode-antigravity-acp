@@ -1,6 +1,13 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
-export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
+export type AcpMode = "turbo" | "auto" | "accept-edits" | "default" | "plan"
+
+export interface AcpMcpServerSummary {
+  readonly name: string
+  readonly type: "local" | "remote"
+  readonly disabled: boolean
+  readonly enabled: boolean
+}
 
 export interface AcpSessionState {
   readonly sessionID: string
@@ -14,6 +21,10 @@ export interface AcpSessionState {
   readonly relayedToolCount: number
   readonly lastError: string | null
   readonly cooldownUntil: number | null
+  readonly sandboxEnabled: boolean
+  readonly extraDirs: readonly string[]
+  readonly passthroughMcpServers: readonly string[]
+  readonly availableMcpServers: readonly AcpMcpServerSummary[]
 }
 
 const sessionIdSchema = {
@@ -25,11 +36,25 @@ const sessionIdSchema = {
   additionalProperties: false,
 } as const
 
+const modeEnum = ["turbo", "auto", "accept-edits", "default", "plan"] as const
+
+const mcpServerSummarySchema = {
+  type: "object",
+  properties: {
+    name: { type: "string" },
+    type: { type: "string", enum: ["local", "remote"] },
+    disabled: { type: "boolean" },
+    enabled: { type: "boolean" },
+  },
+  required: ["name", "type", "disabled", "enabled"],
+  additionalProperties: false,
+} as const
+
 const stateSchema = {
   type: "object",
   properties: {
     sessionID: { type: "string" },
-    mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+    mode: { type: "string", enum: modeEnum },
     codeModeEnabled: { type: "boolean" },
     starting: { type: "boolean" },
     acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
@@ -39,6 +64,10 @@ const stateSchema = {
     relayedToolCount: { type: "number" },
     lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
     cooldownUntil: { anyOf: [{ type: "number" }, { type: "null" }] },
+    sandboxEnabled: { type: "boolean" },
+    extraDirs: { type: "array", items: { type: "string" } },
+    passthroughMcpServers: { type: "array", items: { type: "string" } },
+    availableMcpServers: { type: "array", items: mcpServerSummarySchema },
   },
   required: [
     "sessionID",
@@ -52,6 +81,10 @@ const stateSchema = {
     "relayedToolCount",
     "lastError",
     "cooldownUntil",
+    "sandboxEnabled",
+    "extraDirs",
+    "passthroughMcpServers",
+    "availableMcpServers",
   ],
   additionalProperties: false,
 } as const
@@ -68,7 +101,7 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
-          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+          mode: { type: "string", enum: modeEnum },
         },
         required: ["sessionID", "mode"],
         additionalProperties: false,
@@ -83,6 +116,19 @@ export const AcpRpc = Rpc.define({
           codeModeEnabled: { type: "boolean" },
         },
         required: ["sessionID", "codeModeEnabled"],
+        additionalProperties: false,
+      },
+      output: stateSchema,
+    },
+    setPassthroughMcp: {
+      input: {
+        type: "object",
+        properties: {
+          sessionID: { type: "string" },
+          serverName: { type: "string" },
+          enabled: { type: "boolean" },
+        },
+        required: ["sessionID", "serverName", "enabled"],
         additionalProperties: false,
       },
       output: stateSchema,

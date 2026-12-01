@@ -788,3 +788,98 @@ export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boo
 
   return false
 }
+
+/**
+ * Builds a deterministic plain-text checkpoint summary for OpenCode's
+ * `compaction` hook so outer compaction never injects a synthetic summary turn
+ * into the live `agy acp` conversation.
+ */
+export function buildLocalCompactionSummary(
+  messages: readonly any[],
+  maxChars = 6000,
+): string {
+  const turns: string[] = []
+  for (const msg of messages) {
+    if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue
+    if (!Array.isArray(msg.content)) continue
+    if (msg.role === "assistant" && isLocalStatusMessage(msg)) continue
+
+    const text = msg.content
+      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+      .map((p: any) => p.text.trim())
+      .filter(Boolean)
+      .join("\n")
+      .trim()
+    if (!text) continue
+
+    const cleaned = UNSAFE_INTERNAL_SIGNATURE.test(text) ? stripUnsafeInternalLines(text) : text
+    if (!cleaned) continue
+
+    const label = msg.role === "user" ? "[User]" : "[Assistant]"
+    turns.push(`${label}\n${truncateText(cleaned, 1200)}`)
+  }
+
+  const header =
+    "Antigravity ACP maintains its own native conversation context. Local checkpoint of recent turns:"
+  if (turns.length === 0) {
+    return "Antigravity ACP maintains its own native conversation context."
+  }
+
+  const budget = Math.max(200, maxChars - header.length - 4)
+  const kept: string[] = []
+  let used = 0
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const entry = turns[i]
+    const sep = kept.length > 0 ? 2 : 0
+    if (used + sep + entry.length > budget) {
+      if (kept.length === 0) {
+        kept.unshift(truncateText(entry, budget))
+      }
+      break
+    }
+    kept.unshift(entry)
+    used += sep + entry.length
+  }
+
+  return `${header}\n\n${kept.join("\n\n")}`
+}
+
+/**
+ * Identifies Antigravity ACP errors that must not be automatically retried by
+ * OpenCode's outer retry loop (quota/rate limits, auth/permission denials,
+ * missing `agy` binary, or disposed plugin).
+ */
+export function isNonRetryableAcpError(error: unknown): boolean {
+  if (!error) return false
+  const parts: string[] = []
+  if (typeof error === "string") {
+    parts.push(error)
+  } else if (error instanceof Error) {
+    parts.push(error.name, error.message)
+  } else if (typeof error === "object") {
+    const obj = error as Record<string, unknown>
+    for (const key of ["name", "message", "code", "type", "reason"]) {
+      if (typeof obj[key] === "string") parts.push(obj[key] as string)
+    }
+    if (obj.data && typeof obj.data === "object") {
+      const data = obj.data as Record<string, unknown>
+      for (const key of ["message", "code", "reason", "statusCode"]) {
+        const val = data[key]
+        if (typeof val === "string" || typeof val === "number") parts.push(String(val))
+      }
+    }
+    if (typeof obj.statusCode === "number" || typeof obj.status === "number") {
+      const code = Number(obj.statusCode ?? obj.status)
+      if (code === 429 || code === 403 || code === 401) return true
+    }
+  }
+  const combined = parts.join(" ")
+  if (!combined) return false
+  return (
+    API_ERROR_ABORT_PATTERN.test(combined) ||
+    /AgyNotFoundError|PluginDisposedError|not found.*agy|ENOENT|quota|rate.?limit|\b429\b|\b403\b|unauthorized|unauthenticated/i.test(
+      combined,
+    )
+  )
+}
+

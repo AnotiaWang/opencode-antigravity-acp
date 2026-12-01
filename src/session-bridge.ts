@@ -17,12 +17,21 @@ import {
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
+  type AcpMcpServer,
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js"
+import {
+  normalizeExtraDirs,
+  parseAcpMode,
+  resolvePluginConfig,
+  toAcpMcpServer,
+  type OpenCodeMcpServerConfig,
+  type ResolvedPluginConfig,
+} from "./config.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
@@ -41,11 +50,12 @@ import {
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
 } from "./question-bridge.js"
+import type { AcpMcpServerSummary, AcpMode } from "./rpc.js"
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
 
-export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
+export type { AcpMode }
 
 class PluginDisposedError extends Error {
   constructor() {
@@ -104,6 +114,10 @@ export interface SessionPublicState {
   readonly relayedToolCount: number
   readonly lastError: string | null
   readonly cooldownUntil: number | null
+  readonly sandboxEnabled: boolean
+  readonly extraDirs: readonly string[]
+  readonly passthroughMcpServers: readonly string[]
+  readonly availableMcpServers: readonly AcpMcpServerSummary[]
 }
 
 interface PendingMcpCall {
@@ -198,12 +212,16 @@ interface BridgeSession {
 interface WarmSpare {
   proc: AcpProcess
   cwd: string
+  dangerouslySkipPermissions: boolean
+  sandbox: boolean
+  extraDirsKey: string
   holder: { owner?: BridgeSession }
 }
 
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
+const PASSTHROUGH_MCP_STORAGE_KEY = "antigravity-acp:passthrough-mcp:v1"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 
@@ -432,6 +450,10 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly pluginConfig: ResolvedPluginConfig
+  private availableMcpConfigs = new Map<string, OpenCodeMcpServerConfig>()
+  private passthroughMcpNames = new Set<string>()
+  private passthroughLoadPromise?: Promise<void> | null
 
   constructor(
     private readonly ctx: Plugin.Context,
@@ -443,6 +465,7 @@ export class SessionBridgeManager {
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
+      readonly pluginConfig?: ResolvedPluginConfig
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -450,6 +473,11 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
+    this.pluginConfig =
+      options?.pluginConfig ?? resolvePluginConfig((ctx as any)?.options as Record<string, unknown> | undefined)
+    for (const name of this.pluginConfig.passthroughMcpServers) {
+      this.passthroughMcpNames.add(name)
+    }
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
     }
@@ -669,7 +697,7 @@ export class SessionBridgeManager {
       s = {
         sessionID,
         cwd: this.defaultCwd,
-        mode: "auto",
+        mode: this.pluginConfig.defaultMode,
         codeModeEnabled: true,
         lastError: null,
         startGeneration: 0,
@@ -733,6 +761,181 @@ export class SessionBridgeManager {
     return false
   }
 
+  isCircuitOpenForModel(modelID?: string): boolean {
+    if (!modelID) return this.isCircuitOpen()
+    return this.cooldownForModel(modelID) !== undefined
+  }
+
+  /**
+   * Ensures a newly forked OpenCode session starts on a fresh ACP session and
+   * hands off the forked conversation history as plain text on its first turn.
+   */
+  handleSessionFork(sessionID: string): void {
+    if (!sessionID) return
+    const s = this.getOrCreateSession(sessionID)
+    s.pendingFreshHandoff = true
+    if (s.proc && !s.proc.isClosed && !s.activeTurn) {
+      void this.softResetForHandoff(sessionID)
+        .then(() => {
+          const cur = this.sessions.get(sessionID)
+          if (cur) cur.pendingFreshHandoff = true
+        })
+        .catch(() => {})
+    }
+  }
+
+  /**
+   * Snapshots OpenCode's configured MCP servers (read-only) so users can opt in
+   * to passing specific servers directly to `agy acp` in `session/new`.
+   */
+  updateAvailableMcpServers(
+    entries: ReadonlyArray<readonly [string, OpenCodeMcpServerConfig]>,
+  ): void {
+    const next = new Map<string, OpenCodeMcpServerConfig>()
+    for (const [name, cfg] of entries) {
+      if (!name || name === "oc" || !cfg) continue
+      next.set(name, cfg)
+    }
+    this.availableMcpConfigs = next
+    for (const sid of this.sessions.keys()) {
+      this.notifyChanged(sid)
+    }
+  }
+
+  async loadPersistedPassthroughMcps(): Promise<void> {
+    if (this.passthroughLoadPromise === null) return
+    if (!this.passthroughLoadPromise) {
+      const p = (async () => {
+        try {
+          const raw = await Effect.runPromise(this.ctx.storage.get(PASSTHROUGH_MCP_STORAGE_KEY))
+          if (Array.isArray(raw)) {
+            this.passthroughMcpNames = new Set(
+              raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0),
+            )
+          }
+        } catch {}
+        this.passthroughLoadPromise = null
+      })()
+      this.passthroughLoadPromise = p
+    }
+    await this.passthroughLoadPromise
+  }
+
+  private async persistPassthroughMcps(): Promise<void> {
+    try {
+      await Effect.runPromise(
+        this.ctx.storage.set(PASSTHROUGH_MCP_STORAGE_KEY, [...this.passthroughMcpNames].sort()),
+      )
+    } catch {}
+  }
+
+  async setPassthroughMcp(
+    sessionID: string,
+    serverName: string,
+    enabled: boolean,
+  ): Promise<SessionPublicState> {
+    await this.loadPersistedPassthroughMcps()
+    const name = serverName.trim()
+    if (!name || name === "oc") return this.getState(sessionID)
+    const had = this.passthroughMcpNames.has(name)
+    if (enabled) this.passthroughMcpNames.add(name)
+    else this.passthroughMcpNames.delete(name)
+    if (had !== enabled) {
+      await this.persistPassthroughMcps()
+      const s = this.sessions.get(sessionID)
+      if (s && (s.proc || s.acpSessionId)) {
+        await this.softResetForHandoff(sessionID)
+        s.pendingFreshHandoff = true
+      }
+      for (const sid of this.sessions.keys()) {
+        this.notifyChanged(sid)
+      }
+    }
+    return this.getState(sessionID)
+  }
+
+  async clearPassthroughMcps(sessionID: string): Promise<SessionPublicState> {
+    await this.loadPersistedPassthroughMcps()
+    if (this.passthroughMcpNames.size > 0) {
+      this.passthroughMcpNames.clear()
+      await this.persistPassthroughMcps()
+      const s = this.sessions.get(sessionID)
+      if (s && (s.proc || s.acpSessionId)) {
+        await this.softResetForHandoff(sessionID)
+        s.pendingFreshHandoff = true
+      }
+      for (const sid of this.sessions.keys()) {
+        this.notifyChanged(sid)
+      }
+    }
+    return this.getState(sessionID)
+  }
+
+  private buildMcpServersForSession(codeModeEnabled: boolean, relayUrl: string): AcpMcpServer[] {
+    const servers: AcpMcpServer[] = []
+    const seen = new Set<string>()
+    if (codeModeEnabled && relayUrl) {
+      seen.add("oc")
+      servers.push({
+        type: "http",
+        name: "oc",
+        url: relayUrl,
+        headers: this.mcpRelay.authHeaders(),
+      })
+    }
+    for (const name of [...this.passthroughMcpNames].sort()) {
+      if (seen.has(name)) continue
+      const cfg = this.availableMcpConfigs.get(name)
+      const converted = toAcpMcpServer(name, cfg)
+      if (!converted) continue
+      seen.add(name)
+      servers.push(converted)
+    }
+    return servers
+  }
+
+  private acpToolsSignatureForSession(s: BridgeSession): string {
+    const base = acpToolsSignatureFor(s)
+    const passthrough = [...this.passthroughMcpNames]
+      .sort()
+      .map((name) => {
+        const converted = toAcpMcpServer(name, this.availableMcpConfigs.get(name))
+        return converted ? JSON.stringify(converted) : ""
+      })
+      .filter(Boolean)
+      .join("\0")
+    return passthrough ? `${base}\0mcp:${passthrough}` : base
+  }
+
+  private async resolveSessionExtraDirs(cwd: string): Promise<string[]> {
+    const dirs: string[] = [...this.pluginConfig.extraDirs]
+    try {
+      const worktreeApi = (this.ctx as any)?.worktree
+      if (worktreeApi && typeof worktreeApi.list === "function") {
+        const listed = await Effect.runPromise(
+          worktreeApi.list({ location: { directory: cwd } }),
+        )
+        const entries = Array.isArray(listed)
+          ? listed
+          : Array.isArray((listed as any)?.data)
+            ? (listed as any).data
+            : []
+        for (const item of entries) {
+          const dir =
+            typeof item === "string"
+              ? item
+              : typeof item?.directory === "string"
+                ? item.directory
+                : typeof item?.path === "string"
+                  ? item.path
+                  : undefined
+          if (dir) dirs.push(dir)
+        }
+      }
+    } catch {}
+    return normalizeExtraDirs(dirs, cwd)
+  }
+
   /**
    * Pre-warm `agy acp` in the background so the first real turn doesn't pay
    * a cold spawn. With a real session ID the session's own `ensureAcpSession`
@@ -777,10 +980,16 @@ export class SessionBridgeManager {
     if (existing) this.warmSpare = undefined
     if (this.warmSpareLock) return this.warmSpareLock
     const p = (async () => {
+      const extraDirs = await this.resolveSessionExtraDirs(this.defaultCwd)
+      const dangerouslySkipPermissions = this.pluginConfig.defaultMode === "turbo"
+      const sandbox = this.pluginConfig.sandbox
+      const extraDirsKey = extraDirs.join("\0")
       const holder: { owner?: BridgeSession } = {}
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
-        dangerouslySkipPermissions: false,
+        dangerouslySkipPermissions,
+        sandbox,
+        ...(extraDirs.length > 0 ? { extraDirs } : {}),
         onUpdate: (_sid, update) => {
           if (holder.owner) this.handleAcpUpdate(holder.owner, update)
         },
@@ -816,7 +1025,14 @@ export class SessionBridgeManager {
         }
         if (this.disposed) throw new PluginDisposedError()
         if (proc.isClosed) throw new Error("warmed agy acp closed before use")
-        this.warmSpare = { proc, cwd: this.defaultCwd, holder }
+        this.warmSpare = {
+          proc,
+          cwd: this.defaultCwd,
+          dangerouslySkipPermissions,
+          sandbox,
+          extraDirsKey,
+          holder,
+        }
       } catch {
         this.activeProcs.delete(proc)
         try {
@@ -884,9 +1100,17 @@ export class SessionBridgeManager {
 
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
+    const availableMcpServers: AcpMcpServerSummary[] = [...this.availableMcpConfigs.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([name, cfg]) => ({
+        name,
+        type: cfg.type,
+        disabled: cfg.disabled === true,
+        enabled: this.passthroughMcpNames.has(name),
+      }))
     return {
       sessionID,
-      mode: s?.mode ?? "auto",
+      mode: s?.mode ?? this.pluginConfig.defaultMode,
       codeModeEnabled: s?.codeModeEnabled ?? true,
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
@@ -896,15 +1120,32 @@ export class SessionBridgeManager {
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
       lastError: s?.lastError ?? null,
       cooldownUntil: this.activeCooldownForSession(s)?.until ?? null,
+      sandboxEnabled: this.pluginConfig.sandbox,
+      extraDirs: normalizeExtraDirs(this.pluginConfig.extraDirs, s?.cwd ?? this.defaultCwd),
+      passthroughMcpServers: [...this.passthroughMcpNames].sort(),
+      availableMcpServers,
     }
   }
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
+    const prevTurbo = s.mode === "turbo"
+    const nextTurbo = mode === "turbo"
     s.mode = mode
+    if (prevTurbo !== nextTurbo) {
+      // `--dangerously-skip-permissions` is a process-level launch flag on
+      // `agy acp`, so crossing into/out of Turbo respawns cleanly with handoff.
+      if (s.proc || s.startLock || s.acpSessionId) {
+        await this.resetSession(sessionID)
+        s.pendingFreshHandoff = true
+      }
+      this.notifyChanged(sessionID)
+      return this.getState(sessionID)
+    }
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
-        await s.proc.setMode(s.acpSessionId, mode)
+        const wireMode = mode === "turbo" ? "default" : mode
+        await s.proc.setMode(s.acpSessionId, wireMode)
         s.lastModeApplied = mode
       } catch (err) {
         s.lastError = err instanceof Error ? err.message : String(err)
@@ -1331,6 +1572,7 @@ export class SessionBridgeManager {
     opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
     if (this.disposed) throw new PluginDisposedError()
+    await this.loadPersistedPassthroughMcps()
     // Join in-flight work instead of fanning out: every waiter that survives a
     // superseded lock re-reads state, so only one spawner ever exists and no
     // orphan procs are left behind. Each continue follows a settled await, so
@@ -1358,10 +1600,13 @@ export class SessionBridgeManager {
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
         // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
         // now serves a different tool set than the session was created with
-        // (warmed empty list, or mid-session tool/agent change), refresh the
+        // (warmed empty list, or mid-session tool/agent/MCP change), refresh the
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
-        if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)) {
+        if (
+          s.acpToolsSignature !== undefined &&
+          s.acpToolsSignature !== this.acpToolsSignatureForSession(s)
+        ) {
           const proc = s.proc
           const staleId = s.acpSessionId
           try {
@@ -1373,16 +1618,7 @@ export class SessionBridgeManager {
           try {
             relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
           } catch {}
-          const mcpServers = s.codeModeEnabled
-            ? [
-                {
-                  type: "http" as const,
-                  name: "oc",
-                  url: relayUrl,
-                  headers: this.mcpRelay.authHeaders(),
-                },
-              ]
-            : []
+          const mcpServers = this.buildMcpServersForSession(s.codeModeEnabled, relayUrl)
           try {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
@@ -1391,11 +1627,14 @@ export class SessionBridgeManager {
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
             s.pendingPreambleSessionId = s.acpSessionId
-            s.acpToolsSignature = acpToolsSignatureFor(s)
+            s.acpToolsSignature = this.acpToolsSignatureForSession(s)
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
-            if (s.mode !== "default") {
+            if (s.mode === "turbo") {
+              await proc.setMode(s.acpSessionId, "default").catch(() => {})
+              s.lastModeApplied = "turbo"
+            } else if (s.mode !== "default") {
               await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
               s.lastModeApplied = s.mode
             }
@@ -1419,14 +1658,19 @@ export class SessionBridgeManager {
     if (this.disposed) throw new PluginDisposedError()
 
     // Capture the mode/generation up front: a concurrent setCodeMode() /
-    // resetSession() invalidates this start before it installs s.proc.
+    // setMode(turbo) / resetSession() invalidates this start before install.
     const startCodeMode = s.codeModeEnabled
+    const startTurbo = s.mode === "turbo"
     const startGeneration = s.startGeneration
     // Re-checked after every await below: an invalidation landing mid-start
     // must abort before any further side effects (spawn, storage read, resume,
     // session/new), not just before install.
     const throwIfStale = () => {
-      if (s.startGeneration !== startGeneration || s.codeModeEnabled !== startCodeMode) {
+      if (
+        s.startGeneration !== startGeneration ||
+        s.codeModeEnabled !== startCodeMode ||
+        (s.mode === "turbo") !== startTurbo
+      ) {
         throw new StaleAcpStartError()
       }
     }
@@ -1455,13 +1699,16 @@ export class SessionBridgeManager {
         relayUrl = this.mcpRelay.urlForSession(s.sessionID)
       }
       if (this.disposed) throw new PluginDisposedError()
+      const extraDirs = await this.resolveSessionExtraDirs(s.cwd)
+      const extraDirsKey = extraDirs.join("\0")
+      if (this.disposed) throw new PluginDisposedError()
       throwIfStale()
 
       let disposedByBridge = false
       // Reuse the session's live proc when it survived a soft handoff reset
       // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
-      // claim a pre-warmed spare when it matches this session's cwd (already
-      // initialize()d + authenticate()d, mode-agnostic). Otherwise spawn fresh.
+      // claim a pre-warmed spare when it matches this session's cwd and launch
+      // flags (already initialize()d + authenticate()d). Otherwise spawn fresh.
       let proc: AcpProcess
       let claimedSpare = false
       let reusedLiveProc = false
@@ -1469,7 +1716,15 @@ export class SessionBridgeManager {
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
         reusedLiveProc = true
-      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      } else if (
+        spare &&
+        !spare.proc.isClosed &&
+        spare.cwd === s.cwd &&
+        spare.dangerouslySkipPermissions === startTurbo &&
+        spare.sandbox === this.pluginConfig.sandbox &&
+        spare.extraDirsKey === extraDirsKey &&
+        !spare.holder.owner
+      ) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
@@ -1477,7 +1732,9 @@ export class SessionBridgeManager {
       } else {
         proc = this.createProcFn({
           cwd: s.cwd,
-          dangerouslySkipPermissions: false,
+          dangerouslySkipPermissions: startTurbo,
+          sandbox: this.pluginConfig.sandbox,
+          ...(extraDirs.length > 0 ? { extraDirs } : {}),
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
@@ -1506,18 +1763,9 @@ export class SessionBridgeManager {
         // Unbounded waits above (initialize/authenticate, possibly gated for a
         // long time): re-check before touching storage or the ACP session.
         throwIfStale()
-        // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
-        // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
-        const mcpServers = codeModeEnabled
-          ? [
-              {
-                type: "http" as const,
-                name: "oc",
-                url: relayUrl,
-                headers: this.mcpRelay.authHeaders(),
-              },
-            ]
-          : []
+        // Code Mode by default: attaches the single 'oc' Code Mode MCP server
+        // plus any user-selected direct passthrough MCP servers.
+        const mcpServers = this.buildMcpServersForSession(codeModeEnabled, relayUrl)
 
         const storedId = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
@@ -1566,7 +1814,7 @@ export class SessionBridgeManager {
         s.acpSessionId = String(res.sessionId)
         s.pendingPreambleSessionId =
           freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
-        s.acpToolsSignature = acpToolsSignatureFor(s)
+        s.acpToolsSignature = this.acpToolsSignatureForSession(s)
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
@@ -1596,7 +1844,12 @@ export class SessionBridgeManager {
           }
         }
 
-        if (s.mode !== "default") {
+        if (s.mode === "turbo") {
+          // Keep agy out of "auto" mode so it doesn't auto-enable its terminal sandbox;
+          // --dangerously-skip-permissions handles automatic approval.
+          await proc.setMode(s.acpSessionId, "default").catch(() => {})
+          s.lastModeApplied = "turbo"
+        } else if (s.mode !== "default") {
           await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
           s.lastModeApplied = s.mode
         }
@@ -1730,7 +1983,7 @@ export class SessionBridgeManager {
         : { outcome: "cancelled" }
     }
 
-    if (s.mode === "auto") {
+    if (s.mode === "auto" || s.mode === "turbo") {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -2095,6 +2348,21 @@ export class SessionBridgeManager {
 
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     const kind = update.sessionUpdate
+    if (kind === "current_mode_update") {
+      const parsed = parseAcpMode(update.currentModeId ?? update.modeId ?? update.mode)
+      if (parsed) {
+        // A turbo process launches agy with --dangerously-skip-permissions in
+        // "default" mode so agy does not auto-enable its terminal sandbox;
+        // preserve "turbo" when agy echoes that baseline "default" mode.
+        if (!(s.mode === "turbo" && parsed === "default") && s.mode !== parsed) {
+          s.mode = parsed
+          s.lastModeApplied = parsed
+          this.notifyChanged(s.sessionID)
+        }
+      }
+      return
+    }
+
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
       if (s.lastTitleSent !== title) {
