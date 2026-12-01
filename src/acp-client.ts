@@ -921,7 +921,7 @@ export class AcpProcess {
         // Form elicitation makes agy send `ask_question` as `elicitation/create`,
         // which supports multiple questions, multi-select and typed answers.
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "acp-bridge", version: "0.4.1" },
+        clientInfo: { name: "acp-bridge", version: "0.4.2" },
       },
       15_000,
     )
