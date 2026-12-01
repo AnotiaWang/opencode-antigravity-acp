@@ -460,7 +460,10 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     expect(midTurnParts.find((p) => p.type === "tool-result")).toMatchObject({
       toolCallId: "native-1",
       toolName: "bash",
-      result: { status: "unknown" },
+      result: {
+        status: "cancelled",
+        message: "Tool call interrupted by plugin reload.",
+      },
       isError: true,
     })
     const midFinish = midTurnParts.find((p) => p.type === "finish")

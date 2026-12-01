@@ -11,6 +11,12 @@ export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 
+export const TRANSIENT_NOT_FOUND_404_PATTERN =
+  /NOT_FOUND\s*\(code\s*404\):\s*Requested entity was not found/i
+
+export const TRAJECTORY_DESYNC_ERROR_PATTERN =
+  /agent executor error:.*expected (?:pending )?tool step at index \d+/i
+
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   "core/instructions",
   "core/skill-guidance",
