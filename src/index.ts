@@ -183,10 +183,19 @@ export default Plugin.define({
             // when + Code Mode is enabled, OpenCode needs `input.tools` intact
             // so `mcp_oc_*` tool-call round-trips (e.g. `execute`) are permitted
             // (our `doStream` ignores `options.tools` and never injects schemas).
-            // Pure ACP still keeps `question` so agy's ask_question can be answered.
+            // Pure ACP still keeps `question` so agy's ask_question can be answered,
+            // plus any non-shadowed host/OpenChamber custom tools relayed via `oc`.
             if (!bridge.getState(input.sessionID).codeModeEnabled) {
-              const question = input.tools.question
-              input.tools = question ? { question } : {}
+              const allowed: typeof input.tools = {}
+              if (input.tools.question) {
+                allowed.question = input.tools.question
+              }
+              for (const toolName of bridge.getRelayedToolNames(input.sessionID)) {
+                if (input.tools[toolName]) {
+                  allowed[toolName] = input.tools[toolName]
+                }
+              }
+              input.tools = allowed
             }
           } else {
             sanitizeForNonAcpModel(input.messages as any[])

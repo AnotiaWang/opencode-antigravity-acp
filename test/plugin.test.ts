@@ -759,7 +759,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     bridge.updateContextSnapshot("thin-sess", {
       systemText: "",
       agent: "build",
-      tools: { mytool: { description: "r", input: { type: "object" } } },
+      tools: { execute: { description: "r", input: { type: "object" } } },
     })
     expect(bridge.getState("thin-sess").relayedToolCount).toBe(1)
 

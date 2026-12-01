@@ -101,9 +101,21 @@ const NATIVE_SHADOWED_TOOLS = new Set([
   "glob",
   "ls",
   "list",
+  "webfetch",
+  "web_fetch",
+  "websearch",
+  "web_search",
+  "todowrite",
+  "todo_write",
+  "todoread",
+  "todo_read",
+  "codesearch",
+  "code_search",
   // agy's own ask_question is bridged to this tool, so don't offer it twice.
   OPENCODE_QUESTION_TOOL,
 ])
+
+const CODE_MODE_ONLY_TOOLS = new Set(["execute", "search", "subagent"])
 
 export interface SessionContextSnapshot {
   readonly systemText: string
@@ -433,6 +445,7 @@ function buildDescriptors(
   tools: Record<string, { readonly description: string; readonly input: any }>,
   includeNativeShadowed: boolean,
   excludedMcpPrefixes?: ReadonlySet<string>,
+  excludeCodeModeOnly = false,
 ): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
   const used = new Set<string>()
   const mcpSafeToOriginal = new Map<string, string>()
@@ -441,6 +454,7 @@ function buildDescriptors(
   for (const [toolName, info] of Object.entries(tools)) {
     if (toolName === ACP_PROVIDER_ID) continue
     if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
+    if (excludeCodeModeOnly && CODE_MODE_ONLY_TOOLS.has(toolName)) continue
     if (isExcludedByMcpPrefix(toolName, excludedMcpPrefixes)) continue
     const safeName = sanitizeMcpToolName(toolName, used)
     mcpSafeToOriginal.set(safeName, toolName)
@@ -453,15 +467,36 @@ function buildDescriptors(
   return { mcpDescriptors, mcpSafeToOriginal }
 }
 
+function descriptorSignature(descriptors: readonly McpToolDescriptor[]): string {
+  return descriptors
+    .map((d) => {
+      let schema: string
+      try {
+        const s = JSON.stringify(d.inputSchema ?? null)
+        schema = typeof s === "string" ? s : String(typeof d.inputSchema)
+      } catch {
+        schema = String(typeof d.inputSchema)
+      }
+      return `${d.name}\0${d.description}\0${schema}`
+    })
+    .sort()
+    .join("\0")
+}
+
 /**
  * Signature of the MCP tool set that `agy acp` actually sees for a session
  * (`tools/list` is fetched once at session/new and cached per acpSessionId).
- * Pure ACP is a constant; Code Mode fingerprints the live snapshot so a
- * warmed empty-list session or a mid-session tool change is detectable.
+ * Standard Pure ACP (no host/OpenChamber custom tools) stays `"pure"`; Pure ACP
+ * with host-injected non-MCP tools fingerprints only those relayed descriptors;
+ * Code Mode fingerprints the live snapshot so a warmed empty-list session or a
+ * mid-session tool change is detectable.
  */
 function acpToolsSignatureFor(s: BridgeSession): string {
-  if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
+  if (!s.codeModeEnabled) {
+    if (!snap || snap.mcpDescriptors.length === 0) return "pure"
+    return `pure:host:${descriptorSignature(snap.mcpDescriptors)}`
+  }
   if (!snap) return "code:__missing__"
   return `code:${snap.toolSignature}`
 }
@@ -563,9 +598,10 @@ export class SessionBridgeManager {
 
   async start(): Promise<void> {
     // Lazy: only start the loopback relay when at least one session has
-    // Code Mode enabled. Pure ACP opt-out sessions never need it.
+    // Code Mode enabled or host-injected custom tools to relay in Pure ACP.
     for (const s of this.sessions.values()) {
-      if (s.codeModeEnabled) {
+      this.ensureFreshDescriptors(s)
+      if (this.shouldMountOcRelay(s)) {
         await this.mcpRelay.start()
         return
       }
@@ -814,13 +850,12 @@ export class SessionBridgeManager {
       })
       .sort()
       .join("\0")
-    const resolved =
-      s.codeModeEnabled && this.mcpPassthroughMode === "dedup"
-        ? this.resolveEffectivePassthroughMcps(s.cwd)
-        : undefined
-    const { prefixes: excludedMcpPrefixes, signature: dedupFilterSignature } = resolved
-      ? this.buildExcludedMcpPrefixes(resolved.duplicateServerNames)
-      : { prefixes: undefined, signature: "" }
+    const resolved = this.resolveEffectivePassthroughMcps(s.cwd)
+    const { prefixes: excludedMcpPrefixes, signature } = this.buildExcludedMcpPrefixes(
+      s.codeModeEnabled,
+      resolved,
+    )
+    const dedupFilterSignature = `${s.codeModeEnabled ? "code" : "pure"}:${signature}`
     const prev = s.contextSnapshot
     if (
       prev &&
@@ -831,9 +866,12 @@ export class SessionBridgeManager {
     ) {
       return
     }
-    const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, false, excludedMcpPrefixes)
-      : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
+    const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(
+      input.tools,
+      false,
+      excludedMcpPrefixes,
+      !s.codeModeEnabled,
+    )
     s.contextSnapshot = {
       systemText: input.systemText,
       agent: input.agent,
@@ -843,6 +881,16 @@ export class SessionBridgeManager {
       mcpDescriptors,
       mcpSafeToOriginal,
     }
+  }
+
+  /** Returns original OpenCode tool names currently relayed through the `oc` MCP bridge. */
+  getRelayedToolNames(sessionID: string): string[] {
+    const s = this.sessions.get(sessionID)
+    if (!s) return []
+    this.ensureFreshDescriptors(s)
+    const snap = s.contextSnapshot
+    if (!snap) return []
+    return [...snap.mcpSafeToOriginal.values()]
   }
 
   isCircuitOpen(): boolean {
@@ -906,22 +954,52 @@ export class SessionBridgeManager {
     }
   }
 
-  private buildExcludedMcpPrefixes(duplicateServerNames: ReadonlySet<string>): {
+  private buildExcludedMcpPrefixes(
+    codeModeEnabled: boolean,
+    resolved: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
+  ): {
     readonly prefixes: Set<string>
     readonly signature: string
   } {
-    const prefixes = new Set<string>()
-    if (this.mcpPassthroughMode !== "dedup" || duplicateServerNames.size === 0) {
-      return { prefixes, signature: "" }
+    const serverNames = new Set<string>()
+    if (!codeModeEnabled) {
+      // Pure ACP: never relay OpenCode MCP tools through `oc`; direct MCP
+      // passthrough stays strictly governed by `mcpPassthroughMode` -> `mcpServers`.
+      for (const name of this.availableMcpConfigs.keys()) {
+        serverNames.add(name)
+      }
+    } else {
+      // Code Mode: exclude any MCP server directly passed through in `mcpServers`
+      // (prevents double-injection across manual/dedup/all modes), and in `dedup`
+      // mode also exclude servers already active in `agy`.
+      for (const name of resolved.effectiveNames) {
+        serverNames.add(name)
+      }
+      if (resolved.mode === "dedup") {
+        for (const name of resolved.duplicateServerNames) {
+          serverNames.add(name)
+        }
+      }
     }
-    for (const name of [...duplicateServerNames].sort()) {
+
+    const prefixes = new Set<string>()
+    for (const name of [...serverNames].sort()) {
       prefixes.add(`${name}_`)
-      const sanitized = name.replace(/[^a-zA-Z0-9_-]/g, "_")
-      if (sanitized && sanitized !== name) {
-        prefixes.add(`${sanitized}_`)
+      const sanitizedHyphen = name.replace(/[^a-zA-Z0-9_-]/g, "_")
+      if (sanitizedHyphen && sanitizedHyphen !== name) {
+        prefixes.add(`${sanitizedHyphen}_`)
+      }
+      const sanitizedUnderscore = name.replace(/[^a-zA-Z0-9_]/g, "_")
+      if (sanitizedUnderscore && sanitizedUnderscore !== name) {
+        prefixes.add(`${sanitizedUnderscore}_`)
       }
     }
     return { prefixes, signature: [...prefixes].sort().join("\0") }
+  }
+
+  private shouldMountOcRelay(s: BridgeSession): boolean {
+    if (s.codeModeEnabled) return true
+    return (s.contextSnapshot?.mcpDescriptors.length ?? 0) > 0
   }
 
   private resolveEffectivePassthroughMcps(cwd: string): {
@@ -1009,29 +1087,19 @@ export class SessionBridgeManager {
   ): void {
     const snap = s.contextSnapshot
     if (!snap) return
-    if (!s.codeModeEnabled) {
-      if (snap.mcpDescriptors.length > 0 || snap.dedupFilterSignature !== "") {
-        s.contextSnapshot = {
-          ...snap,
-          dedupFilterSignature: "",
-          mcpDescriptors: [],
-          mcpSafeToOriginal: new Map<string, string>(),
-        }
-      }
-      return
-    }
-    const resolved =
-      this.mcpPassthroughMode === "dedup"
-        ? (preResolved ?? this.resolveEffectivePassthroughMcps(s.cwd))
-        : undefined
-    const { prefixes, signature } = resolved
-      ? this.buildExcludedMcpPrefixes(resolved.duplicateServerNames)
-      : { prefixes: undefined, signature: "" }
-    if (snap.dedupFilterSignature === signature) return
-    const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(snap.tools, false, prefixes)
+    const resolved = preResolved ?? this.resolveEffectivePassthroughMcps(s.cwd)
+    const { prefixes, signature } = this.buildExcludedMcpPrefixes(s.codeModeEnabled, resolved)
+    const filterKey = `${s.codeModeEnabled ? "code" : "pure"}:${signature}`
+    if (snap.dedupFilterSignature === filterKey) return
+    const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(
+      snap.tools,
+      false,
+      prefixes,
+      !s.codeModeEnabled,
+    )
     s.contextSnapshot = {
       ...snap,
-      dedupFilterSignature: signature,
+      dedupFilterSignature: filterKey,
       mcpDescriptors,
       mcpSafeToOriginal,
     }
@@ -1169,13 +1237,13 @@ export class SessionBridgeManager {
 
   private buildMcpServersForSession(
     cwd: string,
-    codeModeEnabled: boolean,
+    mountOcRelay: boolean,
     relayUrl: string,
     preResolved?: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
   ): AcpMcpServer[] {
     const servers: AcpMcpServer[] = []
     const seen = new Set<string>()
-    if (codeModeEnabled && relayUrl) {
+    if (mountOcRelay && relayUrl) {
       seen.add("oc")
       servers.push({
         type: "http",
@@ -1197,13 +1265,12 @@ export class SessionBridgeManager {
     const resolved = this.resolveEffectivePassthroughMcps(s.cwd)
     this.ensureFreshDescriptors(s, resolved)
     const base = acpToolsSignatureFor(s)
-    const dedupSig =
-      s.codeModeEnabled && resolved.mode === "dedup"
-        ? this.buildExcludedMcpPrefixes(resolved.duplicateServerNames).signature
-        : ""
+    const excludedSig = s.codeModeEnabled
+      ? this.buildExcludedMcpPrefixes(true, resolved).signature
+      : ""
     const passthrough = resolved.activeAcpServers.map((srv) => JSON.stringify(srv)).join("\0")
     const parts = [base, `mcpMode:${resolved.mode}`]
-    if (dedupSig) parts.push(`dedup:${dedupSig}`)
+    if (excludedSig) parts.push(`excl:${excludedSig}`)
     if (passthrough) parts.push(`mcp:${passthrough}`)
     return parts.join("\0")
   }
@@ -1474,24 +1541,7 @@ export class SessionBridgeManager {
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
-    if (s.contextSnapshot) {
-      const resolved =
-        codeModeEnabled && this.mcpPassthroughMode === "dedup"
-          ? this.resolveEffectivePassthroughMcps(s.cwd)
-          : undefined
-      const { prefixes, signature } = resolved
-        ? this.buildExcludedMcpPrefixes(resolved.duplicateServerNames)
-        : { prefixes: undefined, signature: "" }
-      const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, false, prefixes)
-        : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
-      s.contextSnapshot = {
-        ...s.contextSnapshot,
-        dedupFilterSignature: signature,
-        mcpDescriptors,
-        mcpSafeToOriginal,
-      }
-    }
+    this.ensureFreshDescriptors(s)
     // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
     await this.resetSession(sessionID)
     return this.getState(sessionID)
@@ -2131,20 +2181,21 @@ export class SessionBridgeManager {
         ) {
           const proc = s.proc
           const staleId = s.acpSessionId
+          const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
+          this.ensureFreshDescriptors(s, resolvedMcps)
+          const mountOc = this.shouldMountOcRelay(s)
           try {
-            if (s.codeModeEnabled) {
+            if (mountOc) {
               await this.mcpRelay.start()
             }
           } catch {}
           let relayUrl = ""
           try {
-            relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
+            relayUrl = mountOc ? this.mcpRelay.urlForSession(s.sessionID) : ""
           } catch {}
-          const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
-          this.ensureFreshDescriptors(s, resolvedMcps)
           const mcpServers = this.buildMcpServersForSession(
             s.cwd,
-            s.codeModeEnabled,
+            mountOc,
             relayUrl,
             resolvedMcps,
           )
@@ -2221,9 +2272,9 @@ export class SessionBridgeManager {
       } catch {}
 
       if (this.disposed) throw new PluginDisposedError()
-      const codeModeEnabled = s.codeModeEnabled
+      this.ensureFreshDescriptors(s)
       let relayUrl = ""
-      if (codeModeEnabled) {
+      if (this.shouldMountOcRelay(s)) {
         await this.mcpRelay.start()
         if (this.disposed) throw new PluginDisposedError()
         relayUrl = this.mcpRelay.urlForSession(s.sessionID)
@@ -2295,13 +2346,20 @@ export class SessionBridgeManager {
         // Unbounded waits above (initialize/authenticate, possibly gated for a
         // long time): re-check before touching storage or the ACP session.
         throwIfStale()
-        // Code Mode by default: attaches the single 'oc' Code Mode MCP server
-        // plus any direct passthrough MCP servers selected by the active mode.
+        // Code Mode by default (or Pure ACP when host/OpenChamber custom tools
+        // are present): attaches the single 'oc' MCP relay when needed, plus any
+        // direct passthrough MCP servers selected by the active mode.
         const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
         this.ensureFreshDescriptors(s, resolvedMcps)
+        const mountOc = this.shouldMountOcRelay(s)
+        if (mountOc && !relayUrl) {
+          await this.mcpRelay.start()
+          if (this.disposed) throw new PluginDisposedError()
+          relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+        }
         const mcpServers = this.buildMcpServersForSession(
           s.cwd,
-          codeModeEnabled,
+          mountOc,
           relayUrl,
           resolvedMcps,
         )

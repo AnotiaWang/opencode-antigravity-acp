@@ -122,12 +122,12 @@ When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above t
   - `Ask` — Prompts before file edits and shell commands.
   - `Plan` — Creates a plan before executing changes.
 - **Tool bridge & Direct MCP passthrough:**
-  - `+ Code Mode` *(default)* — Attaches the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected)*.
-  - `Pure ACP` — Zero bridged `oc` MCP, 100% native `agy acp`.
+  - `+ Code Mode` *(default)* — Attaches the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected; duplicates of native `agy` tools like `read`/`edit`/`bash`/`webfetch`/`websearch`/`todowrite` and directly passed-through MCP servers are automatically excluded from `oc` so tools are never double-injected)*.
+  - `Pure ACP` — Zero bridged Code Mode or OpenCode MCP tools (`mcpServers: []` unless direct passthrough is enabled); any custom non-MCP tools injected by OpenCode plugins or hosts such as OpenChamber still relay cleanly when present.
   - **Direct MCP passthrough & deduplication (`off` / `manual` / `dedup` / `all`):** Control how OpenCode MCP servers (`local` stdio or `remote` HTTP) attach directly to `agy acp` via `/agy-mcp`, the Desktop popover, or config (`ANTIGRAVITY_ACP_MCP_MODE` / `mcpPassthroughMode`):
-    - `manual` *(default)* — Only explicitly selected servers attach directly; duplicates already active in `agy` are flagged with an `in agy` badge.
-    - `dedup` — Automatically attaches all enabled OpenCode MCPs **except** those matching an active `agy` MCP server (discovered live across global/workspace/enabled-plugin `mcp_config.json` files and matched by normalized name, remote URL including cross-transport `mcp-remote <url>`, or stdio command/args). When Code Mode is enabled, `dedup` also filters duplicate `<server>_*` top-level tools out of the `oc` relay while keeping `execute`/`search`/`subagent`/`question` intact.
-    - `all` — Attaches all enabled OpenCode MCP servers regardless of `agy` duplicates.
+    - `manual` *(default)* — Only explicitly selected servers attach directly (and are excluded from the `oc` relay to prevent double-injection); duplicates already active in `agy` are flagged with an `in agy` badge.
+    - `dedup` — Automatically attaches all enabled OpenCode MCPs **except** those matching an active `agy` MCP server (discovered live across global/workspace/enabled-plugin `mcp_config.json` files and matched by normalized name, remote URL including cross-transport `mcp-remote <url>`, or stdio command/args). When Code Mode is enabled, `dedup` also filters both duplicate `agy` `<server>_*` tools and directly attached `<server>_*` tools out of the `oc` relay while keeping `execute`/`search`/`subagent`/`question` intact.
+    - `all` — Attaches all enabled OpenCode MCP servers directly regardless of `agy` duplicates (excluding them from the `oc` relay to prevent double-injection).
     - `off` — Attaches zero direct OpenCode MCP servers.
     *(Note: `agy acp` shares a ~20k-token eager schema budget across direct MCPs, so prefer `dedup` or `manual` to avoid hitting the cap.)*
 - **Quota display (zero turns, zero tokens):**

@@ -1029,7 +1029,7 @@ export default Plugin.define({
         if (st.codeModeEnabled) {
           return st.relayedToolCount > 0 ? `Code Mode (${st.relayedToolCount})` : "Code Mode"
         }
-        return "Pure ACP"
+        return st.relayedToolCount > 0 ? `Pure ACP (+${st.relayedToolCount})` : "Pure ACP"
       }
 
       const selectMode = async (mode: AcpMode) => {

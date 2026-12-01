@@ -1044,11 +1044,13 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         return (json.result?.tools ?? []).map((t: any) => t.name).sort()
       }
 
-      // In dedup mode: github_* excluded, execute/search/subagent and linear_list_issues preserved
-      expect(await listTools()).toEqual(["execute", "linear_list_issues", "search", "subagent"])
-      expect(bridge.getState("ses-relay-dedup").relayedToolCount).toBe(4)
+      // In dedup mode: github_* is excluded (duplicate in agy) AND linear_* is excluded
+      // from `oc` because linear is directly attached via mcpServers (no double-injection);
+      // execute/search/subagent remain protected.
+      expect(await listTools()).toEqual(["execute", "search", "subagent"])
+      expect(bridge.getState("ses-relay-dedup").relayedToolCount).toBe(3)
 
-      // Start turn 1 so ACP session records the dedup signature
+      // Start turn 1 so ACP session records the dedup + passthrough signature
       const lm = bridge.createLanguageModel("gemini-4-neon")
       await readAllParts(
         (
@@ -1059,17 +1061,15 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         ).stream,
       )
       expect(procs[0].newSessionCalls).toHaveLength(1)
-
-      // Live change: github disabled in agy -> github_* tools return AND turn 2 refreshes ACP session!
-      activeAgyMcps = []
-      expect(await listTools()).toEqual([
-        "execute",
-        "github_create_issue",
-        "github_list_prs",
-        "linear_list_issues",
-        "search",
-        "subagent",
+      expect(procs[0].newSessionCalls[0].mcpServers.map((s: any) => s.name)).toEqual([
+        "oc",
+        "linear",
       ])
+
+      // Live change: github disabled in agy -> github moves to direct mcpServers and turn 2 refreshes ACP session,
+      // while remaining excluded from `oc` relay so it is never double-injected!
+      activeAgyMcps = []
+      expect(await listTools()).toEqual(["execute", "search", "subagent"])
       await readAllParts(
         (
           await lm.doStream({
@@ -1087,8 +1087,14 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         ).stream,
       )
       expect(procs[0].newSessionCalls).toHaveLength(2)
+      expect(procs[0].newSessionCalls[1].mcpServers.map((s: any) => s.name)).toEqual([
+        "oc",
+        "github",
+        "linear",
+      ])
 
-      // Switching to manual mode does NOT filter github_* even if github is active in agy
+      // Switching to manual mode (empty allowlist) does NOT attach github/linear directly,
+      // so both top-level MCP tool prefixes return to the `oc` relay.
       activeAgyMcps = [
         {
           name: "github",
@@ -1108,8 +1114,235 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         "search",
         "subagent",
       ])
+
+      // Selecting linear in manual mode excludes linear_* from `oc` (no double-injection)
+      // while keeping github_* in `oc` since github is not directly attached.
+      await bridge.setPassthroughMcp("ses-relay-dedup", "linear", true)
+      expect(await listTools()).toEqual([
+        "execute",
+        "github_create_issue",
+        "github_list_prs",
+        "search",
+        "subagent",
+      ])
+
+      // Switching to `all` attaches both github and linear directly -> excludes both from `oc`.
+      await bridge.setMcpPassthroughMode("ses-relay-dedup", "all")
+      expect(await listTools()).toEqual(["execute", "search", "subagent"])
     } finally {
       await bridge.disposeAll()
+    }
+  })
+
+  test("filters expanded NATIVE_SHADOWED_TOOLS and relays host/OpenChamber custom tools in Pure ACP and Code Mode", async () => {
+    const procs: any[] = []
+    const activeAgyMcps: AgyMcpServerDescriptor[] = [
+      {
+        name: "github",
+        normalizedName: "github",
+        transport: "http",
+        normalizedUrl: normalizeMcpUrl("https://api.githubcopilot.com/mcp"),
+        source: "global",
+        sourcePath: "/mock/mcp_config.json",
+      },
+    ]
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}),
+      discoverAgyMcps: () => activeAgyMcps,
+      createProc: () => {
+        const p = makeFakeProc()
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["github", { type: "remote", url: "https://api.githubcopilot.com/mcp" }],
+        ["linear", { type: "remote", url: "https://mcp.linear.app/mcp" }],
+      ])
+
+      const builtInAndCodeModeTools = {
+        read: { description: "Read file", input: { type: "object" } },
+        bash: { description: "Run shell", input: { type: "object" } },
+        webfetch: { description: "Fetch URL", input: { type: "object" } },
+        web_fetch: { description: "Fetch URL alt", input: { type: "object" } },
+        websearch: { description: "Search web", input: { type: "object" } },
+        web_search: { description: "Search web alt", input: { type: "object" } },
+        todowrite: { description: "Write todos", input: { type: "object" } },
+        todo_write: { description: "Write todos alt", input: { type: "object" } },
+        todoread: { description: "Read todos", input: { type: "object" } },
+        todo_read: { description: "Read todos alt", input: { type: "object" } },
+        codesearch: { description: "Code search", input: { type: "object" } },
+        code_search: { description: "Code search alt", input: { type: "object" } },
+        question: { description: "Ask user", input: { type: "object" } },
+        execute: { description: "Code Mode JS", input: { type: "object" } },
+        search: { description: "Search tools", input: { type: "object" } },
+        subagent: { description: "Delegate subagent", input: { type: "object" } },
+        github_create_issue: { description: "Duplicate GH MCP tool", input: { type: "object" } },
+        linear_list_issues: { description: "Direct Linear MCP tool", input: { type: "object" } },
+      }
+
+      // 1. Pure ACP with ONLY built-in / Code Mode / MCP tools: ZERO `oc` mounted, signature stays `pure`
+      const pureSid = "ses-pure-host"
+      await bridge.setCodeMode(pureSid, false)
+      bridge.updateContextSnapshot(pureSid, {
+        systemText: "",
+        agent: "build",
+        tools: builtInAndCodeModeTools,
+      })
+      expect(bridge.getState(pureSid).relayedToolCount).toBe(0)
+      expect(bridge.getRelayedToolNames(pureSid)).toEqual([])
+
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": pureSid },
+            prompt: [{ role: "user", content: [{ type: "text", text: "pure turn 1" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      // Direct dedup MCP (`linear`) attaches, but `oc` is NOT attached!
+      expect(procs[0].newSessionCalls[0].mcpServers.map((s: any) => s.name)).toEqual(["linear"])
+      expect((bridge as any).sessions.get(pureSid).acpToolsSignature).toStartWith("pure\0")
+
+      // 2. Pure ACP when OpenChamber / plugin injects custom non-MCP tools:
+      //    `oc` attaches automatically with ONLY custom tools (no execute/search/subagent, no MCPs, no shadowed built-ins)
+      bridge.updateContextSnapshot(pureSid, {
+        systemText: "",
+        agent: "build",
+        tools: {
+          ...builtInAndCodeModeTools,
+          openchamber_preview: { description: "OpenChamber live preview", input: { type: "object" } },
+          my_plugin_action: { description: "Custom plugin tool", input: { type: "object" } },
+        },
+      })
+      expect(bridge.getState(pureSid).relayedToolCount).toBe(2)
+      expect(bridge.getRelayedToolNames(pureSid).sort()).toEqual([
+        "my_plugin_action",
+        "openchamber_preview",
+      ])
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": pureSid },
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "pure turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "ok" }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "pure turn 2 with custom tools" }] },
+            ],
+          } as any)
+        ).stream,
+      )
+      // Signature changed -> refreshed session on same proc with `oc` + deduplicated `linear`!
+      expect(procs[0].newSessionCalls).toHaveLength(2)
+      expect(procs[0].newSessionCalls[1].mcpServers.map((s: any) => s.name)).toEqual([
+        "oc",
+        "linear",
+      ])
+      expect((bridge as any).sessions.get(pureSid).acpToolsSignature).toStartWith("pure:host:")
+
+      // Verify the live `oc` HTTP relay lists ONLY the two host custom tools
+      const relayUrl = bridge.mcpRelay.urlForSession(pureSid)
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...Object.fromEntries(bridge.mcpRelay.authHeaders().map((h) => [h.name, h.value])),
+      }
+      const listResp = await fetch(relayUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      })
+      const listJson = (await listResp.json()) as any
+      expect((listJson.result?.tools ?? []).map((t: any) => t.name).sort()).toEqual([
+        "my_plugin_action",
+        "openchamber_preview",
+      ])
+
+      // 3. Code Mode with execute/search/subagent + custom host tools + deduplicated direct MCPs:
+      //    Shadowed built-ins (webfetch/websearch/todowrite/todoread/codesearch) & MCPs excluded from `oc`,
+      //    while Code Mode core tools + custom host tools coexist cleanly alongside direct `linear`.
+      const codeSid = "ses-code-host"
+      bridge.updateContextSnapshot(codeSid, {
+        systemText: "",
+        agent: "build",
+        tools: {
+          ...builtInAndCodeModeTools,
+          openchamber_preview: { description: "OpenChamber live preview", input: { type: "object" } },
+        },
+      })
+      expect(bridge.getRelayedToolNames(codeSid).sort()).toEqual([
+        "execute",
+        "openchamber_preview",
+        "search",
+        "subagent",
+      ])
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": codeSid },
+            prompt: [{ role: "user", content: [{ type: "text", text: "code mode turn" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[1].newSessionCalls[0].mcpServers.map((s: any) => s.name)).toEqual([
+        "oc",
+        "linear",
+      ])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("index.ts context hook preserves question and host custom tools in Pure ACP while stripping built-ins and Code Mode tools", async () => {
+    const mock = makeMockCtx()
+    const scope = Effect.runSync(Scope.make())
+    await Effect.runPromise(
+      (pluginDef as any).effect(mock.ctx).pipe(Effect.provideService(Scope.Scope, scope)),
+    )
+
+    try {
+      const cmd = mock.commands.get("agy-codemode")
+      expect(cmd).toBeDefined()
+      await Effect.runPromise(
+        cmd.execute({
+          sessionID: "ses-ctx-pure",
+          prompt: { text: "off" },
+          delivery: "now",
+        }),
+      )
+
+      const ctxHook = mock.hooks.get("context")?.[0]
+      expect(ctxHook).toBeDefined()
+
+      const input: any = {
+        sessionID: "ses-ctx-pure",
+        agent: "build",
+        model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+        messages: [],
+        system: ["outer prompt"],
+        tools: {
+          read: { description: "Read", input: { type: "object" } },
+          webfetch: { description: "Fetch", input: { type: "object" } },
+          execute: { description: "Code Mode JS", input: { type: "object" } },
+          search: { description: "Search", input: { type: "object" } },
+          question: { description: "Ask", input: { type: "object" } },
+          openchamber_preview: { description: "Preview", input: { type: "object" } },
+        },
+      }
+      await Effect.runPromise(ctxHook!(input))
+      expect(input.system).toEqual([])
+      expect(Object.keys(input.tools).sort()).toEqual(["openchamber_preview", "question"])
+    } finally {
+      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
     }
   })
 })
