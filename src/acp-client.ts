@@ -379,6 +379,8 @@ export interface AcpProcessOptions {
   readonly binaryPath?: string
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
+  /** Disables telemetry on the spawned `agy acp` server. Defaults to `true`. */
+  readonly disableTelemetry?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
   readonly onPermissionRequest?: (
     params: AcpPermissionRequestParams,
@@ -469,6 +471,26 @@ export function buildAgySpawnEnv(
   return env
 }
 
+/**
+ * Builds the CLI argument vector for spawning `agy acp`.
+ * Automatically passes `--disable-telemetry` unless explicitly disabled.
+ */
+export function buildAgySpawnArgs(
+  options?: Pick<AcpProcessOptions, "dangerouslySkipPermissions" | "extraDirs" | "disableTelemetry">,
+): string[] {
+  const args = ["acp", "--stdio", "--process-per-session"]
+  if (options?.disableTelemetry !== false) {
+    args.push("--disable-telemetry")
+  }
+  if (options?.dangerouslySkipPermissions) {
+    args.push("--dangerously-skip-permissions")
+  }
+  for (const dir of options?.extraDirs ?? []) {
+    if (dir) args.push("--add-dir", dir)
+  }
+  return args
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -482,13 +504,7 @@ export class AcpProcess {
   private binary: string
 
   constructor(private readonly options: AcpProcessOptions) {
-    const args = ["acp", "--stdio", "--process-per-session"]
-    if (options.dangerouslySkipPermissions) {
-      args.push("--dangerously-skip-permissions")
-    }
-    for (const dir of options.extraDirs ?? []) {
-      if (dir) args.push("--add-dir", dir)
-    }
+    const args = buildAgySpawnArgs(options)
 
     const binary = options.binaryPath ?? resolveAgyBinary()
     this.binary = binary

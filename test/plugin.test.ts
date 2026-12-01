@@ -4,8 +4,10 @@ import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
 import {
+  AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
+  buildAgySpawnArgs,
   buildAgySpawnEnv,
   buildModelCatalog,
   discoverAcpModels,
@@ -939,6 +941,67 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(businessEnv.GEMINI_API_KEY).toBeUndefined()
     expect(businessEnv.GOOGLE_API_KEY).toBeUndefined()
     expect(businessEnv.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
+  })
+
+  test("buildAgySpawnArgs passes --disable-telemetry by default", () => {
+    expect(buildAgySpawnArgs()).toEqual([
+      "acp",
+      "--stdio",
+      "--process-per-session",
+      "--disable-telemetry",
+    ])
+    expect(
+      buildAgySpawnArgs({
+        dangerouslySkipPermissions: true,
+        extraDirs: ["/repo/a", "", "/repo/b"],
+      }),
+    ).toEqual([
+      "acp",
+      "--stdio",
+      "--process-per-session",
+      "--disable-telemetry",
+      "--dangerously-skip-permissions",
+      "--add-dir",
+      "/repo/a",
+      "--add-dir",
+      "/repo/b",
+    ])
+    expect(buildAgySpawnArgs({ disableTelemetry: false })).toEqual([
+      "acp",
+      "--stdio",
+      "--process-per-session",
+    ])
+  })
+
+  test.skipIf(process.platform === "win32")("AcpProcess spawns with --disable-telemetry", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-args-"))
+    const argsFile = path.join(tmpDir, "argv.json")
+    const fakeBin = path.join(tmpDir, "fake-agy")
+    fs.writeFileSync(
+      fakeBin,
+      `#!${process.execPath}\n` +
+        `require("node:fs").writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));\n` +
+        `process.exit(0);\n`,
+      { mode: 0o755 },
+    )
+    try {
+      const exited = new Promise<void>((resolve) => {
+        new AcpProcess({
+          cwd: tmpDir,
+          binaryPath: fakeBin,
+          onExit: () => resolve(),
+        })
+      })
+      await exited
+      expect(JSON.parse(fs.readFileSync(argsFile, "utf8"))).toEqual([
+        "acp",
+        "--stdio",
+        "--process-per-session",
+        "--disable-telemetry",
+      ])
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 
   test("freshSession fallback sends a text handoff for prior ACP turns, thin for brand-new threads", async () => {
