@@ -31,6 +31,11 @@ import {
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
+import {
+  ACP_NOTICE_METADATA_SOURCE,
+  formatMcpStatusSummary,
+  stripAcpNoticeMessages,
+} from "../src/index.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
   SessionBridgeManager,
@@ -3191,5 +3196,95 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const { elicitationToQuestions } = await import("../src/question-bridge.js")
     const bridged = elicitationToQuestions(agyForm)!
     expect(bridged.respond([[], [], []])).toBeUndefined()
+  })
+})
+
+describe("synthetic notice filtering & MCP summary formatting", () => {
+  test("stripAcpNoticeMessages removes antigravity-acp-notice in-place while preserving non-empty fallback", () => {
+    const notice = {
+      role: "user",
+      content: [{ type: "text", text: "Antigravity Quota" }],
+      metadata: { source: ACP_NOTICE_METADATA_SOURCE },
+    }
+    const user = { role: "user", content: [{ type: "text", text: "Hello" }] }
+    const other = {
+      role: "user",
+      content: [{ type: "text", text: "Subagent report" }],
+      metadata: { source: "subagent" },
+    }
+
+    const mixed = [notice, user, other, notice]
+    stripAcpNoticeMessages(mixed)
+    expect(mixed).toEqual([user, other])
+
+    // Preserves non-empty array when all messages are notices
+    const onlyNotices = [notice]
+    stripAcpNoticeMessages(onlyNotices)
+    expect(onlyNotices).toEqual([notice])
+
+    // Empty array stays empty
+    const empty: any[] = []
+    stripAcpNoticeMessages(empty)
+    expect(empty).toEqual([])
+  })
+
+  test("formatMcpStatusSummary produces concise single-line summaries across modes and badges", () => {
+    const baseState: any = {
+      sessionID: "ses-1",
+      mode: "auto",
+      codeModeEnabled: true,
+      starting: false,
+      acpSessionId: null,
+      connected: false,
+      busy: false,
+      modelCount: 9,
+      relayedToolCount: 0,
+      lastError: null,
+      cooldownUntil: null,
+      sandboxEnabled: false,
+      extraDirs: [],
+      mcpPassthroughMode: "off",
+      agyMcpCount: 0,
+      passthroughMcpServers: [],
+      availableMcpServers: [],
+      planTier: null,
+    }
+
+    expect(formatMcpStatusSummary(baseState)).toBe(
+      "Antigravity MCP passthrough: off (agy: 0, direct: none)",
+    )
+
+    const dedupState: any = {
+      ...baseState,
+      mcpPassthroughMode: "dedup",
+      agyMcpCount: 2,
+      availableMcpServers: [
+        { name: "context7", type: "remote", disabled: false, enabled: true },
+        { name: "linear", type: "remote", disabled: false, enabled: true },
+        { name: "figma", type: "remote", disabled: false, enabled: false, skippedByDedup: true },
+        { name: "jira", type: "remote", disabled: false, enabled: false, authRequired: true },
+        { name: "off-srv", type: "local", disabled: true, enabled: true },
+      ],
+    }
+    const dedupSummary = formatMcpStatusSummary(dedupState)
+    expect(dedupSummary).not.toContain("\n")
+    expect(dedupSummary).toBe(
+      "Antigravity MCP passthrough: dedup (agy: 2, direct: context7, linear, skipped: 1, 401 auth: jira)",
+    )
+
+    const manyDirect: any = {
+      ...baseState,
+      mcpPassthroughMode: "all",
+      agyMcpCount: 1,
+      availableMcpServers: ["a", "b", "c", "d", "e", "f", "g"].map((name) => ({
+        name,
+        type: "local",
+        disabled: false,
+        enabled: true,
+      })),
+    }
+    expect(formatMcpStatusSummary(manyDirect)).toBe(
+      "Antigravity MCP passthrough: all (agy: 1, direct: a, b, c, d, e +2)",
+    )
   })
 })

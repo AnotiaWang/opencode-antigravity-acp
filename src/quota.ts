@@ -624,6 +624,67 @@ export function formatResetCountdown(resetAt: string | null, nowMs: number = Dat
   return `in ${minutes}m`
 }
 
+function formatCompactGroupName(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed) return "Pool"
+  if (/^gemini\s+models?$/i.test(trimmed)) return "Gemini"
+  if (/^claude\s*(?:and|&|\/)\s*gpt(?:\s+models?)?$/i.test(trimmed)) return "Claude/GPT"
+  const stripped = trimmed.replace(/\s+models?$/i, "").trim()
+  return stripped || trimmed
+}
+
+function formatCompactWindowLabel(window: string): string {
+  const lower = window.trim().toLowerCase()
+  if (lower === "5h") return "5h"
+  if (lower === "weekly" || lower === "week" || lower === "7d" || lower === "1w") return "wk"
+  if (lower === "daily" || lower === "day" || lower === "1d" || lower === "24h") return "day"
+  return formatWindowLabel(window)
+}
+
+function formatCompactCountdown(resetAt: string | null, nowMs: number): string | null {
+  const countdown = formatResetCountdown(resetAt, nowMs)
+  if (!countdown) return null
+  return countdown.startsWith("in ") ? countdown.slice(3) : countdown
+}
+
+/**
+ * Formats a concise, single-line summary of an `AgyQuotaSnapshot` carrying all
+ * key quota percentages and reset countdowns. Used for synthetic notice
+ * `description` headers so OpenCode TUI (which renders only `description`) and
+ * OpenChamber (which shows `description` as the collapsed notice title) display
+ * the actual quota values immediately.
+ */
+export function formatQuotaSummary(
+  snapshot: AgyQuotaSnapshot,
+  options?: {
+    readonly now?: number
+  },
+): string {
+  const now = options?.now ?? Date.now()
+  const prefix = snapshot.planTier
+    ? `Antigravity Quota (${snapshot.planTier})`
+    : "Antigravity Quota"
+
+  const groupParts: string[] = []
+  for (const group of snapshot.groups) {
+    if (group.buckets.length === 0) continue
+    const bucketParts = group.buckets.map((bucket) => {
+      const win = formatCompactWindowLabel(bucket.window)
+      const pct = formatQuotaPercent(bucket.remainingPercent)
+      const lowMark = bucket.remainingPercent <= LOW_QUOTA_THRESHOLD_PERCENT ? " ⚠️" : ""
+      const reset = formatCompactCountdown(bucket.resetAt, now)
+      return reset ? `${win} ${pct}${lowMark} (${reset})` : `${win} ${pct}${lowMark}`
+    })
+    groupParts.push(`${formatCompactGroupName(group.name)} ${bucketParts.join(", ")}`)
+  }
+
+  if (groupParts.length === 0) {
+    return `${prefix}: No quota buckets returned`
+  }
+
+  return `${prefix}: ${groupParts.join(" · ")}`.replace(/\s+/g, " ").trim()
+}
+
 export function formatQuotaMarkdown(
   snapshot: AgyQuotaSnapshot,
   options?: {

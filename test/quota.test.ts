@@ -2,13 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Scope } from "effect"
 import { extractAcpPlanTier, type AcpProcessOptions } from "../src/acp-client.js"
 import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
-import pluginDef from "../src/index.js"
+import pluginDef, { ACP_NOTICE_METADATA_SOURCE } from "../src/index.js"
 import {
   AgyQuotaError,
   AgyQuotaService,
   buildAgyUsageArgs,
   formatQuotaMarkdown,
   formatQuotaPercent,
+  formatQuotaSummary,
   formatResetCountdown,
   normalizeResetAt,
   parseAgyUsageOutput,
@@ -130,7 +131,13 @@ function makePluginMockCtx() {
     string,
     { name: string; description?: string; execute: (input: any) => Effect.Effect<void, unknown> }
   >()
-  const notices: Array<{ sessionID: string; text: string; resume?: boolean }> = []
+  const notices: Array<{
+    sessionID: string
+    text: string
+    description?: string
+    metadata?: Record<string, unknown>
+    resume?: boolean
+  }> = []
   let rpcHandlers: Record<string, (input: any) => Effect.Effect<any, any>> = {}
 
   const ctx: any = {
@@ -408,6 +415,84 @@ describe("quota parser & helpers", () => {
     expect(formatResetCountdown("2026-12-01T11:10:00Z", now)).toBe("soon")
     expect(formatResetCountdown(null, now)).toBeNull()
   })
+
+  test("formatQuotaSummary renders crisp single-line quota numbers, countdowns, low-quota marker, and empty fallback", () => {
+    const now = Date.parse("2026-12-01T11:16:00Z")
+    const snap = parseAgyUsageOutput(SAMPLE_LIVE_USAGE_JSON, {
+      fetchedAt: now,
+      planTier: "Google AI Ultra",
+    })
+
+    const summary = formatQuotaSummary(snap, { now })
+    expect(summary).not.toContain("\n")
+    expect(summary).toBe(
+      "Antigravity Quota (Google AI Ultra): Gemini 5h 94.5% (2h 11m), wk 98.6% (6d 21h) · Claude/GPT 5h 100%, wk 100% (19h 23m)",
+    )
+
+    // Without plan tier + low quota warning + custom pool name
+    const lowCustom = formatQuotaSummary(
+      {
+        fetchedAt: now,
+        planTier: null,
+        groups: [
+          {
+            name: "Gemini Models",
+            description: null,
+            buckets: [
+              {
+                id: "gemini-5h",
+                name: "Five Hour Limit Remaining",
+                window: "5h",
+                windowSeconds: 18_000,
+                remainingFraction: 0.15,
+                remainingPercent: 15,
+                usedPercent: 85,
+                resetAt: "2026-12-01T15:51:00Z",
+              },
+              {
+                id: "gemini-weekly",
+                name: "Weekly Limit Remaining",
+                window: "weekly",
+                windowSeconds: 604_800,
+                remainingFraction: 0.83,
+                remainingPercent: 83,
+                usedPercent: 17,
+                resetAt: null,
+              },
+            ],
+          },
+          {
+            name: "Custom Pool",
+            description: null,
+            buckets: [
+              {
+                id: "custom-daily",
+                name: "Daily Limit Remaining",
+                window: "daily",
+                windowSeconds: 86_400,
+                remainingFraction: 0.5,
+                remainingPercent: 50,
+                usedPercent: 50,
+                resetAt: "2026-12-01T11:10:00Z",
+              },
+            ],
+          },
+        ],
+      },
+      { now },
+    )
+    expect(lowCustom).toBe(
+      "Antigravity Quota: Gemini 5h 15% ⚠️ (4h 35m), wk 83% · Custom Pool day 50% (soon)",
+    )
+
+    // Empty buckets fallback
+    expect(
+      formatQuotaSummary({ fetchedAt: now, planTier: "Google AI Pro", groups: [] }, { now }),
+    ).toBe("Antigravity Quota (Google AI Pro): No quota buckets returned")
+    expect(formatQuotaSummary({ fetchedAt: now, planTier: null, groups: [] }, { now })).toBe(
+      "Antigravity Quota: No quota buckets returned",
+    )
+  })
 })
 
 describe("AgyQuotaService caching, single-flight, env hygiene, and error handling", () => {
@@ -666,11 +751,19 @@ describe("/agy-usage slash command & getUsage RPC integration", () => {
         }),
       )
       expect(runnerCalls).toBe(1)
-      expect(mock.notices.at(-1)?.resume).toBe(false)
-      expect(mock.notices.at(-1)?.text).toContain("### Antigravity Quota")
-      expect(mock.notices.at(-1)?.text).toContain("Gemini Models")
-      expect(mock.notices.at(-1)?.text).toContain("94.5%")
-      expect(mock.notices.at(-1)?.text).toContain("Claude and GPT models")
+      const firstNotice = mock.notices.at(-1)
+      expect(firstNotice?.resume).toBe(false)
+      expect(firstNotice?.metadata).toEqual({ source: ACP_NOTICE_METADATA_SOURCE })
+      expect(firstNotice?.description).toBeTruthy()
+      expect(firstNotice?.description).not.toContain("\n")
+      expect(firstNotice?.description).toContain("Antigravity Quota:")
+      expect(firstNotice?.description).toContain("Gemini 5h 94.5%")
+      expect(firstNotice?.description).toContain("wk 98.6%")
+      expect(firstNotice?.description).toContain("Claude/GPT 5h 100%")
+      expect(firstNotice?.text).toContain("### Antigravity Quota")
+      expect(firstNotice?.text).toContain("Gemini Models")
+      expect(firstNotice?.text).toContain("94.5%")
+      expect(firstNotice?.text).toContain("Claude and GPT models")
 
       // RPC getUsage without force hits the shared 90s cache
       const handlers = mock.getRpcHandlers()
@@ -706,7 +799,10 @@ describe("/agy-usage slash command & getUsage RPC integration", () => {
         }),
       )
       expect(runnerCalls).toBe(3)
-      expect(mock.notices.at(-1)?.text).toContain("Usage: /agy-usage [refresh | force]")
+      const invalidNotice = mock.notices.at(-1)
+      expect(invalidNotice?.text).toContain("Usage: /agy-usage [refresh | force]")
+      expect(invalidNotice?.description).toContain("Usage: /agy-usage [refresh | force]")
+      expect(invalidNotice?.metadata).toEqual({ source: ACP_NOTICE_METADATA_SOURCE })
 
       // Runner failure surfaces clean error in both /agy-usage and getUsage RPC
       setQuotaRunnerForTests(async () => ({
@@ -726,8 +822,12 @@ describe("/agy-usage slash command & getUsage RPC integration", () => {
           delivery: "now",
         }),
       )
-      expect(mock.notices.at(-1)?.text).toContain("Antigravity quota check failed:")
-      expect(mock.notices.at(-1)?.text).toMatch(/authentication required/i)
+      const errNotice = mock.notices.at(-1)
+      expect(errNotice?.text).toContain("Antigravity quota check failed:")
+      expect(errNotice?.text).toMatch(/authentication required/i)
+      expect(errNotice?.description).toContain("Antigravity quota check failed:")
+      expect(errNotice?.description).toMatch(/authentication required/i)
+      expect(errNotice?.metadata).toEqual({ source: ACP_NOTICE_METADATA_SOURCE })
     } finally {
       await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
     }

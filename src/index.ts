@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
-import type { AcpDiscoveredModel } from "./acp-client.js"
+import { discoverAcpModels, type AcpDiscoveredModel } from "./acp-client.js"
 import {
   parseAcpMode,
   parseMcpPassthroughMode,
@@ -16,8 +16,53 @@ import {
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
 import { AcpRpc, type AcpMcpPassthroughMode, type AcpMode } from "./rpc.js"
-import { AgyQuotaService, formatQuotaMarkdown } from "./quota.js"
+import { AgyQuotaService, formatQuotaMarkdown, formatQuotaSummary } from "./quota.js"
 import { SessionBridgeManager } from "./session-bridge.js"
+
+/**
+ * Metadata `source` tag attached to synthetic notice messages emitted by
+ * `/agy-*` slash commands so `ctx.session.hook("context")` can strip them
+ * before they reach any LLM prompt.
+ */
+export const ACP_NOTICE_METADATA_SOURCE = "antigravity-acp-notice"
+
+let testModelDiscovererOverride:
+  | ((cwd: string) => Promise<readonly AcpDiscoveredModel[]>)
+  | undefined
+
+/**
+ * Test-only hook allowing `src/index.ts` integration tests to supply a
+ * deterministic model discoverer for `/agy-reload` without spawning live `agy`.
+ */
+export function setModelDiscovererForTests(
+  discoverer: ((cwd: string) => Promise<readonly AcpDiscoveredModel[]>) | undefined,
+): void {
+  testModelDiscovererOverride = discoverer
+}
+
+/**
+ * Strips synthetic notice messages emitted by `/agy-*` commands from a request's
+ * message list in-place so command outputs never leak into LLM prompts.
+ * Preserves the original array if stripping would leave `messages` empty.
+ */
+export function stripAcpNoticeMessages<
+  T extends { readonly metadata?: Record<string, unknown> },
+>(messages: T[]): void {
+  if (!Array.isArray(messages) || messages.length === 0) return
+  const filtered = messages.filter(
+    (msg) => msg?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
+  )
+  if (filtered.length === messages.length || filtered.length === 0) return
+  messages.splice(0, messages.length, ...filtered)
+}
+
+function firstNonEmptyLine(text: string): string {
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed.length > 0) return trimmed
+  }
+  return "Antigravity notice"
+}
 
 export function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
@@ -56,6 +101,7 @@ export function buildModelEntries(
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
+    if (msg?.metadata?.source === ACP_NOTICE_METADATA_SOURCE) continue
     const text = msg.content
       .filter((p: any) => p?.type === "text" && typeof p.text === "string")
       .map((p: any) => p.text)
@@ -74,6 +120,40 @@ function parseCommandArgs(commandName: string, rawText: string | undefined): str
   const escaped = commandName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const withoutPrefix = trimmed.replace(new RegExp(`^\\/?${escaped}\\b`, "i"), "").trim()
   return withoutPrefix ? withoutPrefix.split(/\s+/).filter(Boolean) : []
+}
+
+function formatMcpSummaryDetails(
+  state: ReturnType<SessionBridgeManager["getState"]>,
+): string {
+  const direct = state.availableMcpServers
+    .filter((srv) => !srv.disabled && !srv.skippedByDedup && srv.enabled)
+    .map((srv) => srv.name)
+  const directLabel =
+    direct.length === 0
+      ? "none"
+      : direct.length > 5
+        ? `${direct.slice(0, 5).join(", ")} +${direct.length - 5}`
+        : direct.join(", ")
+  const details = [`agy: ${state.agyMcpCount}`, `direct: ${directLabel}`]
+  const skippedCount = state.availableMcpServers.filter(
+    (srv) => !srv.disabled && srv.skippedByDedup,
+  ).length
+  if (skippedCount > 0) {
+    details.push(`skipped: ${skippedCount}`)
+  }
+  const authRequired = state.availableMcpServers
+    .filter((srv) => srv.authRequired)
+    .map((srv) => srv.name)
+  if (authRequired.length > 0) {
+    details.push(`401 auth: ${authRequired.join(", ")}`)
+  }
+  return details.join(", ")
+}
+
+export function formatMcpStatusSummary(
+  state: ReturnType<SessionBridgeManager["getState"]>,
+): string {
+  return `Antigravity MCP passthrough: ${state.mcpPassthroughMode} (${formatMcpSummaryDetails(state)})`
 }
 
 export function formatMcpStatusNotice(
@@ -120,6 +200,10 @@ export default Plugin.define({
         onCatalogChanged: () => {
           Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
         },
+        discoverModels: (cwd) =>
+          testModelDiscovererOverride
+            ? testModelDiscovererOverride(cwd)
+            : discoverAcpModels(cwd),
       })
       const quotaService = new AgyQuotaService({
         cwd: ctx.location.directory,
@@ -187,6 +271,7 @@ export default Plugin.define({
       // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
+          stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
             sanitizeForAcpModel(input.messages as any[])
             bridge.updateContextSnapshot(input.sessionID, {
@@ -251,8 +336,13 @@ export default Plugin.define({
         (input) =>
           Effect.sync(() => {
             if (input.result) return
+            const nonNotice = (input.messages as any[]).filter(
+              (m) => m?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
+            )
             input.result = {
-              summary: buildLocalCompactionSummary(input.messages as any[]),
+              summary: buildLocalCompactionSummary(
+                nonNotice.length > 0 ? nonNotice : (input.messages as any[]),
+              ),
             }
           }),
         { providerID: ACP_PROVIDER_ID as any },
@@ -281,10 +371,20 @@ export default Plugin.define({
         }),
       )
 
-      const postNotice = (sessionID: any, text: string) =>
-        ctx.session
-          .synthetic({ sessionID, text, resume: false })
+      const postNotice = (sessionID: any, text: string, description?: string) => {
+        const resolvedDescription =
+          (description?.replace(/\s+/g, " ").trim() || firstNonEmptyLine(text)).trim() ||
+          "Antigravity notice"
+        return ctx.session
+          .synthetic({
+            sessionID,
+            text,
+            description: resolvedDescription,
+            metadata: { source: ACP_NOTICE_METADATA_SOURCE },
+            resume: false,
+          })
           .pipe(Effect.catch(() => Effect.void))
+      }
 
       // Cross-client slash commands (work in OpenChamber, OpenCode TUI, and OpenCode Desktop).
       if (ctx.command?.transform) {
@@ -297,25 +397,23 @@ export default Plugin.define({
                 const args = parseCommandArgs("agy-mode", input.prompt?.text)
                 if (args.length === 0) {
                   const st = bridge.getState(input.sessionID)
+                  const summary = `Antigravity ACP mode: ${st.mode} (sandbox: ${st.sandboxEnabled ? "on" : "off"}, Code Mode: ${st.codeModeEnabled ? "on" : "off"})`
                   yield* postNotice(
                     input.sessionID,
-                    `Antigravity ACP mode: ${st.mode} (sandbox: ${st.sandboxEnabled ? "on" : "off"}, Code Mode: ${st.codeModeEnabled ? "on" : "off"}).\nUsage: /agy-mode <turbo|auto|accept-edits|ask|plan>`,
+                    `${summary}.\nUsage: /agy-mode <turbo|auto|accept-edits|ask|plan>`,
+                    summary,
                   )
                   return
                 }
                 const parsed = parseAcpMode(args[0])
                 if (!parsed) {
-                  yield* postNotice(
-                    input.sessionID,
-                    `Unknown Antigravity mode "${args[0]}". Valid modes: turbo, auto, accept-edits, ask, plan.`,
-                  )
+                  const msg = `Unknown Antigravity mode "${args[0]}". Valid modes: turbo, auto, accept-edits, ask, plan.`
+                  yield* postNotice(input.sessionID, msg, msg)
                   return
                 }
                 const next = yield* Effect.promise(() => bridge.setMode(input.sessionID, parsed))
-                yield* postNotice(
-                  input.sessionID,
-                  `Antigravity ACP mode set to "${next.mode}"${next.mode === "turbo" ? " (--dangerously-skip-permissions, auto-sandbox bypassed)" : ""}.`,
-                )
+                const msg = `Antigravity ACP mode set to "${next.mode}"${next.mode === "turbo" ? " (--dangerously-skip-permissions, auto-sandbox bypassed)" : ""}.`
+                yield* postNotice(input.sessionID, msg, msg)
               }),
           })
 
@@ -327,28 +425,26 @@ export default Plugin.define({
                 const args = parseCommandArgs("agy-codemode", input.prompt?.text)
                 if (args.length === 0) {
                   const st = bridge.getState(input.sessionID)
+                  const summary = `Antigravity ACP Code Mode is currently ${st.codeModeEnabled ? "ON (+ Code Mode)" : "OFF (Pure ACP)"}.`
                   yield* postNotice(
                     input.sessionID,
-                    `Antigravity ACP Code Mode is currently ${st.codeModeEnabled ? "ON (+ Code Mode)" : "OFF (Pure ACP)"}.\nUsage: /agy-codemode <on|off>`,
+                    `${summary}\nUsage: /agy-codemode <on|off>`,
+                    summary,
                   )
                   return
                 }
                 const flag = args[0].toLowerCase()
                 if (flag !== "on" && flag !== "off" && flag !== "true" && flag !== "false") {
-                  yield* postNotice(
-                    input.sessionID,
-                    `Invalid argument "${args[0]}". Usage: /agy-codemode <on|off>`,
-                  )
+                  const msg = `Invalid argument "${args[0]}". Usage: /agy-codemode <on|off>`
+                  yield* postNotice(input.sessionID, msg, msg)
                   return
                 }
                 const enabled = flag === "on" || flag === "true"
                 const next = yield* Effect.promise(() =>
                   bridge.setCodeMode(input.sessionID, enabled),
                 )
-                yield* postNotice(
-                  input.sessionID,
-                  `Antigravity ACP switched to ${next.codeModeEnabled ? "+ Code Mode" : "Pure ACP"} (reconnects cleanly on next turn).`,
-                )
+                const msg = `Antigravity ACP switched to ${next.codeModeEnabled ? "+ Code Mode" : "Pure ACP"} (reconnects cleanly on next turn).`
+                yield* postNotice(input.sessionID, msg, msg)
               }),
           })
 
@@ -361,30 +457,39 @@ export default Plugin.define({
                 const args = parseCommandArgs("agy-mcp", input.prompt?.text)
                 if (args.length === 0 || args[0].toLowerCase() === "list") {
                   const st = bridge.getState(input.sessionID)
-                  yield* postNotice(input.sessionID, formatMcpStatusNotice(st))
+                  yield* postNotice(
+                    input.sessionID,
+                    formatMcpStatusNotice(st),
+                    formatMcpStatusSummary(st),
+                  )
                   return
                 }
                 const action = args[0].toLowerCase()
                 if (action === "mode") {
                   if (!args[1]) {
                     const st = bridge.getState(input.sessionID)
-                    yield* postNotice(input.sessionID, formatMcpStatusNotice(st))
+                    yield* postNotice(
+                      input.sessionID,
+                      formatMcpStatusNotice(st),
+                      formatMcpStatusSummary(st),
+                    )
                     return
                   }
                   const parsedMode = parseMcpPassthroughMode(args[1])
                   if (!parsedMode) {
-                    yield* postNotice(
-                      input.sessionID,
-                      `Unknown MCP passthrough mode "${args[1]}". Valid modes: off, manual, dedup, all.`,
-                    )
+                    const msg = `Unknown MCP passthrough mode "${args[1]}". Valid modes: off, manual, dedup, all.`
+                    yield* postNotice(input.sessionID, msg, msg)
                     return
                   }
                   const next = yield* Effect.promise(() =>
                     bridge.setMcpPassthroughMode(input.sessionID, parsedMode),
                   )
+                  const headline = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".`
+                  const desc = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}" (${formatMcpSummaryDetails(next)})`
                   yield* postNotice(
                     input.sessionID,
-                    `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".\n${formatMcpStatusNotice(next)}`,
+                    `${headline}\n${formatMcpStatusNotice(next)}`,
+                    desc,
                   )
                   return
                 }
@@ -394,9 +499,12 @@ export default Plugin.define({
                     const next = yield* Effect.promise(() =>
                       bridge.setMcpPassthroughMode(input.sessionID, shorthandMode),
                     )
+                    const headline = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".`
+                    const desc = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}" (${formatMcpSummaryDetails(next)})`
                     yield* postNotice(
                       input.sessionID,
-                      `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".\n${formatMcpStatusNotice(next)}`,
+                      `${headline}\n${formatMcpStatusNotice(next)}`,
+                      desc,
                     )
                     return
                   }
@@ -405,9 +513,12 @@ export default Plugin.define({
                   const next = yield* Effect.promise(() =>
                     bridge.clearPassthroughMcps(input.sessionID),
                   )
+                  const headline = "Cleared all direct MCP passthrough servers."
+                  const desc = `Cleared all direct MCP passthrough servers (${formatMcpSummaryDetails(next)})`
                   yield* postNotice(
                     input.sessionID,
-                    `Cleared all direct MCP passthrough servers.\n${formatMcpStatusNotice(next)}`,
+                    `${headline}\n${formatMcpStatusNotice(next)}`,
+                    desc,
                   )
                   return
                 }
@@ -425,16 +536,17 @@ export default Plugin.define({
                   const note = known
                     ? ""
                     : ` (warning: "${serverName}" is not currently in OpenCode's MCP list)`
+                  const headline = `Direct MCP passthrough for "${serverName}": ${enabled ? "ON" : "OFF"}${note}.`
                   yield* postNotice(
                     input.sessionID,
-                    `Direct MCP passthrough for "${serverName}": ${enabled ? "ON" : "OFF"}${note}.\n${formatMcpStatusNotice(next)}`,
+                    `${headline}\n${formatMcpStatusNotice(next)}`,
+                    headline,
                   )
                   return
                 }
-                yield* postNotice(
-                  input.sessionID,
-                  "Usage: /agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]",
-                )
+                const usage =
+                  "Usage: /agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]"
+                yield* postNotice(input.sessionID, usage, usage)
               }),
           })
 
@@ -447,10 +559,8 @@ export default Plugin.define({
                 const args = parseCommandArgs("agy-usage", input.prompt?.text)
                 const arg0 = args[0]?.toLowerCase()
                 if (arg0 && arg0 !== "refresh" && arg0 !== "force") {
-                  yield* postNotice(
-                    input.sessionID,
-                    `Unknown argument "${args[0]}". Usage: /agy-usage [refresh | force]`,
-                  )
+                  const msg = `Unknown argument "${args[0]}". Usage: /agy-usage [refresh | force]`
+                  yield* postNotice(input.sessionID, msg, msg)
                   return
                 }
                 const force = arg0 === "refresh" || arg0 === "force"
@@ -464,16 +574,72 @@ export default Plugin.define({
                     })),
                 )
                 if (!result.ok) {
-                  yield* postNotice(
-                    input.sessionID,
-                    `Antigravity quota check failed: ${result.error}`,
-                  )
+                  const msg = `Antigravity quota check failed: ${result.error}`
+                  yield* postNotice(input.sessionID, msg, msg)
                   return
                 }
+                const now = Date.now()
                 yield* postNotice(
                   input.sessionID,
-                  formatQuotaMarkdown(result.snapshot, { cached: result.cached }),
+                  formatQuotaMarkdown(result.snapshot, { cached: result.cached, now }),
+                  formatQuotaSummary(result.snapshot, { now }),
                 )
+              }),
+          })
+
+          editor.add({
+            name: "agy-reset",
+            description:
+              "Reset the current Antigravity ACP session (reconnects cleanly on next turn)",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const result = yield* Effect.promise(() =>
+                  bridge
+                    .resetSession(input.sessionID)
+                    .then((state) => ({ ok: true as const, state }))
+                    .catch((err) => ({
+                      ok: false as const,
+                      error: err instanceof Error ? err.message : String(err),
+                    })),
+                )
+                if (!result.ok) {
+                  const msg = `Antigravity ACP session reset failed: ${result.error}`
+                  yield* postNotice(input.sessionID, msg, msg)
+                  return
+                }
+                const summary = `Antigravity ACP session reset (mode: ${result.state.mode}, Code Mode: ${result.state.codeModeEnabled ? "on" : "off"}; reconnects cleanly on next turn).`
+                yield* postNotice(input.sessionID, summary, summary)
+              }),
+          })
+
+          editor.add({
+            name: "agy-reload",
+            description:
+              "Refresh the Antigravity ACP model catalog from agy and reload provider models",
+            execute: (input) =>
+              Effect.gen(function* () {
+                const result = yield* Effect.promise(() =>
+                  bridge
+                    .refreshModels({ force: true })
+                    .then((res) => ({ ok: true as const, ...res }))
+                    .catch((err) => ({
+                      ok: false as const,
+                      error: err instanceof Error ? err.message : String(err),
+                    })),
+                )
+                if (!result.ok) {
+                  const msg = `Antigravity model reload failed: ${result.error}`
+                  yield* postNotice(input.sessionID, msg, msg)
+                  return
+                }
+                yield* ctx.provider.reload().pipe(Effect.catch(() => Effect.void))
+                const count = result.models.length
+                const summary = `Antigravity models refreshed: ${count} model${count === 1 ? "" : "s"} available${result.changed ? " (catalog updated)" : ""}.`
+                const details =
+                  count > 0
+                    ? `${summary}\n${result.models.map((m) => `- ${m.name} (\`${m.id}\`)`).join("\n")}`
+                    : summary
+                yield* postNotice(input.sessionID, details, summary)
               }),
           })
         })

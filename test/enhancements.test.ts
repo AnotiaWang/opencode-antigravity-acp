@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Scope } from "effect"
 import http from "node:http"
 import path from "node:path"
@@ -26,8 +26,22 @@ import {
   buildLocalCompactionSummary,
   isNonRetryableAcpError,
 } from "../src/history-sanitizer.js"
-import pluginDef, { formatMcpStatusNotice } from "../src/index.js"
-import { SessionBridgeManager, enrichMcpToolDescription } from "../src/session-bridge.js"
+import pluginDef, {
+  ACP_NOTICE_METADATA_SOURCE,
+  formatMcpStatusNotice,
+  formatMcpStatusSummary,
+  setModelDiscovererForTests,
+} from "../src/index.js"
+import {
+  SessionBridgeManager,
+  enrichMcpToolDescription,
+  resetSharedCatalogForTests,
+} from "../src/session-bridge.js"
+
+afterEach(() => {
+  setModelDiscovererForTests(undefined)
+  resetSharedCatalogForTests()
+})
 
 async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
   const reader = stream.getReader()
@@ -50,7 +64,14 @@ function makeMockCtx(
   const store = new Map<string, any>(Object.entries(initialStorage))
   const hooks = new Map<string, Array<(input: any) => Effect.Effect<void>>>()
   const commands = new Map<string, { name: string; description?: string; execute: (input: any) => Effect.Effect<void, unknown> }>()
-  const notices: Array<{ sessionID: string; text: string; resume?: boolean }> = []
+  const notices: Array<{
+    sessionID: string
+    text: string
+    description?: string
+    metadata?: Record<string, unknown>
+    resume?: boolean
+  }> = []
+  let providerReloadCount = 0
   let mcpEntries: Array<[string, any]> = []
   let mcpTransformCb: ((editor: any) => void) | undefined
 
@@ -89,7 +110,10 @@ function makeMockCtx(
     },
     provider: {
       transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () => Effect.void,
+      reload: () =>
+        Effect.sync(() => {
+          providerReloadCount += 1
+        }),
     },
     aisdk: {
       hook: () => Effect.sync(() => ({ dispose: Effect.void })),
@@ -135,6 +159,7 @@ function makeMockCtx(
     hooks,
     commands,
     notices,
+    getProviderReloadCount: () => providerReloadCount,
     setMcps(entries: Array<[string, any]>) {
       mcpEntries = entries
       mcpTransformCb?.({ list: () => mcpEntries })
@@ -712,8 +737,39 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         "agy-codemode",
         "agy-mcp",
         "agy-mode",
+        "agy-reload",
+        "agy-reset",
         "agy-usage",
       ])
+
+      const assertValidNotice = (notice: (typeof mock.notices)[number] | undefined) => {
+        expect(notice).toBeDefined()
+        expect(notice?.resume).toBe(false)
+        expect(notice?.description?.trim().length).toBeGreaterThan(0)
+        expect(notice?.description).not.toContain("\n")
+        expect(notice?.metadata).toEqual({ source: ACP_NOTICE_METADATA_SOURCE })
+      }
+
+      // /agy-mode status + set + invalid
+      await Effect.runPromise(
+        mock.commands.get("agy-mode")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "/agy-mode" },
+          delivery: "now",
+        }),
+      )
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain("Antigravity ACP mode:")
+
+      await Effect.runPromise(
+        mock.commands.get("agy-mode")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "/agy-mode invalid-mode" },
+          delivery: "now",
+        }),
+      )
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain('Unknown Antigravity mode "invalid-mode"')
 
       await Effect.runPromise(
         mock.commands.get("agy-mode")!.execute({
@@ -722,8 +778,20 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           delivery: "now",
         }),
       )
+      assertValidNotice(mock.notices.at(-1))
       expect(mock.notices.at(-1)?.text).toContain('mode set to "turbo"')
-      expect(mock.notices.at(-1)?.resume).toBe(false)
+      expect(mock.notices.at(-1)?.description).toContain('mode set to "turbo"')
+
+      // /agy-mcp list + toggle + dedup + mode all + off + clear
+      await Effect.runPromise(
+        mock.commands.get("agy-mcp")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "/agy-mcp" },
+          delivery: "now",
+        }),
+      )
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain("Antigravity MCP passthrough:")
 
       await Effect.runPromise(
         mock.commands.get("agy-mcp")!.execute({
@@ -732,8 +800,10 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           delivery: "now",
         }),
       )
+      assertValidNotice(mock.notices.at(-1))
       expect(mock.notices.at(-1)?.text).toContain('Direct MCP passthrough for "context7": ON')
       expect(mock.notices.at(-1)?.text).toContain("context7 (remote): DIRECT ON")
+      expect(mock.notices.at(-1)?.description).toContain('Direct MCP passthrough for "context7": ON')
 
       await Effect.runPromise(
         mock.commands.get("agy-mcp")!.execute({
@@ -742,8 +812,11 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           delivery: "now",
         }),
       )
+      assertValidNotice(mock.notices.at(-1))
       expect(mock.notices.at(-1)?.text).toContain('Direct MCP passthrough mode set to "dedup"')
       expect(mock.notices.at(-1)?.text).toContain("mode: dedup")
+      expect(mock.notices.at(-1)?.description).toContain('Direct MCP passthrough mode set to "dedup"')
+      expect(mock.notices.at(-1)?.description).toContain("direct: context7")
 
       await Effect.runPromise(
         mock.commands.get("agy-mcp")!.execute({
@@ -752,7 +825,9 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           delivery: "now",
         }),
       )
+      assertValidNotice(mock.notices.at(-1))
       expect(mock.notices.at(-1)?.text).toContain('Direct MCP passthrough mode set to "all"')
+      expect(mock.notices.at(-1)?.description).toContain('Direct MCP passthrough mode set to "all"')
 
       await Effect.runPromise(
         mock.commands.get("agy-mcp")!.execute({
@@ -761,7 +836,30 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           delivery: "now",
         }),
       )
+      assertValidNotice(mock.notices.at(-1))
       expect(mock.notices.at(-1)?.text).toContain('Direct MCP passthrough mode set to "off"')
+      expect(mock.notices.at(-1)?.description).toContain('Direct MCP passthrough mode set to "off"')
+
+      await Effect.runPromise(
+        mock.commands.get("agy-mcp")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "clear" },
+          delivery: "now",
+        }),
+      )
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain("Cleared all direct MCP passthrough servers")
+
+      // /agy-codemode status + off
+      await Effect.runPromise(
+        mock.commands.get("agy-codemode")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "/agy-codemode" },
+          delivery: "now",
+        }),
+      )
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain("Antigravity ACP Code Mode is currently")
 
       await Effect.runPromise(
         mock.commands.get("agy-codemode")!.execute({
@@ -770,7 +868,176 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           delivery: "now",
         }),
       )
+      assertValidNotice(mock.notices.at(-1))
       expect(mock.notices.at(-1)?.text).toContain("Pure ACP")
+      expect(mock.notices.at(-1)?.description).toContain("Pure ACP")
+
+      // /agy-reset resets the current session and posts a visible notice
+      await Effect.runPromise(
+        mock.commands.get("agy-reset")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "/agy-reset" },
+          delivery: "now",
+        }),
+      )
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain("Antigravity ACP session reset")
+      expect(mock.notices.at(-1)?.description).toContain("mode: turbo")
+
+      // /agy-reload refreshes discovered models and triggers ctx.provider.reload()
+      let discoverCalls = 0
+      setModelDiscovererForTests(async () => {
+        discoverCalls += 1
+        return [
+          {
+            id: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            family: "gemini",
+            variants: [],
+          },
+          {
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            family: "claude",
+            variants: [],
+          },
+        ]
+      })
+      const reloadsBefore = mock.getProviderReloadCount()
+      await Effect.runPromise(
+        mock.commands.get("agy-reload")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "/agy-reload" },
+          delivery: "now",
+        }),
+      )
+      expect(discoverCalls).toBe(1)
+      expect(mock.getProviderReloadCount()).toBe(reloadsBefore + 1)
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain("Antigravity models refreshed: 2 models available")
+      expect(mock.notices.at(-1)?.text).toContain("Gemini 4 Neon (`gemini-4-neon`)")
+      expect(mock.notices.at(-1)?.text).toContain("Claude Sonnet 4.6 (`claude-sonnet-4-6`)")
+
+      // /agy-reload surfaces discovery failure cleanly without calling provider.reload()
+      setModelDiscovererForTests(async () => {
+        throw new Error("agy binary unavailable")
+      })
+      const reloadsBeforeFail = mock.getProviderReloadCount()
+      await Effect.runPromise(
+        mock.commands.get("agy-reload")!.execute({
+          sessionID: "ses-cmd",
+          prompt: { text: "/agy-reload" },
+          delivery: "now",
+        }),
+      )
+      expect(mock.getProviderReloadCount()).toBe(reloadsBeforeFail)
+      assertValidNotice(mock.notices.at(-1))
+      expect(mock.notices.at(-1)?.description).toContain("Antigravity model reload failed: agy binary unavailable")
+    } finally {
+      await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+    }
+  })
+
+  test("index.ts context, title, and compaction hooks strip antigravity-acp-notice messages for both ACP and non-ACP models", async () => {
+    const mock = makeMockCtx()
+    const scope = Effect.runSync(Scope.make())
+    try {
+      await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Scope.provide(scope)))
+
+      const ctxHook = mock.hooks.get("context")?.[0]
+      expect(ctxHook).toBeDefined()
+
+      const makeNoticeMsg = (text: string) => ({
+        role: "user",
+        content: [{ type: "text", text }],
+        metadata: { source: ACP_NOTICE_METADATA_SOURCE },
+      })
+      const realUserMsg = {
+        role: "user",
+        content: [{ type: "text", text: "Fix the failing build" }],
+      }
+      const otherSyntheticMsg = {
+        role: "user",
+        content: [{ type: "text", text: "Other plugin note" }],
+        metadata: { source: "other-plugin" },
+      }
+
+      // 1. ACP model: strips antigravity-acp-notice while keeping real & other synthetic messages
+      const acpInput: any = {
+        sessionID: "ses-strip-acp",
+        agent: "build",
+        model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+        messages: [makeNoticeMsg("### Antigravity Quota"), realUserMsg, otherSyntheticMsg],
+        system: ["outer"],
+        tools: {},
+      }
+      await Effect.runPromise(ctxHook!(acpInput))
+      expect(acpInput.messages).toHaveLength(2)
+      expect(acpInput.messages[0]).toEqual(realUserMsg)
+      expect(acpInput.messages[1]).toEqual(otherSyntheticMsg)
+
+      // 2. Non-ACP model: also strips antigravity-acp-notice while sanitizing ACP-hosted tool parts
+      const nonAcpInput: any = {
+        sessionID: "ses-strip-non-acp",
+        agent: "build",
+        model: { providerID: "anthropic", id: "claude-sonnet-4-6" },
+        messages: [
+          makeNoticeMsg("Antigravity ACP mode: turbo"),
+          realUserMsg,
+          makeNoticeMsg("### Antigravity Quota"),
+        ],
+        system: ["outer"],
+        tools: {},
+      }
+      await Effect.runPromise(ctxHook!(nonAcpInput))
+      expect(nonAcpInput.messages).toHaveLength(1)
+      expect(nonAcpInput.messages[0]).toEqual(realUserMsg)
+
+      // 3. Only notice messages present: preserves non-empty input.messages for both ACP and non-ACP
+      const onlyNoticeAcp: any = {
+        sessionID: "ses-strip-only-acp",
+        agent: "build",
+        model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+        messages: [makeNoticeMsg("### Antigravity Quota")],
+        system: [],
+        tools: {},
+      }
+      await Effect.runPromise(ctxHook!(onlyNoticeAcp))
+      expect(onlyNoticeAcp.messages).toHaveLength(1)
+
+      const onlyNoticeNonAcp: any = {
+        sessionID: "ses-strip-only-non-acp",
+        agent: "build",
+        model: { providerID: "openai", id: "gpt-5" },
+        messages: [makeNoticeMsg("Antigravity ACP mode: auto")],
+        system: [],
+        tools: {},
+      }
+      await Effect.runPromise(ctxHook!(onlyNoticeNonAcp))
+      expect(onlyNoticeNonAcp.messages).toHaveLength(1)
+
+      // 4. Title hook skips notice messages and picks the real user prompt
+      const titleInput: any = {
+        sessionID: "ses-strip-title",
+        model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+        messages: [makeNoticeMsg("### Antigravity Quota"), realUserMsg],
+      }
+      for (const cb of mock.hooks.get("title") ?? []) {
+        await Effect.runPromise(cb(titleInput))
+      }
+      expect(titleInput.result).toBe("Fix the failing build")
+
+      // 5. Compaction hook omits notice messages from local summary
+      const compactionInput: any = {
+        sessionID: "ses-strip-compact",
+        model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+        messages: [makeNoticeMsg("SECRET_QUOTA_NOTICE_ONLY"), realUserMsg],
+      }
+      for (const cb of mock.hooks.get("compaction") ?? []) {
+        await Effect.runPromise(cb(compactionInput))
+      }
+      expect(compactionInput.result?.summary).toContain("Fix the failing build")
+      expect(compactionInput.result?.summary).not.toContain("SECRET_QUOTA_NOTICE_ONLY")
     } finally {
       await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
     }
