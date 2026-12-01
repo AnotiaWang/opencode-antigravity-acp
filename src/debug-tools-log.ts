@@ -5,6 +5,12 @@ import { join } from "node:path"
 const seenNativeToolPairs = new Set<string>()
 let warnedDebugLog = false
 
+/** Resets process-wide dedup/warning state (used by tests for cross-file isolation). */
+export function resetDebugToolsLogState(): void {
+  seenNativeToolPairs.clear()
+  warnedDebugLog = false
+}
+
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
 const BEARER_RE = /Bearer\s+\S+/gi
 const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{16,}/g
