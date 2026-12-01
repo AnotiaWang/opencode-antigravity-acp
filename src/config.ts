@@ -14,6 +14,9 @@ export interface OpenCodeMcpServerConfig {
   readonly disabled?: boolean
 }
 
+export const DEFAULT_CONTEXT_LIMIT = 1048576
+export const DEFAULT_OUTPUT_LIMIT = 65536
+
 export interface ResolvedPluginConfig {
   readonly turbo: boolean
   readonly sandbox: boolean
@@ -22,6 +25,231 @@ export interface ResolvedPluginConfig {
   readonly mcpPassthroughMode: AcpMcpPassthroughMode
   readonly defaultMode: AcpMode
   readonly steerEnabled: boolean
+  readonly contextLimit?: number
+  readonly contextLimits: Readonly<Record<string, number>>
+  readonly outputLimit?: number
+  readonly outputLimits: Readonly<Record<string, number>>
+}
+
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"])
+
+/**
+ * Parses a human-friendly positive integer token limit from numbers or strings
+ * such as `200000`, `"200000"`, `"200k"`, `"200K"`, `"1m"`, `"1.5m"`, or
+ * `"128_000"`. Returns `undefined` for invalid, non-positive, or non-finite inputs.
+ */
+export function parseTokenLimit(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw <= 0) return undefined
+    return raw
+  }
+  if (typeof raw !== "string") return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  const match = /^(\d+(?:_\d+)*(?:\.\d+)?)\s*([kKmM])?$/.exec(trimmed)
+  if (!match) return undefined
+  const numStr = match[1].replace(/_/g, "")
+  const suffix = match[2]?.toLowerCase()
+  if (!suffix && numStr.includes(".")) return undefined
+  const base = Number(numStr)
+  if (!Number.isFinite(base) || base <= 0) return undefined
+  const multiplier = suffix === "m" ? 1_000_000 : suffix === "k" ? 1_000 : 1
+  const value = Math.round(base * multiplier)
+  if (!Number.isSafeInteger(value) || value <= 0) return undefined
+  return value
+}
+
+function parseTokenLimitObject(obj: Readonly<Record<string, unknown>>): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const [rawKey, rawVal] of Object.entries(obj)) {
+    const key = rawKey.trim()
+    if (!key || UNSAFE_OBJECT_KEYS.has(key)) continue
+    const parsed = parseTokenLimit(rawVal)
+    if (parsed !== undefined) {
+      out[key] = parsed
+    }
+  }
+  return out
+}
+
+function parseTokenLimitMap(raw: unknown): Record<string, number> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return parseTokenLimitObject(raw as Readonly<Record<string, unknown>>)
+  }
+  if (typeof raw !== "string") return {}
+  const trimmed = raw.trim()
+  if (!trimmed) return {}
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parseTokenLimitObject(parsed as Readonly<Record<string, unknown>>)
+      }
+      return {}
+    } catch {
+      return {}
+    }
+  }
+  const out: Record<string, number> = {}
+  for (const segment of trimmed.split(",")) {
+    const part = segment.trim()
+    if (!part) continue
+    const eqIdx = part.indexOf("=")
+    if (eqIdx <= 0) continue
+    const key = part.slice(0, eqIdx).trim()
+    const valStr = part.slice(eqIdx + 1).trim()
+    if (!key || UNSAFE_OBJECT_KEYS.has(key)) continue
+    const parsed = parseTokenLimit(valStr)
+    if (parsed !== undefined) {
+      out[key] = parsed
+    }
+  }
+  return out
+}
+
+function mergeTokenLimitMaps(
+  ...maps: readonly Readonly<Record<string, number>>[]
+): Record<string, number> {
+  const out: Record<string, number> = {}
+  const keyByLower = new Map<string, string>()
+  for (const map of maps) {
+    for (const [key, value] of Object.entries(map)) {
+      const lower = key.toLowerCase()
+      const existing = keyByLower.get(lower)
+      if (existing !== undefined && existing !== key) {
+        delete out[existing]
+      }
+      out[key] = value
+      keyByLower.set(lower, key)
+    }
+  }
+  return out
+}
+
+function matchesWildcard(pattern: string, target: string): boolean {
+  let p = 0
+  let t = 0
+  let starIdx = -1
+  let matchIdx = 0
+  while (t < target.length) {
+    if (p < pattern.length && pattern[p] === target[t]) {
+      p++
+      t++
+    } else if (p < pattern.length && pattern[p] === "*") {
+      starIdx = p
+      matchIdx = t
+      p++
+    } else if (starIdx !== -1) {
+      p = starIdx + 1
+      matchIdx++
+      t = matchIdx
+    } else {
+      return false
+    }
+  }
+  while (p < pattern.length && pattern[p] === "*") p++
+  return p === pattern.length
+}
+
+function resolveLimitForModel(
+  model: { readonly id: string; readonly family?: string },
+  overrides: Readonly<Record<string, number>> | undefined,
+  globalLimit: number | undefined,
+  defaultLimit: number,
+): number {
+  if (overrides) {
+    const id = model.id
+    const idLower = id.toLowerCase()
+    const familyLower = model.family?.toLowerCase()
+
+    // 1. Exact match on model.id (exact case first, then case-insensitive fallback).
+    if (!id.includes("*") && Object.prototype.hasOwnProperty.call(overrides, id)) {
+      const exact = overrides[id]
+      if (typeof exact === "number" && Number.isSafeInteger(exact) && exact > 0) {
+        return exact
+      }
+    }
+
+    let caseInsensitiveExact: number | undefined
+    let bestWildcard:
+      | {
+          readonly value: number
+          readonly literalLen: number
+          readonly matchedId: boolean
+          readonly wildcardCount: number
+        }
+      | undefined
+
+    for (const [pattern, value] of Object.entries(overrides)) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) continue
+      const patternLower = pattern.toLowerCase()
+
+      if (!pattern.includes("*")) {
+        if (caseInsensitiveExact === undefined && patternLower === idLower) {
+          caseInsensitiveExact = value
+        }
+        continue
+      }
+
+      // 2. Wildcard match against model.id, or model.family if present.
+      const matchedId = matchesWildcard(patternLower, idLower)
+      const matchedFamily =
+        !matchedId && familyLower !== undefined && familyLower.length > 0
+          ? matchesWildcard(patternLower, familyLower)
+          : false
+      if (!matchedId && !matchedFamily) continue
+
+      const wildcardCount = (patternLower.match(/\*/g) ?? []).length
+      const literalLen = patternLower.length - wildcardCount
+
+      if (
+        !bestWildcard ||
+        literalLen > bestWildcard.literalLen ||
+        (literalLen === bestWildcard.literalLen && matchedId && !bestWildcard.matchedId) ||
+        (literalLen === bestWildcard.literalLen &&
+          matchedId === bestWildcard.matchedId &&
+          wildcardCount < bestWildcard.wildcardCount)
+      ) {
+        bestWildcard = { value, literalLen, matchedId, wildcardCount }
+      }
+    }
+
+    if (caseInsensitiveExact !== undefined) return caseInsensitiveExact
+    if (bestWildcard !== undefined) return bestWildcard.value
+  }
+
+  // 3. Global configured limit.
+  if (typeof globalLimit === "number" && Number.isSafeInteger(globalLimit) && globalLimit > 0) {
+    return globalLimit
+  }
+
+  // 4. Built-in default.
+  return defaultLimit
+}
+
+/**
+ * Resolves effective `{ context, output }` token limits for a discovered model
+ * using precedence: exact `model.id` match > most-specific `*` wildcard match
+ * (on `model.id` or `model.family`) > global limit > built-in default.
+ */
+export function resolveModelLimits(
+  model: { readonly id: string; readonly family?: string },
+  config: ResolvedPluginConfig,
+): { context: number; output: number } {
+  return {
+    context: resolveLimitForModel(
+      model,
+      config.contextLimits,
+      config.contextLimit,
+      DEFAULT_CONTEXT_LIMIT,
+    ),
+    output: resolveLimitForModel(
+      model,
+      config.outputLimits,
+      config.outputLimit,
+      DEFAULT_OUTPUT_LIMIT,
+    ),
+  }
 }
 
 function parseBoolFlag(value: unknown): boolean | undefined {
@@ -195,6 +423,28 @@ export function resolvePluginConfig(
   const optDefaultMode = parseAcpMode(options?.defaultMode)
   const defaultMode: AcpMode = turbo ? "turbo" : (optDefaultMode ?? "auto")
 
+  const envContextLimit = parseTokenLimit(env.ANTIGRAVITY_ACP_CONTEXT_LIMIT)
+  const optContextLimit =
+    parseTokenLimit(options?.contextLimit) ?? parseTokenLimit(options?.modelContextLimit)
+  const contextLimit = envContextLimit ?? optContextLimit
+
+  const contextLimits = mergeTokenLimitMaps(
+    parseTokenLimitMap(options?.modelContextLimits),
+    parseTokenLimitMap(options?.contextLimits),
+    parseTokenLimitMap(env.ANTIGRAVITY_ACP_CONTEXT_LIMITS),
+  )
+
+  const envOutputLimit = parseTokenLimit(env.ANTIGRAVITY_ACP_OUTPUT_LIMIT)
+  const optOutputLimit =
+    parseTokenLimit(options?.outputLimit) ?? parseTokenLimit(options?.modelOutputLimit)
+  const outputLimit = envOutputLimit ?? optOutputLimit
+
+  const outputLimits = mergeTokenLimitMaps(
+    parseTokenLimitMap(options?.modelOutputLimits),
+    parseTokenLimitMap(options?.outputLimits),
+    parseTokenLimitMap(env.ANTIGRAVITY_ACP_OUTPUT_LIMITS),
+  )
+
   return {
     turbo,
     sandbox,
@@ -203,6 +453,10 @@ export function resolvePluginConfig(
     mcpPassthroughMode,
     defaultMode,
     steerEnabled,
+    ...(contextLimit !== undefined ? { contextLimit } : {}),
+    contextLimits,
+    ...(outputLimit !== undefined ? { outputLimit } : {}),
+    outputLimits,
   }
 }
 

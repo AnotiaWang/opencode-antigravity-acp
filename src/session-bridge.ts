@@ -614,6 +614,10 @@ export class SessionBridgeManager {
     return this.catalog
   }
 
+  getPluginConfig(): ResolvedPluginConfig {
+    return this.pluginConfig
+  }
+
   getPlanTier(): string | null {
     return this.planTier
   }

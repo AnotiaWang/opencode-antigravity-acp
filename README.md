@@ -104,6 +104,10 @@ Set via OpenCode plugin `options` in `opencode.json` or environment variables (*
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *(alias: `addDirs`)* | `[]` | Extra `--add-dir` paths (`PATH`-delimited env var or array; OpenCode worktrees auto-included). |
 | `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *(alias: `mcpMode`)* | `"manual"` | Direct MCP mode: `off` (`none`), `manual`, `dedup` (`unique`, `auto`), or `all` (`*`). |
 | `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` *(alias: `mcpServers`)* | `[]` | Allowlist for `manual` mode (comma-separated or array; accepts single-token shorthands `dedup`, `*`/`all`, `off`). |
+| `ANTIGRAVITY_ACP_CONTEXT_LIMIT` | `contextLimit` *(alias: `modelContextLimit`)* | `1048576` | Default model context window in tokens (accepts positive integers or strings like `"200k"`, `"1m"`, `"128_000"`). |
+| `ANTIGRAVITY_ACP_CONTEXT_LIMITS` | `contextLimits` *(alias: `modelContextLimits`)* | `{}` | Per-model or `*`-wildcard context limits (exact ID > most-specific wildcard > `contextLimit` > `1048576`). Env accepts JSON or `pattern=value` pairs (e.g. `claude-*=200k,gemini-*=1m`) and merges over options. |
+| `ANTIGRAVITY_ACP_OUTPUT_LIMIT` | `outputLimit` *(alias: `modelOutputLimit`)* | `65536` | Default max output tokens per model (same number/`k`/`m` format). |
+| `ANTIGRAVITY_ACP_OUTPUT_LIMITS` | `outputLimits` *(alias: `modelOutputLimits`)* | `{}` | Per-model or `*`-wildcard output limits (same matching and merge semantics as `contextLimits`). |
 | — | `defaultMode` | `"auto"` | Initial approval mode (`turbo`, `auto`, `accept-edits`, `ask`/`default`, `plan`); `"turbo"` when `turbo` is true. |
 | `AGY_BIN` | — | auto | Explicit path to the `agy` binary. |
 | `ANTIGRAVITY_ACP_AUTH_METHOD` | — | auto | Force auth method (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`). |
@@ -112,6 +116,24 @@ Set via OpenCode plugin `options` in `opencode.json` or environment variables (*
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | `~/.config/opencode/antigravity-acp-preamble.md` | Custom preamble path (64 KiB file limit, 4,000-char rendered cap). |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | — | off | `1` enables redacted JSONL native tool-shape logging. |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | — | `<tmpdir>/antigravity-acp-toolcalls.jsonl` | Custom output path for tool-shape debug logs. |
+
+Example per-model context limits in `opencode.json`:
+
+```json
+{
+  "plugin": [
+    [
+      "opencode-antigravity-plugin",
+      {
+        "contextLimits": {
+          "claude-*": "200k",
+          "gemini-*": "1m"
+        }
+      }
+    ]
+  ]
+}
+```
 
 ## Troubleshooting
 

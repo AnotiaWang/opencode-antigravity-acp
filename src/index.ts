@@ -1,7 +1,13 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
-import { parseAcpMode, parseMcpPassthroughMode } from "./config.js"
+import {
+  parseAcpMode,
+  parseMcpPassthroughMode,
+  resolveModelLimits,
+  resolvePluginConfig,
+  type ResolvedPluginConfig,
+} from "./config.js"
 import {
   ACP_PROVIDER_ID,
   buildLocalCompactionSummary,
@@ -13,7 +19,11 @@ import { AcpRpc, type AcpMcpPassthroughMode, type AcpMode } from "./rpc.js"
 import { AgyQuotaService, formatQuotaMarkdown } from "./quota.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
-function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+export function buildModelEntries(
+  models: readonly AcpDiscoveredModel[],
+  bridgeGeneration: string,
+  pluginConfig: ResolvedPluginConfig = resolvePluginConfig(undefined, {}),
+): any[] {
   return models.map((m) => ({
     id: m.id,
     modelID: m.id,
@@ -39,10 +49,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     cost: [],
     status: "active",
     enabled: true,
-    limit: {
-      context: 1048576,
-      output: 65536,
-    },
+    limit: resolveModelLimits(m, pluginConfig),
   }))
 }
 
@@ -138,7 +145,11 @@ export default Plugin.define({
             activation: "enabled",
             package: "aisdk:antigravity-acp",
           } as any,
-          models: buildModelEntries(bridge.getModels(), bridgeGeneration) as any,
+          models: buildModelEntries(
+            bridge.getModels(),
+            bridgeGeneration,
+            bridge.getPluginConfig(),
+          ) as any,
         })
       })
 
