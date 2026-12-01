@@ -117,6 +117,16 @@ const NATIVE_SHADOWED_TOOLS = new Set([
 
 const CODE_MODE_ONLY_TOOLS = new Set(["execute", "search", "subagent"])
 
+/**
+ * Passive background wait native tools (`schedule` -> `acp_schedule`,
+ * `swarm_wait` -> `acp_swarm_wait`) stay `in_progress` across the entire sleep
+ * or wait window. They remain tracked in `turn.activeNativeTools` so
+ * `finishUnconfirmedNativeTools` still emits a terminal `cancelled` tool-result
+ * on steer/turn cancellation, but they must not block steer deferral or relayed
+ * `mcp_oc_*` tool call flushing.
+ */
+const PASSIVE_WAIT_NATIVE_TOOLS = new Set(["acp_schedule", "acp_swarm_wait"])
+
 export interface SessionContextSnapshot {
   readonly systemText: string
   readonly agent: string
@@ -300,6 +310,13 @@ function isTerminalToolStatus(status: string): boolean {
     status === "error" ||
     status === "cancelled"
   )
+}
+
+function hasBlockingNativeTools(turn: ActiveTurn): boolean {
+  for (const toolName of turn.activeNativeTools.values()) {
+    if (!PASSIVE_WAIT_NATIVE_TOOLS.has(toolName)) return true
+  }
+  return false
 }
 
 /**
@@ -1854,7 +1871,7 @@ export class SessionBridgeManager {
       return false
     }
     if (
-      turn.activeNativeTools.size > 0 ||
+      hasBlockingNativeTools(turn) ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0
     ) {
@@ -1901,7 +1918,7 @@ export class SessionBridgeManager {
     }
 
     const hasInFlightTools =
-      turn.activeNativeTools.size > 0 ||
+      hasBlockingNativeTools(turn) ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0 ||
       turn.pendingMcpCalls.size > 0
@@ -2931,9 +2948,10 @@ export class SessionBridgeManager {
       this.closeOpenBlocks(turn)
       for (const id of settleIds) this.settleNativeToolForUserInput(turn, id)
     }
-    // Remaining open native tools block the normal flush. A question with no
-    // identifiable native call may still ask the user, so it is not dropped.
-    if (turn.activeNativeTools.size > 0 && !bypass) return
+    // Remaining open blocking native tools block the normal flush (passive
+    // background waits like acp_schedule / acp_swarm_wait do not). A question
+    // with no identifiable native call may still ask the user, so it is not dropped.
+    if (hasBlockingNativeTools(turn) && !bypass) return
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
 
     for (const call of unsent) {

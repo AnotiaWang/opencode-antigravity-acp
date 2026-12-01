@@ -620,6 +620,244 @@ describe("SessionBridgeManager.handleSteer", () => {
     })
     await bridge.disposeAll()
   })
+
+  test("first steer while only passive background wait tool (acp_schedule / acp_swarm_wait) is open immediately cancels and emits cancelled tool-result", async () => {
+    for (const [nativeName, expectedToolName] of [
+      ["schedule", "acp_schedule"],
+      ["swarm_wait", "acp_swarm_wait"],
+    ] as const) {
+      const { ctx } = makeMockCtx()
+      const { createProc, handles } = createFakeProcFactory()
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+        createProc,
+        pluginConfig: resolvePluginConfig(undefined, {}),
+      })
+      const lm = bridge.createLanguageModel("gemini-3-flash")
+      const sid = `sess-steer-passive-${nativeName}`
+
+      const turn1 = await lm.doStream({
+        headers: { "x-opencode-session-id": sid },
+        prompt: [{ role: "user", content: [{ type: "text", text: "Wait in background" }] }],
+      } as any)
+      const parts1Promise = readAllParts(turn1.stream)
+
+      await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+      const handle = handles[0]
+      const acpSid = handle.promptCalls[0].sid
+
+      handle.emitUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: `passive-${nativeName}-1`,
+        name: nativeName,
+        status: "in_progress",
+        rawInput:
+          nativeName === "schedule"
+            ? { DurationSeconds: 900, Prompt: "wake up" }
+            : { since: 10 },
+      })
+
+      // Single (first) steer must immediately trigger executeSteerCancel — NOT defer!
+      await bridge.handleSteer(sid)
+
+      const parts1 = await parts1Promise
+      expect(handle.cancelCalls).toEqual([acpSid])
+      expect(handle.proc.disposed).toBe(false)
+      expect(parts1.some((p) => p.type === "error")).toBe(false)
+
+      const cancelledResult = parts1.find(
+        (p) => p.type === "tool-result" && p.toolCallId === `passive-${nativeName}-1`,
+      )
+      expect(cancelledResult).toBeDefined()
+      expect(cancelledResult?.toolName).toBe(expectedToolName)
+      expect(cancelledResult?.isError).toBe(true)
+      expect(cancelledResult?.result?.status).toBe("cancelled")
+      expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "stop",
+        raw: "steered",
+      })
+      expect(bridge.getState(sid).busy).toBe(false)
+      await bridge.disposeAll()
+    }
+  })
+
+  test("first steer while both acp_schedule and foreground bash are open defers until bash finishes, then cancels immediately with acp_schedule still open", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+    })
+    const lm = bridge.createLanguageModel("gemini-3-flash")
+    const sid = "sess-steer-schedule-plus-bash"
+
+    const turn1 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Schedule and run command" }] }],
+    } as any)
+    const parts1Promise = readAllParts(turn1.stream)
+
+    await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+    const handle = handles[0]
+    const acpSid = handle.promptCalls[0].sid
+
+    handle.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "sched-bg-1",
+      name: "schedule",
+      status: "in_progress",
+      rawInput: { DurationSeconds: 900, Prompt: "check later" },
+    })
+    handle.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "bash-fg-1",
+      name: "run_command",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { CommandLine: "echo hi" },
+    })
+
+    // First steer arrives while bash is running alongside acp_schedule: must defer for bash
+    await bridge.handleSteer(sid)
+    await new Promise((r) => setTimeout(r, 15))
+    expect(handle.cancelCalls).toEqual([])
+    expect(bridge.getState(sid).busy).toBe(true)
+
+    // Foreground bash completes while acp_schedule remains open -> deferred steer fires immediately!
+    handle.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "bash-fg-1",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "hi" } }],
+    })
+
+    const parts1 = await parts1Promise
+    expect(handle.cancelCalls).toEqual([acpSid])
+    expect(handle.proc.disposed).toBe(false)
+    expect(parts1.some((p) => p.type === "error")).toBe(false)
+
+    const bashResult = parts1.find((p) => p.type === "tool-result" && p.toolCallId === "bash-fg-1")
+    expect(bashResult?.toolName).toBe("bash")
+    expect(bashResult?.isError).toBe(false)
+
+    const schedResult = parts1.find(
+      (p) => p.type === "tool-result" && p.toolCallId === "sched-bg-1",
+    )
+    expect(schedResult?.toolName).toBe("acp_schedule")
+    expect(schedResult?.isError).toBe(true)
+    expect(schedResult?.result?.status).toBe("cancelled")
+
+    expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "steered",
+    })
+    await bridge.disposeAll()
+  })
+
+  test("relayed mcp_oc_* tool call flushes cleanly via tryFlushToolCalls while acp_schedule is open in the background", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+    })
+    const sid = "sess-flush-with-schedule"
+    bridge.updateContextSnapshot(sid, {
+      systemText: "",
+      agent: "build",
+      tools: {
+        execute: {
+          description: "Run JS code",
+          input: { type: "object", properties: { code: { type: "string" } } },
+        },
+      },
+    })
+
+    const lm = bridge.createLanguageModel("gemini-3-flash")
+    const turn1 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Schedule then run execute" }] }],
+    } as any)
+    const parts1Promise = readAllParts(turn1.stream)
+
+    await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+    const handle = handles[0]
+
+    // Background acp_schedule stays open (in_progress)
+    handle.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "sched-bg-flush",
+      name: "schedule",
+      status: "in_progress",
+      rawInput: { DurationSeconds: 900, Prompt: "timer" },
+    })
+
+    // agy invokes relayed mcp_oc_execute while acp_schedule is still open
+    handle.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "acp-mcp-while-sched",
+      name: "mcp_oc_execute",
+      status: "in_progress",
+    })
+    const mcpCallPromise = (bridge as any).handleIncomingMcpCall(
+      sid,
+      "execute",
+      { code: "return 42" },
+      new AbortController().signal,
+    )
+
+    // tryFlushToolCalls must NOT be blocked by acp_schedule: turn1 closes promptly with tool-calls
+    const parts1 = await parts1Promise
+    expect(parts1.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "tool-calls",
+      raw: "tool_calls",
+    })
+    const toolCallPart = parts1.find((p) => p.type === "tool-call" && p.toolName === "execute")
+    expect(toolCallPart).toBeDefined()
+
+    // Continuation delivers the tool result and resolves cleanly on the same prompt
+    const turn2 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Schedule then run execute" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: toolCallPart.toolCallId,
+              toolName: "execute",
+              output: { type: "text", value: "42" },
+            },
+          ],
+        },
+      ],
+    } as any)
+    const parts2Promise = readAllParts(turn2.stream)
+
+    expect(await mcpCallPromise).toEqual({
+      content: [{ type: "text", text: "42" }],
+      isError: false,
+    })
+    handle.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "acp-mcp-while-sched",
+      status: "completed",
+    })
+    handle.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "sched-bg-flush",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "timer fired" } }],
+    })
+    handle.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+
+    const parts2 = await parts2Promise
+    expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    })
+    await bridge.disposeAll()
+  })
 })
 
 describe("Code Mode & ask_question trailing steer fix", () => {
