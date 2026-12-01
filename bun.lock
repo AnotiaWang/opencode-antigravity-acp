@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "opencode-antigravity-acp",
+      "name": "opencode-antigravity-plugin",
       "devDependencies": {
         "@ai-sdk/provider": "^3.0.0",
         "@opencode/plugin": "2.4.1",
