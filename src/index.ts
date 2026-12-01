@@ -528,30 +528,91 @@ export default Plugin.define({
         )
       }
 
-      // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly
+      // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly,
+      // and handle OpenCode `steer` inbox events when enabled.
+      const nonUserInboxIds = new Map<string, Set<string>>()
+      const recordInboxItemType = (sid: string, inboxID: unknown, itemType: unknown) => {
+        if (typeof inboxID !== "string" || inboxID.length === 0) return
+        let set = nonUserInboxIds.get(sid)
+        if (itemType === "user") {
+          set?.delete(inboxID)
+          return
+        }
+        if (!set) {
+          set = new Set()
+          nonUserInboxIds.set(sid, set)
+        }
+        set.add(inboxID)
+        if (set.size > 128) {
+          const oldest = set.values().next().value
+          if (oldest !== undefined) set.delete(oldest)
+        }
+      }
+
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: [
+              "session.execution.interrupted",
+              "session.execution.failed",
+              "session.deleted",
+              "session.inbox.enqueued",
+              "session.inbox.delivery.changed",
+            ],
           })
           .pipe(
             Stream.runForEach((evt: any) => {
               const sid = evt?.data?.sessionID
-              if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
+              if (typeof sid !== "string" || sid.length === 0) {
                 return Effect.void
               }
-              return Effect.promise(async () => {
-                if (evt.type === "session.deleted") {
-                  await bridge.deleteSession(sid)
-                  return
+              if (evt.type === "session.deleted") {
+                nonUserInboxIds.delete(sid)
+                if (!bridge.hasSession(sid)) return Effect.void
+                return Effect.promise(() => bridge.deleteSession(sid))
+              }
+              if (evt.type === "session.inbox.enqueued") {
+                const item = evt?.data?.item
+                recordInboxItemType(sid, evt?.data?.inboxID, item?.type)
+                if (
+                  !bridge.isSteerEnabled() ||
+                  !bridge.hasSession(sid) ||
+                  item?.type !== "user" ||
+                  item?.delivery !== "steer"
+                ) {
+                  return Effect.void
                 }
-                await bridge.handleInterrupt(
+                return Effect.promise(() => bridge.handleSteer(sid))
+              }
+              if (evt.type === "session.inbox.delivery.changed") {
+                const inboxID = evt?.data?.inboxID
+                const delivery = evt?.data?.delivery
+                const isKnownNonUser =
+                  typeof inboxID === "string" && (nonUserInboxIds.get(sid)?.has(inboxID) ?? false)
+                const explicitType = evt?.data?.item?.type
+                const isNonUser =
+                  isKnownNonUser || (typeof explicitType === "string" && explicitType !== "user")
+                if (
+                  !bridge.isSteerEnabled() ||
+                  !bridge.hasSession(sid) ||
+                  delivery !== "steer" ||
+                  isNonUser
+                ) {
+                  return Effect.void
+                }
+                return Effect.promise(() => bridge.handleSteer(sid))
+              }
+              if (!bridge.hasSession(sid)) {
+                return Effect.void
+              }
+              return Effect.promise(() =>
+                bridge.handleInterrupt(
                   sid,
                   evt.type === "session.execution.interrupted"
                     ? "Interrupted by user"
                     : "Session execution failed",
-                )
-              })
+                ),
+              )
             }),
             Effect.catch(() => Effect.void),
           ),

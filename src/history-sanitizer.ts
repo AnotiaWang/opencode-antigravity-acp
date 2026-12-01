@@ -216,6 +216,41 @@ export function extractToolResultsFromPrompt(
   return results
 }
 
+/**
+ * Returns true when `prompt` contains a non-empty `role: "user"` message AFTER
+ * the last message carrying a matched `tool-result` for `expectedCallIds` (for
+ * example, when OpenCode delivers a queued `steer` user message at a Code Mode
+ * or `ask_question` tool-result boundary).
+ */
+export function hasTrailingUserMessageAfterToolResults(
+  prompt: LanguageModelV3Prompt,
+  expectedCallIds: ReadonlySet<string>,
+): boolean {
+  let lastMatchedIdx = -1
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i]
+    if (msg.role !== "tool" && msg.role !== "assistant") continue
+    const hasMatch = msg.content.some(
+      (part) => part.type === "tool-result" && expectedCallIds.has(part.toolCallId),
+    )
+    if (hasMatch) {
+      lastMatchedIdx = i
+      break
+    }
+  }
+  if (lastMatchedIdx < 0) return false
+
+  for (let i = lastMatchedIdx + 1; i < prompt.length; i++) {
+    const msg = prompt[i]
+    if (msg.role !== "user" || !Array.isArray(msg.content)) continue
+    const hasContent = msg.content.some((part) =>
+      part.type === "text" ? part.text.trim().length > 0 : true,
+    )
+    if (hasContent) return true
+  }
+  return false
+}
+
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   text: string
   isError: boolean

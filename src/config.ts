@@ -21,6 +21,7 @@ export interface ResolvedPluginConfig {
   readonly passthroughMcpServers: readonly string[]
   readonly mcpPassthroughMode: AcpMcpPassthroughMode
   readonly defaultMode: AcpMode
+  readonly steerEnabled: boolean
 }
 
 function parseBoolFlag(value: unknown): boolean | undefined {
@@ -146,7 +147,8 @@ function extractMcpServerShorthand(tokens: readonly string[]): {
 /**
  * Resolves plugin launch and behavior configuration from OpenCode `ctx.options`
  * and process environment variables. Environment variables take precedence when
- * explicitly set; `turbo` and `sandbox` default to `false` (opt-in).
+ * explicitly set; `turbo` and `sandbox` default to `false` (opt-in), while
+ * `steerEnabled` defaults to `true` (opt-out).
  */
 export function resolvePluginConfig(
   options?: Readonly<Record<string, unknown>>,
@@ -162,6 +164,10 @@ export function resolvePluginConfig(
   const envSandbox = parseBoolFlag(env.ANTIGRAVITY_ACP_SANDBOX)
   const optSandbox = parseBoolFlag(options?.sandbox)
   const sandbox = envSandbox ?? optSandbox ?? false
+
+  const envSteer = parseBoolFlag(env.ANTIGRAVITY_ACP_STEER)
+  const optSteer = parseBoolFlag(options?.steer) ?? parseBoolFlag(options?.steerEnabled)
+  const steerEnabled = envSteer ?? optSteer ?? true
 
   const extraDirs = uniqueStrings([
     ...parseStringList(options?.extraDirs),
@@ -196,6 +202,7 @@ export function resolvePluginConfig(
     passthroughMcpServers,
     mcpPassthroughMode,
     defaultMode,
+    steerEnabled,
   }
 }
 

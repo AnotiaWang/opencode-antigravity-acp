@@ -200,6 +200,7 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       passthroughMcpServers: [],
       mcpPassthroughMode: "manual",
       defaultMode: "auto",
+      steerEnabled: true,
     })
 
     const fromOptions = resolvePluginConfig(
@@ -218,6 +219,7 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       passthroughMcpServers: ["context7", "github"],
       mcpPassthroughMode: "manual",
       defaultMode: "turbo",
+      steerEnabled: true,
     })
 
     const envOverride = resolvePluginConfig(
@@ -237,6 +239,7 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       passthroughMcpServers: ["linear", "context7"],
       mcpPassthroughMode: "dedup",
       defaultMode: "auto",
+      steerEnabled: true,
     })
   })
 

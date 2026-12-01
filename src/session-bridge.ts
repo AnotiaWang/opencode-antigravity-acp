@@ -47,6 +47,7 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
+  hasTrailingUserMessageAfterToolResults,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
@@ -166,11 +167,23 @@ interface ActiveTurn {
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
   readonly relayedUpdateIds: Set<string>
+  /** In-flight relayed (`mcp_oc_*` / `ask_question`) ACP tool calls awaiting terminal `tool_call_update`. */
+  readonly activeRelayedTools: Set<string>
+  relayedToolsDrainWaiters?: Array<() => void>
+  /** Cancel hooks for in-flight `session/request_permission` prompts so steer/interrupt never deadlocks `agy`. */
+  readonly pendingPermissionCancels: Set<() => void>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
+  /** Armed on first steer while tool(s) are in flight; fires steer-cancel once all open tools settle. */
+  pendingSteerCancel?: boolean
+  /** True while Code Mode / ask_question trailing-steer handoff is draining relayed tool results before cancel. */
+  handingOffSteer?: boolean
+  /** True once a steer-cancel has been initiated on this turn. */
+  steered?: boolean
+  steerCancelPromise?: Promise<void>
   promptResult?: AcpPromptResult
   promptError?: Error
 }
@@ -260,6 +273,22 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/**
+ * Bounded fallback when waiting for `agy acp` to emit a terminal
+ * `tool_call_update` after a relayed MCP / `ask_question` result is resolved
+ * (empirically ~2ms on live `agy acp`).
+ */
+const RELAYED_TOOL_DRAIN_TIMEOUT_MS = 500
+
+function isTerminalToolStatus(status: string): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "error" ||
+    status === "cancelled"
+  )
+}
 
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
@@ -480,6 +509,7 @@ export class SessionBridgeManager {
   private readonly readPreamble: typeof readAcpPreamble
   private readonly pluginConfig: ResolvedPluginConfig
   private readonly discoverAgyMcpsFn: (cwd: string) => readonly AgyMcpServerDescriptor[]
+  private readonly relayedToolDrainTimeoutMs: number
   private availableMcpConfigs = new Map<string, OpenCodeMcpServerConfig>()
   private mcpPassthroughMode: AcpMcpPassthroughMode
   private passthroughMcpNames = new Set<string>()
@@ -499,6 +529,7 @@ export class SessionBridgeManager {
       readonly pluginConfig?: ResolvedPluginConfig
       /** Injectable `agy` MCP discoverer for tests; defaults to `discoverActiveAgyMcpServers`. */
       readonly discoverAgyMcps?: (cwd: string) => readonly AgyMcpServerDescriptor[]
+      readonly relayedToolDrainTimeoutMs?: number
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -511,6 +542,8 @@ export class SessionBridgeManager {
     this.discoverAgyMcpsFn =
       options?.discoverAgyMcps ?? ((cwd) => discoverActiveAgyMcpServers({ cwd }))
     this.mcpPassthroughMode = this.pluginConfig.mcpPassthroughMode
+    this.relayedToolDrainTimeoutMs =
+      options?.relayedToolDrainTimeoutMs ?? RELAYED_TOOL_DRAIN_TIMEOUT_MS
     for (const name of this.pluginConfig.passthroughMcpServers) {
       this.passthroughMcpNames.add(name)
     }
@@ -653,6 +686,10 @@ export class SessionBridgeManager {
 
   hasSession(sessionID: string): boolean {
     return this.sessions.has(sessionID)
+  }
+
+  isSteerEnabled(): boolean {
+    return this.pluginConfig.steerEnabled
   }
 
   /**
@@ -1621,14 +1658,200 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
+  private cancelPendingPermissions(turn: ActiveTurn): void {
+    if (!turn.pendingPermissionCancels || turn.pendingPermissionCancels.size === 0) return
+    const cancels = [...turn.pendingPermissionCancels]
+    turn.pendingPermissionCancels.clear()
+    for (const cancel of cancels) {
+      try {
+        cancel()
+      } catch {}
+    }
+  }
+
+  private notifyRelayedToolsDrained(turn: ActiveTurn): void {
+    const waiters = turn.relayedToolsDrainWaiters
+    if (!waiters || waiters.length === 0) return
+    turn.relayedToolsDrainWaiters = undefined
+    for (const waiter of waiters) {
+      try {
+        waiter()
+      } catch {}
+    }
+  }
+
+  private waitForRelayedToolsDrain(turn: ActiveTurn): Promise<boolean> {
+    if (turn.activeRelayedTools.size === 0 || turn.promptSettled) {
+      return Promise.resolve(true)
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const done = (drained: boolean) => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(drained)
+      }
+      const waiter = () => done(true)
+      ;(turn.relayedToolsDrainWaiters ??= []).push(waiter)
+      const timer = setTimeout(() => {
+        const list = turn.relayedToolsDrainWaiters
+        if (list) {
+          const idx = list.indexOf(waiter)
+          if (idx >= 0) list.splice(idx, 1)
+        }
+        done(false)
+      }, this.relayedToolDrainTimeoutMs)
+      timer.unref?.()
+    })
+  }
+
+  private maybeTriggerDeferredSteer(s: BridgeSession, turn: ActiveTurn): boolean {
+    if (
+      !turn.pendingSteerCancel ||
+      turn.steered ||
+      turn.handingOffSteer ||
+      turn.promptSettled ||
+      turn.abortedOnApiError ||
+      this.disposed
+    ) {
+      return false
+    }
+    if (turn.activeNativeTools.size > 0 || turn.activeRelayedTools.size > 0) {
+      return false
+    }
+    void this.executeSteerCancel(s, turn)
+    return true
+  }
+
+  private onRelayedToolsChanged(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.activeRelayedTools.size === 0) {
+      this.notifyRelayedToolsDrained(turn)
+    }
+    this.maybeTriggerDeferredSteer(s, turn)
+  }
+
+  /**
+   * Handles OpenCode `steer` inbox notifications (`session.inbox.enqueued` /
+   * `session.inbox.delivery.changed` with `delivery === "steer"`).
+   *
+   * - If no tool is currently in flight: immediately triggers steer-cancel and
+   *   closes the active stream cleanly (`finishReason: { unified: "stop", raw: "steered" }`)
+   *   so OpenCode stays alive and drains the steer message into the next
+   *   `doStream()` on the same live `acpSessionId`.
+   * - If native or relayed tools are currently in flight:
+   *   - First steer arms `turn.pendingSteerCancel = true` so in-flight tools
+   *     finish cleanly and preserve their results in `agy`'s server-side context.
+   *   - Second steer while `pendingSteerCancel` is already armed immediately
+   *     cancels (safety hatch for stuck long-running commands).
+   */
+  async handleSteer(sessionID: string): Promise<void> {
+    if (!this.pluginConfig.steerEnabled || this.disposed) return
+    const s = this.sessions.get(sessionID)
+    const turn = s?.activeTurn
+    if (
+      !s ||
+      !turn ||
+      turn.steered ||
+      turn.handingOffSteer ||
+      turn.promptSettled ||
+      turn.abortedOnApiError
+    ) {
+      return
+    }
+
+    const hasInFlightTools = turn.activeNativeTools.size > 0 || turn.activeRelayedTools.size > 0
+    if (hasInFlightTools && !turn.pendingSteerCancel) {
+      turn.pendingSteerCancel = true
+      return
+    }
+
+    await this.executeSteerCancel(s, turn)
+  }
+
+  private async executeSteerCancel(s: BridgeSession, turn: ActiveTurn): Promise<void> {
+    if (turn.steerCancelPromise) return turn.steerCancelPromise
+    if (turn.steered || turn.promptSettled || turn.abortedOnApiError) return
+
+    turn.steered = true
+    turn.pendingSteerCancel = false
+
+    const run = (async () => {
+      if (turn.flushTimer) {
+        clearTimeout(turn.flushTimer)
+        turn.flushTimer = undefined
+      }
+
+      this.cancelPendingPermissions(turn)
+
+      for (const call of turn.pendingMcpCalls.values()) {
+        if (!call.resolved) {
+          call.resolved = true
+          try {
+            call.abortCleanup?.()
+          } catch {}
+          call.abortCleanup = undefined
+          call.resolve({
+            content: [{ type: "text", text: "Turn steered by user." }],
+            isError: true,
+          })
+        } else {
+          try {
+            call.abortCleanup?.()
+          } catch {}
+          call.abortCleanup = undefined
+        }
+      }
+      turn.pendingMcpCalls.clear()
+      turn.dispatchedCallIds.clear()
+      this.notifyRelayedToolsDrained(turn)
+
+      if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+        try {
+          await s.proc.cancel(s.acpSessionId)
+        } catch {}
+      }
+
+      if (turn.controller) {
+        this.closeOpenBlocks(turn)
+        this.finishUnconfirmedNativeTools(turn, {
+          status: "cancelled",
+          message: "Tool call cancelled by user steer.",
+        })
+        this.emitPart(turn, {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "steered" },
+          usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+        const ctrl = this.detachController(turn)
+        try {
+          ctrl?.close()
+        } catch {}
+      } else {
+        turn.activeNativeTools.clear()
+      }
+
+      if (s.activeTurn === turn) {
+        s.activeTurn = undefined
+      }
+      this.notifyChanged(s.sessionID)
+    })()
+
+    turn.steerCancelPromise = run
+    await run
+  }
+
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
     const s = this.sessions.get(sessionID)
     if (!s?.activeTurn) return
     const turn = s.activeTurn
+    turn.pendingSteerCancel = false
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
     }
+    this.cancelPendingPermissions(turn)
     // NOTE: do NOT detach the controller here — finishControllerWithError
     // detaches it itself after enqueueing the error + close. Detaching first
     // would orphan the stream: the error would sit in bufferedParts and any
@@ -1653,6 +1876,7 @@ export class SessionBridgeManager {
     }
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
+    this.notifyRelayedToolsDrained(turn)
 
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
@@ -1671,10 +1895,12 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
+    turn.pendingSteerCancel = false
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
     }
+    this.cancelPendingPermissions(turn)
     for (const call of turn.pendingMcpCalls.values()) {
       if (!call.resolved) {
         call.resolved = true
@@ -1695,6 +1921,7 @@ export class SessionBridgeManager {
     }
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
+    this.notifyRelayedToolsDrained(turn)
 
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
@@ -2233,10 +2460,12 @@ export class SessionBridgeManager {
     s.pendingFreshHandoff = undefined
     if (s.activeTurn) {
       const turn = s.activeTurn
+      turn.pendingSteerCancel = false
       if (turn.flushTimer) {
         clearTimeout(turn.flushTimer)
         turn.flushTimer = undefined
       }
+      this.cancelPendingPermissions(turn)
       this.finishControllerWithError(
         turn,
         new Error(s.lastError),
@@ -2258,6 +2487,7 @@ export class SessionBridgeManager {
       }
       turn.pendingMcpCalls.clear()
       turn.dispatchedCallIds.clear()
+      this.notifyRelayedToolsDrained(turn)
       turn.bufferedParts.length = 0
       s.activeTurn = undefined
     }
@@ -2304,27 +2534,53 @@ export class SessionBridgeManager {
     }
     if (resources.length === 0) resources.push(title)
 
+    const turn = s.activeTurn
+    if (turn?.steered) {
+      return { outcome: "cancelled" }
+    }
+    let cancelWait: (() => void) | undefined
+    const cancelledPromise = new Promise<"cancelled">((resolve) => {
+      cancelWait = () => resolve("cancelled")
+    })
+    if (turn && cancelWait) {
+      turn.pendingPermissionCancels.add(cancelWait)
+    }
+
     try {
-      await Effect.runPromise(
-        this.ctx.permission.assert({
-          sessionID: s.sessionID as any,
-          agent: (s.contextSnapshot?.agent ?? "build") as any,
-          action: `antigravity.${params.toolCall?.kind ?? toolName}`,
-          resources,
-          metadata: {
-            tool: toolName,
-            title,
-            rawInput: params.toolCall?.rawInput,
-          },
-        }),
-      )
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
-        : { outcome: "cancelled" }
-    } catch {
+      const outcome = await Promise.race([
+        Effect.runPromise(
+          this.ctx.permission.assert({
+            sessionID: s.sessionID as any,
+            agent: (s.contextSnapshot?.agent ?? "build") as any,
+            action: `antigravity.${params.toolCall?.kind ?? toolName}`,
+            resources,
+            metadata: {
+              tool: toolName,
+              title,
+              rawInput: params.toolCall?.rawInput,
+            },
+          }),
+        ).then(
+          () => "allowed" as const,
+          () => "denied" as const,
+        ),
+        cancelledPromise,
+      ])
+      if (outcome === "cancelled") {
+        return { outcome: "cancelled" }
+      }
+      if (outcome === "allowed") {
+        return allowOpt
+          ? { outcome: "selected", optionId: allowOpt.optionId }
+          : { outcome: "cancelled" }
+      }
       return denyOpt
         ? { outcome: "selected", optionId: denyOpt.optionId }
         : { outcome: "cancelled" }
+    } finally {
+      if (turn && cancelWait) {
+        turn.pendingPermissionCancels.delete(cancelWait)
+      }
     }
   }
 
@@ -2690,7 +2946,7 @@ export class SessionBridgeManager {
     }
 
     const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError) return
+    if (!turn || turn.abortedOnApiError || turn.steered) return
 
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
@@ -2803,9 +3059,17 @@ export class SessionBridgeManager {
 
     if (kind === "tool_call" || kind === "tool_call_update") {
       const callId = String(update.toolCallId ?? "")
-      if (!callId || turn.relayedUpdateIds.has(callId)) return
+      if (!callId) return
 
       const status = String(update.status ?? "")
+      if (turn.relayedUpdateIds.has(callId)) {
+        if (turn.activeRelayedTools.has(callId) && isTerminalToolStatus(status)) {
+          turn.activeRelayedTools.delete(callId)
+          this.onRelayedToolsChanged(s, turn)
+        }
+        return
+      }
+
       // OpenCode requires the result to use the name emitted on the call.
       let displayName = turn.activeNativeTools.get(callId)
       if (displayName === undefined) {
@@ -2813,6 +3077,11 @@ export class SessionBridgeManager {
         // Relayed MCP calls already have their own OpenCode tool parts.
         if (name.startsWith("mcp_oc_")) {
           turn.relayedUpdateIds.add(callId)
+          if (!isTerminalToolStatus(status)) {
+            turn.activeRelayedTools.add(callId)
+          } else {
+            this.onRelayedToolsChanged(s, turn)
+          }
           return
         }
         if (kind !== "tool_call") return
@@ -2855,7 +3124,7 @@ export class SessionBridgeManager {
         })
       }
 
-      if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
+      if (isTerminalToolStatus(status)) {
         turn.activeNativeTools.delete(callId)
         const isError = status !== "completed"
         const resultPayload = extractToolContentText(update)
@@ -2867,6 +3136,12 @@ export class SessionBridgeManager {
           isError,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
+
+        // If a deferred steer-cancel was armed while tools were in flight,
+        // trigger it now before flushing any newly queued MCP tool calls.
+        if (this.maybeTriggerDeferredSteer(s, turn)) {
+          return
+        }
 
         // If any relayed OpenCode tool calls were waiting for this native tool to settle, flush them now!
         if (turn.pendingMcpCalls.size > 0) {
@@ -2892,15 +3167,21 @@ export class SessionBridgeManager {
     })
   }
 
-  private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
+  private finishUnconfirmedNativeTools(
+    turn: ActiveTurn,
+    fallback: { readonly status: string; readonly message: string } = {
+      status: "unknown",
+      message: "ACP did not report a final status for this tool call.",
+    },
+  ): void {
     for (const [toolCallId, toolName] of turn.activeNativeTools) {
       this.emitPart(turn, {
         type: "tool-result",
         toolCallId,
         toolName,
         result: {
-          status: "unknown",
-          message: "ACP did not report a final status for this tool call.",
+          status: fallback.status,
+          message: fallback.message,
         },
         isError: true,
         providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
@@ -2910,10 +3191,12 @@ export class SessionBridgeManager {
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
+    turn.pendingSteerCancel = false
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
     }
+    this.cancelPendingPermissions(turn)
     for (const call of turn.pendingMcpCalls.values()) {
       if (!call.resolved) {
         call.resolved = true
@@ -2934,6 +3217,7 @@ export class SessionBridgeManager {
     }
     turn.pendingMcpCalls.clear()
     turn.dispatchedCallIds.clear()
+    this.notifyRelayedToolsDrained(turn)
 
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
@@ -3047,6 +3331,7 @@ export class SessionBridgeManager {
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
+        let continuingSteerSameSession = false
         const existingTurn = s.activeTurn
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
           const matchedResults = extractToolResultsFromPrompt(
@@ -3054,55 +3339,144 @@ export class SessionBridgeManager {
             existingTurn.dispatchedCallIds,
           )
           if (matchedResults.size > 0) {
-            const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
-              while (existingTurn.bufferedParts.length > 0) {
-                controller.enqueue(existingTurn.bufferedParts.shift()!)
-              }
+            const hasTrailingUser = hasTrailingUserMessageAfterToolResults(
+              options.prompt,
+              existingTurn.dispatchedCallIds,
+            )
+            if (!hasTrailingUser) {
+              const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
+                while (existingTurn.bufferedParts.length > 0) {
+                  controller.enqueue(existingTurn.bufferedParts.shift()!)
+                }
 
-              // Feed OpenCode's tool results back into the waiting HTTP MCP calls
-              for (const callId of [...existingTurn.dispatchedCallIds]) {
-                existingTurn.dispatchedCallIds.delete(callId)
-                const pending = existingTurn.pendingMcpCalls.get(callId)
-                if (!pending) continue
-                existingTurn.pendingMcpCalls.delete(callId)
-                if (!pending.resolved) {
-                  pending.resolved = true
-                  try {
-                    pending.abortCleanup?.()
-                  } catch {}
-                  pending.abortCleanup = undefined
-                  const res = matchedResults.get(callId) ?? {
-                    text: "Tool result missing for " + callId,
-                    isError: true,
+                // Feed OpenCode's tool results back into the waiting HTTP MCP calls
+                for (const callId of [...existingTurn.dispatchedCallIds]) {
+                  existingTurn.dispatchedCallIds.delete(callId)
+                  const pending = existingTurn.pendingMcpCalls.get(callId)
+                  if (!pending) continue
+                  existingTurn.pendingMcpCalls.delete(callId)
+                  if (!pending.resolved) {
+                    pending.resolved = true
+                    try {
+                      pending.abortCleanup?.()
+                    } catch {}
+                    pending.abortCleanup = undefined
+                    const res = matchedResults.get(callId) ?? {
+                      text: "Tool result missing for " + callId,
+                      isError: true,
+                    }
+                    pending.resolve({
+                      content: [{ type: "text", text: res.text }],
+                      isError: res.isError,
+                    })
+                  } else {
+                    try {
+                      pending.abortCleanup?.()
+                    } catch {}
+                    pending.abortCleanup = undefined
                   }
-                  pending.resolve({
-                    content: [{ type: "text", text: res.text }],
-                    isError: res.isError,
-                  })
-                } else {
-                  try {
-                    pending.abortCleanup?.()
-                  } catch {}
-                  pending.abortCleanup = undefined
                 }
-              }
 
-              if (existingTurn.promptSettled) {
-                if (existingTurn.promptError) {
-                  bridge.finishControllerWithError(existingTurn, existingTurn.promptError)
-                  s.activeTurn = undefined
-                } else {
-                  bridge.finalizeTurnStop(s, existingTurn)
+                if (existingTurn.promptSettled) {
+                  if (existingTurn.promptError) {
+                    bridge.finishControllerWithError(existingTurn, existingTurn.promptError)
+                    s.activeTurn = undefined
+                  } else {
+                    bridge.finalizeTurnStop(s, existingTurn)
+                  }
+                } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
+                  bridge.scheduleFlushToolCalls(s, existingTurn)
                 }
-              } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
-                bridge.scheduleFlushToolCalls(s, existingTurn)
+              })
+              return { stream }
+            }
+
+            // Code Mode / ask_question trailing user steer message present:
+            // 1. Resolve all matched MCP/question calls cleanly with their unmodified results.
+            // 2. Wait for agy's terminal tool_call_update(completed) (bounded fallback).
+            // 3. Cancel the in-flight prompt, clear activeTurn, and fall through to
+            //    the normal session/prompt path (which awaits s.settlingPrompt) so
+            //    the trailing user steer message is sent on the SAME live acpSessionId.
+            existingTurn.handingOffSteer = true
+            existingTurn.pendingSteerCancel = false
+            if (existingTurn.flushTimer) {
+              clearTimeout(existingTurn.flushTimer)
+              existingTurn.flushTimer = undefined
+            }
+
+            for (const callId of [...existingTurn.dispatchedCallIds]) {
+              existingTurn.dispatchedCallIds.delete(callId)
+              const pending = existingTurn.pendingMcpCalls.get(callId)
+              if (!pending) continue
+              existingTurn.pendingMcpCalls.delete(callId)
+              if (!pending.resolved) {
+                pending.resolved = true
+                try {
+                  pending.abortCleanup?.()
+                } catch {}
+                pending.abortCleanup = undefined
+                const res = matchedResults.get(callId) ?? {
+                  text: "Tool result missing for " + callId,
+                  isError: true,
+                }
+                if (pending.userQuestion && pending.nativeToolCallId) {
+                  existingTurn.activeRelayedTools.add(pending.nativeToolCallId)
+                }
+                pending.resolve({
+                  content: [{ type: "text", text: res.text }],
+                  isError: res.isError,
+                })
+              } else {
+                try {
+                  pending.abortCleanup?.()
+                } catch {}
+                pending.abortCleanup = undefined
               }
-            })
-            return { stream }
+            }
+
+            if (!existingTurn.promptSettled && existingTurn.activeRelayedTools.size > 0) {
+              await bridge.waitForRelayedToolsDrain(existingTurn)
+            }
+
+            existingTurn.steered = true
+            bridge.cancelPendingPermissions(existingTurn)
+            for (const call of existingTurn.pendingMcpCalls.values()) {
+              if (!call.resolved) {
+                call.resolved = true
+                try {
+                  call.abortCleanup?.()
+                } catch {}
+                call.abortCleanup = undefined
+                call.resolve({
+                  content: [{ type: "text", text: "Turn steered by user." }],
+                  isError: true,
+                })
+              } else {
+                try {
+                  call.abortCleanup?.()
+                } catch {}
+                call.abortCleanup = undefined
+              }
+            }
+            existingTurn.pendingMcpCalls.clear()
+            existingTurn.dispatchedCallIds.clear()
+            bridge.notifyRelayedToolsDrained(existingTurn)
+
+            if (!existingTurn.promptSettled && s.proc && !s.proc.isClosed && s.acpSessionId) {
+              try {
+                await s.proc.cancel(s.acpSessionId)
+              } catch {}
+            }
+            if (s.activeTurn === existingTurn) {
+              s.activeTurn = undefined
+            }
+            bridge.notifyChanged(sessionID)
+            continuingSteerSameSession = true
+            options.abortSignal?.throwIfAborted()
+          } else {
+            // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
+            await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
           }
-
-          // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         } else if (existingTurn) {
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         }
@@ -3220,7 +3594,8 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
-        const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt)
+        const needsHandoff =
+          !continuingSteerSameSession && hasUnseenNonAcpAssistantHistory(options.prompt)
         if (needsHandoff) {
           await bridge.softResetForHandoff(sessionID)
         }
@@ -3323,8 +3698,10 @@ export class SessionBridgeManager {
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
-           activeNativeTools: new Map(),
+          activeNativeTools: new Map(),
           relayedUpdateIds: new Set(),
+          activeRelayedTools: new Set(),
+          pendingPermissionCancels: new Set(),
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
@@ -3357,9 +3734,10 @@ export class SessionBridgeManager {
           s.settlingPrompt = tracked
           pending
             .then((res) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
               turn.promptSettled = true
               turn.promptResult = res
+              bridge.notifyRelayedToolsDrained(turn)
+              if (turn.abortedOnApiError || turn.steered || turn.handingOffSteer || bridge.disposed) return
               s.lastError = null
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)
@@ -3384,8 +3762,9 @@ export class SessionBridgeManager {
               }
             })
             .catch((err) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
               turn.promptSettled = true
+              bridge.notifyRelayedToolsDrained(turn)
+              if (turn.abortedOnApiError || turn.steered || turn.handingOffSteer || bridge.disposed) return
               const error = err instanceof Error ? err : new Error(String(err))
               turn.promptError = error
 

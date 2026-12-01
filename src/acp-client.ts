@@ -66,6 +66,15 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
   return "agy"
 }
 
+export interface AcpAgentCapabilities {
+  readonly loadSession?: boolean
+  readonly promptCapabilities?: Readonly<Record<string, unknown>>
+  readonly sessionCapabilities?: Readonly<Record<string, unknown>>
+  readonly auth?: Readonly<Record<string, unknown>>
+  readonly _meta?: Readonly<Record<string, unknown>>
+  readonly [key: string]: unknown
+}
+
 export interface AcpDiscoveredModel {
   readonly id: string
   readonly name: string
@@ -541,6 +550,7 @@ export class AcpProcess {
   private exitNotified = false
   private binary: string
   private _planTier: string | null = null
+  private _agentCapabilities?: AcpAgentCapabilities
 
   constructor(private readonly options: AcpProcessOptions) {
     const args = buildAgySpawnArgs(options)
@@ -630,6 +640,10 @@ export class AcpProcess {
 
   get planTier(): string | null {
     return this._planTier
+  }
+
+  get agentCapabilities(): AcpAgentCapabilities | undefined {
+    return this._agentCapabilities
   }
 
   private capturePlanTier(response: unknown): void {
@@ -899,8 +913,8 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
-  initialize(): Promise<any> {
-    return this.request(
+  async initialize(): Promise<any> {
+    const res = await this.request(
       "initialize",
       {
         protocolVersion: 1,
@@ -911,6 +925,15 @@ export class AcpProcess {
       },
       15_000,
     )
+    if (
+      res &&
+      typeof res === "object" &&
+      res.agentCapabilities &&
+      typeof res.agentCapabilities === "object"
+    ) {
+      this._agentCapabilities = res.agentCapabilities as AcpAgentCapabilities
+    }
+    return res
   }
 
   newSession(params: {
