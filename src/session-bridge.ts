@@ -26,6 +26,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js"
+import { AcpSessionLeaseManager } from "./acp-session-lease.js"
 import {
   discoverActiveAgyMcpServers,
   findDuplicateAgyMcp,
@@ -581,6 +582,8 @@ export class SessionBridgeManager {
   private readonly pluginConfig: ResolvedPluginConfig
   private readonly discoverAgyMcpsFn: (cwd: string) => readonly AgyMcpServerDescriptor[]
   private readonly relayedToolDrainTimeoutMs: number
+  private readonly sessionLease: AcpSessionLeaseManager
+  private readonly onProcessExit: () => void
   private availableMcpConfigs = new Map<string, OpenCodeMcpServerConfig>()
   private mcpPassthroughMode: AcpMcpPassthroughMode
   private passthroughMcpNames = new Set<string>()
@@ -601,6 +604,8 @@ export class SessionBridgeManager {
       /** Injectable `agy` MCP discoverer for tests; defaults to `discoverActiveAgyMcpServers`. */
       readonly discoverAgyMcps?: (cwd: string) => readonly AgyMcpServerDescriptor[]
       readonly relayedToolDrainTimeoutMs?: number
+      /** Injectable cross-process lease manager for tests; defaults to real `AcpSessionLeaseManager`. */
+      readonly sessionLease?: AcpSessionLeaseManager
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -615,6 +620,11 @@ export class SessionBridgeManager {
     this.mcpPassthroughMode = this.pluginConfig.mcpPassthroughMode
     this.relayedToolDrainTimeoutMs =
       options?.relayedToolDrainTimeoutMs ?? RELAYED_TOOL_DRAIN_TIMEOUT_MS
+    this.sessionLease = options?.sessionLease ?? new AcpSessionLeaseManager()
+    this.onProcessExit = () => {
+      this.sessionLease.releaseAll()
+    }
+    process.once("exit", this.onProcessExit)
     for (const name of this.pluginConfig.passthroughMcpServers) {
       this.passthroughMcpNames.add(name)
     }
@@ -1634,6 +1644,7 @@ export class SessionBridgeManager {
         // it must NOT call resetSession / runStorageRemove, which would erase
         // the persisted acpSessionId needed for a later resume.
         const proc = victim.proc
+        const evictedAcpSid = victim.acpSessionId
         if (proc) {
           this.intentionallyDisposed.add(proc)
           this.activeProcs.delete(proc)
@@ -1644,6 +1655,9 @@ export class SessionBridgeManager {
             } catch {}
           }
         }
+        if (evictedAcpSid && !victim.proc && !victim.startLock) {
+          this.releaseSessionLease(evictedAcpSid, victim)
+        }
       } catch {}
     }
   }
@@ -1651,6 +1665,14 @@ export class SessionBridgeManager {
   private untrackWarmedIdle(sessionID: string): void {
     const idx = this.warmedIdleSessions.indexOf(sessionID)
     if (idx !== -1) this.warmedIdleSessions.splice(idx, 1)
+  }
+
+  private releaseSessionLease(acpSessionId: string | undefined, exclude?: BridgeSession): void {
+    if (!acpSessionId) return
+    for (const other of this.sessions.values()) {
+      if (other !== exclude && other.acpSessionId === acpSessionId) return
+    }
+    this.sessionLease.release(acpSessionId)
   }
 
   getState(sessionID: string): SessionPublicState {
@@ -1771,6 +1793,7 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset by user")
+        const prevAcpSid = s.acpSessionId
         if (s.proc) {
           const proc = s.proc
           const acpSid = s.acpSessionId
@@ -1782,6 +1805,7 @@ export class SessionBridgeManager {
           this.activeProcs.delete(proc)
         }
         s.acpSessionId = undefined
+        this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
         s.lastModelId = undefined
@@ -1843,6 +1867,7 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset for handoff")
+        const prevAcpSid = s.acpSessionId
         const settling = s.settlingPrompt
         if (settling) {
           let settleTimer: ReturnType<typeof setTimeout> | undefined
@@ -1879,6 +1904,7 @@ export class SessionBridgeManager {
           } catch {}
         }
         s.acpSessionId = undefined
+        this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
         s.lastModelId = undefined
@@ -2210,6 +2236,7 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    process.removeListener("exit", this.onProcessExit)
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
     if (warmLock) {
@@ -2274,6 +2301,7 @@ export class SessionBridgeManager {
     this.activeProcs.clear()
     this.sessions.clear()
     this.warmedIdleSessions.length = 0
+    this.sessionLease.releaseAll()
     try {
       await this.mcpRelay.stop()
     } catch {}
@@ -2397,6 +2425,7 @@ export class SessionBridgeManager {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
+            this.releaseSessionLease(staleId, s)
             const res = await proc.newSession({
               cwd: s.cwd,
               mcpServers,
@@ -2405,6 +2434,7 @@ export class SessionBridgeManager {
             this.capturePlanTier(res)
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
+            this.sessionLease.tryAcquire(s.acpSessionId, s.sessionID)
             s.pendingPreambleSessionId = s.acpSessionId
             s.acpToolsSignature = this.acpToolsSignatureForSession(s)
             s.lastModelId = undefined
@@ -2423,7 +2453,9 @@ export class SessionBridgeManager {
           } catch {
             // Refresh failed: drop the stale id so the full start path below
             // spawns cleanly instead of reusing a broken session.
+            const prevId = s.acpSessionId
             s.acpSessionId = undefined
+            this.releaseSessionLease(prevId ?? staleId, s)
             s.acpToolsSignature = undefined
             s.lastModelId = undefined
             s.lastModeApplied = undefined
@@ -2529,6 +2561,7 @@ export class SessionBridgeManager {
       }
       this.activeProcs.add(proc)
 
+      let leasedAcpSessionId: string | undefined
       try {
         if (!claimedSpare && !reusedLiveProc) {
           await proc.initialize()
@@ -2575,19 +2608,33 @@ export class SessionBridgeManager {
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         if (this.disposed) throw new PluginDisposedError()
         let res: any
+        let leaseConflictWarning: string | undefined
         if (storedId) {
-          try {
-            res = await proc.resumeSession({
-              sessionId: storedId,
-              cwd: s.cwd,
-              mcpServers,
-              ...(systemPromptAppend ? { systemPromptAppend } : {}),
-            })
-            this.capturePlanTier(res)
-          } catch {
-            res = undefined
+          const lease = this.sessionLease.tryAcquire(storedId, s.sessionID)
+          if (!lease.acquired) {
+            leaseConflictWarning = `Another OpenCode process (PID ${lease.ownerPid}) already owns ACP session ${storedId}; starting an isolated ACP session with plain-text handoff to prevent trajectory corruption.`
+            console.warn(`[opencode-antigravity-acp] ${leaseConflictWarning}`)
+            s.lastError = leaseConflictWarning
+            s.pendingFreshHandoff = true
+          } else {
+            leasedAcpSessionId = storedId
+            try {
+              res = await proc.resumeSession({
+                sessionId: storedId,
+                cwd: s.cwd,
+                mcpServers,
+                ...(systemPromptAppend ? { systemPromptAppend } : {}),
+              })
+              this.capturePlanTier(res)
+            } catch {
+              res = undefined
+            }
+            if (!res?.sessionId) {
+              this.sessionLease.release(storedId)
+              leasedAcpSessionId = undefined
+            }
+            if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
           }
-          if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         }
 
         if (this.disposed) throw new PluginDisposedError()
@@ -2599,6 +2646,18 @@ export class SessionBridgeManager {
             ...(systemPromptAppend ? { systemPromptAppend } : {}),
           })
           this.capturePlanTier(res)
+          if (res?.sessionId) {
+            const newId = String(res.sessionId)
+            this.sessionLease.tryAcquire(newId, s.sessionID)
+            leasedAcpSessionId = newId
+          }
+        } else if (String(res.sessionId) !== storedId) {
+          const returnedId = String(res.sessionId)
+          if (leasedAcpSessionId && leasedAcpSessionId !== returnedId) {
+            this.sessionLease.release(leasedAcpSessionId)
+          }
+          this.sessionLease.tryAcquire(returnedId, s.sessionID)
+          leasedAcpSessionId = returnedId
         }
 
         const deliveredPreambleId = freshSession
@@ -2615,15 +2674,23 @@ export class SessionBridgeManager {
           disposedByBridge = true
           this.activeProcs.delete(proc)
           await proc.dispose()
+          this.releaseSessionLease(leasedAcpSessionId)
           adoption.winner = { proc: s.proc, acpSessionId: s.acpSessionId }
           return
         }
+        const prevAcpSid = s.acpSessionId
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
+        if (prevAcpSid && prevAcpSid !== s.acpSessionId) {
+          this.releaseSessionLease(prevAcpSid, s)
+        }
         s.pendingPreambleSessionId =
           freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         s.acpToolsSignature = this.acpToolsSignatureForSession(s)
-        s.lastError = null
+        s.lastError = leaseConflictWarning ?? null
+        if (leaseConflictWarning) {
+          s.pendingFreshHandoff = true
+        }
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
         // consumed by the first real turn. Persisting is deferred until that
@@ -2675,6 +2742,9 @@ export class SessionBridgeManager {
           s.systemPromptAppendSupported = undefined
         }
         await proc.dispose()
+        if (leasedAcpSessionId) {
+          this.releaseSessionLease(leasedAcpSessionId, !s.proc ? s : undefined)
+        }
         throw err
       }
     })()
@@ -2729,8 +2799,10 @@ export class SessionBridgeManager {
     ) {
       return
     }
+    const exitedAcpSid = s.acpSessionId
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.acpSessionId = undefined
+    this.releaseSessionLease(exitedAcpSid, s)
     s.acpToolsSignature = undefined
     s.systemPromptAppendSupported = undefined
     s.lastModelId = undefined
@@ -3283,6 +3355,7 @@ export class SessionBridgeManager {
               proc.killImmediate()
             }
           }
+          this.releaseSessionLease(sid, s)
 
           this.finishTurnCleanStop(
             s,
@@ -3831,6 +3904,7 @@ export class SessionBridgeManager {
               s.startGeneration === settlingGeneration &&
               s.settlingPrompt === settling
             ) {
+              const wedgedAcpSid = s.acpSessionId
               bridge.intentionallyDisposed.add(settlingProc)
               bridge.activeProcs.delete(settlingProc)
               s.proc = undefined
@@ -3847,6 +3921,7 @@ export class SessionBridgeManager {
               try {
                 await settlingProc.dispose()
               } catch {}
+              bridge.releaseSessionLease(wedgedAcpSid, s)
               // Replaced (including storage cleanup): release the barrier.
               if (s.settlingPrompt === settling) s.settlingPrompt = undefined
             }
@@ -4060,7 +4135,9 @@ export class SessionBridgeManager {
                   void bridge.runStorageRemove(sessionID)
                   bridge.intentionallyDisposed.add(proc)
                   bridge.activeProcs.delete(proc)
+                  let tornDownSid: string | undefined
                   if (s.proc === proc) {
+                    tornDownSid = s.acpSessionId
                     s.proc = undefined
                     s.acpSessionId = undefined
                   }
@@ -4068,6 +4145,7 @@ export class SessionBridgeManager {
                   s.lastModeApplied = undefined
                   s.settlingPrompt = undefined
                   proc.killImmediate()
+                  bridge.releaseSessionLease(tornDownSid ?? acpSessionId, !s.proc ? s : undefined)
                   bridge.finishTurnCleanStop(
                     s,
                     turn,
