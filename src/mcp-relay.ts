@@ -21,6 +21,7 @@ export interface McpRelayHandlers {
     args: unknown,
     signal: AbortSignal,
   ) => Promise<McpCallToolResult>
+  readonly onProxyAuthStateChanged?: (name: string, authRequired: boolean) => void
 }
 
 export interface McpHttpProxyTarget {
@@ -395,6 +396,19 @@ export function normalizeMcpInputSchema(schema: any): Record<string, any> {
   return copy
 }
 
+function proxyHeadersEqual(
+  a?: ReadonlyArray<{ readonly name: string; readonly value: string }>,
+  b?: ReadonlyArray<{ readonly name: string; readonly value: string }>,
+): boolean {
+  const lenA = a?.length ?? 0
+  const lenB = b?.length ?? 0
+  if (lenA !== lenB) return false
+  for (let i = 0; i < lenA; i++) {
+    if (a![i].name !== b![i].name || a![i].value !== b![i].value) return false
+  }
+  return true
+}
+
 export class McpRelayServer {
   readonly token: string
   private server?: http.Server
@@ -403,6 +417,7 @@ export class McpRelayServer {
   private generation = 0
   private startPromise?: Promise<void>
   private proxyTargets = new Map<string, McpHttpProxyTarget>()
+  private proxyAuthRequired = new Set<string>()
 
   constructor(private readonly handlers: McpRelayHandlers) {
     this.token = crypto.randomBytes(24).toString("hex")
@@ -504,29 +519,70 @@ export class McpRelayServer {
     if (!this.started || !this.port) {
       throw new Error("McpRelayServer has not started")
     }
-    this.proxyTargets.set(name, {
+    const nextTarget: McpHttpProxyTarget = {
       url: target.url,
       ...(target.headers && target.headers.length > 0
         ? { headers: target.headers.map((h) => ({ name: h.name, value: h.value })) }
         : {}),
-    })
+    }
+    const prevTarget = this.proxyTargets.get(name)
+    if (
+      prevTarget &&
+      prevTarget.url === nextTarget.url &&
+      proxyHeadersEqual(prevTarget.headers, nextTarget.headers)
+    ) {
+      return `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
+    }
+    this.proxyTargets.set(name, nextTarget)
+    if (prevTarget) {
+      this.setProxyAuthRequired(name, false)
+    }
     return `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
   }
 
   unregisterHttpProxy(name: string): void {
     this.proxyTargets.delete(name)
+    this.setProxyAuthRequired(name, false)
   }
 
   syncHttpProxies(activeNames: ReadonlySet<string>): void {
     for (const key of this.proxyTargets.keys()) {
       if (!activeNames.has(key)) {
         this.proxyTargets.delete(key)
+        this.setProxyAuthRequired(key, false)
+      }
+    }
+    for (const key of [...this.proxyAuthRequired]) {
+      if (!activeNames.has(key)) {
+        this.setProxyAuthRequired(key, false)
       }
     }
   }
 
   getHttpProxyTarget(name: string): McpHttpProxyTarget | undefined {
     return this.proxyTargets.get(name)
+  }
+
+  isHttpProxyAuthRequired(name: string): boolean {
+    return this.proxyAuthRequired.has(name)
+  }
+
+  getAuthRequiredHttpProxies(): ReadonlySet<string> {
+    return new Set(this.proxyAuthRequired)
+  }
+
+  private setProxyAuthRequired(name: string, authRequired: boolean): void {
+    const had = this.proxyAuthRequired.has(name)
+    if (authRequired) {
+      if (had) return
+      this.proxyAuthRequired.add(name)
+    } else {
+      if (!had) return
+      this.proxyAuthRequired.delete(name)
+    }
+    try {
+      this.handlers.onProxyAuthStateChanged?.(name, authRequired)
+    } catch {}
   }
 
   authHeaders(): ReadonlyArray<{ readonly name: string; readonly value: string }> {
@@ -541,6 +597,7 @@ export class McpRelayServer {
     this.startPromise = undefined
     this.server = undefined
     this.proxyTargets.clear()
+    this.proxyAuthRequired.clear()
     if (!server) return
 
     try {
@@ -780,6 +837,12 @@ export class McpRelayServer {
     }
     res.on("close", onClose)
 
+    const hasStaticAuthHeader = Boolean(
+      target.headers?.some(
+        (h) => h.name.toLowerCase() === "authorization" && h.value.trim().length > 0,
+      ),
+    )
+
     try {
       const upstreamRes = await fetch(upstreamUrl.toString(), {
         method,
@@ -788,6 +851,17 @@ export class McpRelayServer {
         signal: ac.signal,
         redirect: "follow",
       })
+
+      if (this.proxyTargets.get(serverName) === target) {
+        if (
+          upstreamRes.status === 401 &&
+          (upstreamRes.headers.has("www-authenticate") || !hasStaticAuthHeader)
+        ) {
+          this.setProxyAuthRequired(serverName, true)
+        } else if (upstreamRes.ok) {
+          this.setProxyAuthRequired(serverName, false)
+        }
+      }
 
       if (res.writableEnded || res.destroyed) {
         await upstreamRes.body?.cancel().catch(() => {})

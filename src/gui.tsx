@@ -503,6 +503,11 @@ const css = `
   background: var(--v2-state-bg-warning, rgba(120, 53, 15, 0.35));
   color: var(--v2-state-fg-warning, #fcd34d);
 }
+.agy-mcp-badge[data-tone="auth"] {
+  background: var(--v2-state-bg-warning, rgba(120, 53, 15, 0.35));
+  color: var(--v2-state-fg-warning, #fcd34d);
+  border: 0.5px solid var(--v2-state-border-warning, rgba(245, 158, 11, 0.35));
+}
 .agy-mcp-badge[data-tone="skipped"] {
   background: rgba(255, 255, 255, 0.07);
   color: var(--v2-text-text-faint, #888888);
@@ -1306,13 +1311,21 @@ export default Plugin.define({
                         srv.duplicateOf
                           ? `Already active in agy as "${srv.duplicateOf.agyName}" (matched by ${srv.duplicateOf.matchBy}, ${srv.duplicateOf.source})`
                           : undefined
+                      const authTitle = () =>
+                        srv.authRequired
+                          ? "Upstream returned 401: OpenCode OAuth tokens cannot be forwarded directly to agy. Use Code Mode or sign in via agy."
+                          : undefined
+                      const rowTitle = () => {
+                        const parts = [authTitle(), dupTitle()].filter(Boolean)
+                        return parts.length > 0 ? parts.join(" · ") : undefined
+                      }
                       return (
                         <button
                           type="button"
                           class="agy-mcp-btn"
                           aria-pressed={srv.enabled}
                           aria-describedby={mcpHintId}
-                          title={dupTitle()}
+                          title={rowTitle()}
                           disabled={
                             srv.disabled ||
                             mcpMode() !== "manual" ||
@@ -1323,6 +1336,11 @@ export default Plugin.define({
                         >
                           <span class="agy-mcp-name">{srv.name}</span>
                           <span class="agy-mcp-tags">
+                            <Show when={srv.authRequired}>
+                              <span class="agy-mcp-badge" data-tone="auth" title={authTitle()}>
+                                auth required
+                              </span>
+                            </Show>
                             <Show when={srv.duplicateOf}>
                               <span class="agy-mcp-badge" data-tone="agy" title={dupTitle()}>
                                 in agy

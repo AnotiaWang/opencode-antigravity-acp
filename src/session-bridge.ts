@@ -593,6 +593,15 @@ export class SessionBridgeManager {
       },
       callTool: (sessionID, toolName, args, signal) =>
         this.handleIncomingMcpCall(sessionID, toolName, args, signal),
+      onProxyAuthStateChanged: () => {
+        if (this.disposed) return
+        for (const s of this.sessions.values()) {
+          this.ensureFreshDescriptors(s)
+        }
+        for (const sid of this.sessions.keys()) {
+          this.notifyChanged(sid)
+        }
+      },
     })
   }
 
@@ -979,8 +988,13 @@ export class SessionBridgeManager {
       // Code Mode: exclude any MCP server directly passed through in `mcpServers`
       // (prevents double-injection across manual/dedup/all modes), and in `dedup`
       // mode also exclude servers already active in `agy`.
+      // Servers whose HTTP proxy reported `401 auth required` are NOT excluded so
+      // OpenCode's authenticated `oc` relay still exposes them instead of dropping
+      // them from both sides.
       for (const name of resolved.effectiveNames) {
-        serverNames.add(name)
+        if (!this.mcpRelay.isHttpProxyAuthRequired(name)) {
+          serverNames.add(name)
+        }
       }
       if (resolved.mode === "dedup") {
         for (const name of resolved.duplicateServerNames) {
@@ -1548,6 +1562,9 @@ export class SessionBridgeManager {
       enabled: entry.effectiveEnabled,
       ...(entry.duplicateOf ? { duplicateOf: entry.duplicateOf } : {}),
       ...(entry.skippedByDedup ? { skippedByDedup: true } : {}),
+      ...(entry.effectiveEnabled && this.mcpRelay.isHttpProxyAuthRequired(entry.name)
+        ? { authRequired: true }
+        : {}),
     }))
     const passthroughMcpServers =
       resolved.mode === "manual" ? [...this.passthroughMcpNames].sort() : [...resolved.effectiveNames]

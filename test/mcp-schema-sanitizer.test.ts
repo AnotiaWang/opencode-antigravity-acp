@@ -874,4 +874,116 @@ describe("SessionBridgeManager HTTP MCP proxy integration", () => {
       await upstream.close()
     }
   })
+
+  test("tracks upstream 401 auth-required state per proxied server and clears on 2xx, header update, or removal", async () => {
+    let mode: "401-www-auth" | "401-plain" | "200" = "401-www-auth"
+    const upstream = await startTestServer((req, res) => {
+      req.resume()
+      req.on("end", () => {
+        if (mode === "401-www-auth") {
+          res.writeHead(401, {
+            "content-type": "application/json",
+            "www-authenticate":
+              'Bearer resource_metadata="https://mcp.figma.com/.well-known/oauth-protected-resource", scope="mcp:connect"',
+          })
+          res.end(JSON.stringify({ error: "unauthorized" }))
+          return
+        }
+        if (mode === "401-plain") {
+          res.writeHead(401, { "content-type": "application/json" })
+          res.end(JSON.stringify({ error: "unauthorized" }))
+          return
+        }
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }))
+      })
+    })
+
+    const events: Array<{ name: string; authRequired: boolean }> = []
+    const relay = new McpRelayServer({
+      getTools: () => [],
+      callTool: async () => ({ content: [{ type: "text", text: "ok" }] }),
+      onProxyAuthStateChanged: (name, authRequired) => {
+        events.push({ name, authRequired })
+      },
+    })
+
+    await relay.start()
+    try {
+      const figmaUrl = relay.registerHttpProxy("figma", { url: `${upstream.url}/mcp` })
+      const staticAuthedUrl = relay.registerHttpProxy("static-authed", {
+        url: `${upstream.url}/mcp`,
+        headers: [{ name: "Authorization", value: "Bearer static-token" }],
+      })
+      const relayAuth = Object.fromEntries(relay.authHeaders().map((h) => [h.name, h.value]))
+      const postInit = (extraHeaders?: Record<string, string>) => ({
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...relayAuth,
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      })
+
+      // Loopback relay auth failure must NOT mark upstream authRequired.
+      const badLoopback = await fetch(figmaUrl, { method: "POST", body: "{}" })
+      expect(badLoopback.status).toBe(401)
+      expect(relay.isHttpProxyAuthRequired("figma")).toBe(false)
+      expect(events).toEqual([])
+
+      // Upstream 401 with WWW-Authenticate marks authRequired and fires callback once.
+      const first401 = await fetch(figmaUrl, postInit())
+      expect(first401.status).toBe(401)
+      expect(first401.headers.get("www-authenticate")).toContain("oauth-protected-resource")
+      expect(relay.isHttpProxyAuthRequired("figma")).toBe(true)
+      expect([...relay.getAuthRequiredHttpProxies()]).toEqual(["figma"])
+      expect(events).toEqual([{ name: "figma", authRequired: true }])
+
+      // Repeated 401 does not re-fire callback.
+      const second401 = await fetch(figmaUrl, postInit())
+      expect(second401.status).toBe(401)
+      expect(events).toEqual([{ name: "figma", authRequired: true }])
+
+      // Re-registering identical target preserves authRequired state.
+      relay.registerHttpProxy("figma", { url: `${upstream.url}/mcp` })
+      expect(relay.isHttpProxyAuthRequired("figma")).toBe(true)
+
+      // Subsequent 200 clears authRequired and fires callback.
+      mode = "200"
+      const okRes = await fetch(figmaUrl, postInit())
+      expect(okRes.status).toBe(200)
+      expect(relay.isHttpProxyAuthRequired("figma")).toBe(false)
+      expect([...relay.getAuthRequiredHttpProxies()]).toEqual([])
+      expect(events).toEqual([
+        { name: "figma", authRequired: true },
+        { name: "figma", authRequired: false },
+      ])
+
+      // Plain 401 without WWW-Authenticate:
+      // - target with NO Authorization header -> marked authRequired
+      // - target WITH static Authorization header -> NOT marked authRequired
+      mode = "401-plain"
+      await fetch(staticAuthedUrl, postInit())
+      expect(relay.isHttpProxyAuthRequired("static-authed")).toBe(false)
+      await fetch(figmaUrl, postInit())
+      expect(relay.isHttpProxyAuthRequired("figma")).toBe(true)
+
+      // syncHttpProxies pruning clears removed server from authRequired.
+      relay.syncHttpProxies(new Set(["static-authed"]))
+      expect(relay.isHttpProxyAuthRequired("figma")).toBe(false)
+      expect(events.at(-1)).toEqual({ name: "figma", authRequired: false })
+
+      // unregisterHttpProxy also clears authRequired.
+      mode = "401-www-auth"
+      await fetch(staticAuthedUrl, postInit())
+      expect(relay.isHttpProxyAuthRequired("static-authed")).toBe(true)
+      relay.unregisterHttpProxy("static-authed")
+      expect(relay.isHttpProxyAuthRequired("static-authed")).toBe(false)
+      expect(events.at(-1)).toEqual({ name: "static-authed", authRequired: false })
+    } finally {
+      await relay.stop()
+      await upstream.close()
+    }
+  })
 })

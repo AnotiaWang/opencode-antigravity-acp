@@ -16,6 +16,7 @@ export interface AcpMcpServerSummary {
   readonly enabled: boolean
   readonly duplicateOf?: AcpMcpDuplicateInfo
   readonly skippedByDedup?: boolean
+  readonly authRequired?: boolean
 }
 
 export interface AgyQuotaBucket {
@@ -101,6 +102,7 @@ const mcpServerSummarySchema = {
     enabled: { type: "boolean" },
     duplicateOf: mcpDuplicateInfoSchema,
     skippedByDedup: { type: "boolean" },
+    authRequired: { type: "boolean" },
   },
   required: ["name", "type", "disabled", "enabled"],
   additionalProperties: false,

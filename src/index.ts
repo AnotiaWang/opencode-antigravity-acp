@@ -76,7 +76,9 @@ function parseCommandArgs(commandName: string, rawText: string | undefined): str
   return withoutPrefix ? withoutPrefix.split(/\s+/).filter(Boolean) : []
 }
 
-function formatMcpStatusNotice(state: ReturnType<SessionBridgeManager["getState"]>): string {
+export function formatMcpStatusNotice(
+  state: ReturnType<SessionBridgeManager["getState"]>,
+): string {
   const lines = [
     `Antigravity ACP direct MCP passthrough (mode: ${state.mcpPassthroughMode}, agy active: ${state.agyMcpCount}, Code Mode: ${state.codeModeEnabled ? "on" : "off"}):`,
   ]
@@ -96,7 +98,10 @@ function formatMcpStatusNotice(state: ReturnType<SessionBridgeManager["getState"
       const dupBadge = srv.duplicateOf
         ? ` [in agy: "${srv.duplicateOf.agyName}" via ${srv.duplicateOf.matchBy}/${srv.duplicateOf.source}]`
         : ""
-      lines.push(`- ${srv.name} (${srv.type}): ${flag}${dupBadge}`)
+      const authNote = srv.authRequired
+        ? " (401 auth required — OpenCode OAuth not forwarded; use Code Mode or sign in via agy)"
+        : ""
+      lines.push(`- ${srv.name} (${srv.type}): ${flag}${dupBadge}${authNote}`)
     }
   }
   lines.push(

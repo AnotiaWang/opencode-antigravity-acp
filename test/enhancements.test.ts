@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Scope } from "effect"
+import http from "node:http"
 import path from "node:path"
 import {
   buildAgySpawnArgs,
@@ -25,7 +26,7 @@ import {
   buildLocalCompactionSummary,
   isNonRetryableAcpError,
 } from "../src/history-sanitizer.js"
-import pluginDef from "../src/index.js"
+import pluginDef, { formatMcpStatusNotice } from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
 async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
@@ -1353,6 +1354,215 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       expect(Object.keys(input.tools).sort()).toEqual(["openchamber_preview", "question"])
     } finally {
       await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+    }
+  })
+
+  test("surfaces 401 OAuth-required remote MCP in getState(), /agy-mcp notice, and keeps it in oc relay", async () => {
+    let figmaStatus = 401
+    const upstream = await new Promise<{
+      readonly url: string
+      readonly close: () => Promise<void>
+    }>((resolve, reject) => {
+      const server = http.createServer((req, res) => {
+        req.resume()
+        req.on("end", () => {
+          if (req.url?.startsWith("/figma")) {
+            if (figmaStatus === 401) {
+              res.writeHead(401, {
+                "content-type": "application/json",
+                "www-authenticate":
+                  'Bearer resource_metadata="https://mcp.figma.com/.well-known/oauth-protected-resource", scope="mcp:connect"',
+              })
+              res.end(JSON.stringify({ error: "unauthorized" }))
+              return
+            }
+            res.writeHead(200, { "content-type": "application/json" })
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }))
+            return
+          }
+          res.writeHead(200, { "content-type": "application/json" })
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }))
+        })
+      })
+      server.once("error", reject)
+      server.listen(0, "127.0.0.1", () => {
+        const addr = server.address()
+        if (!addr || typeof addr === "string") {
+          reject(new Error("failed to bind test server"))
+          return
+        }
+        resolve({
+          url: `http://127.0.0.1:${addr.port}`,
+          close: () =>
+            new Promise<void>((resClose) => {
+              try {
+                ;(server as any).closeAllConnections?.()
+              } catch {}
+              server.close(() => resClose())
+            }),
+        })
+      })
+    })
+
+    const procs: any[] = []
+    const notifiedSessions: string[] = []
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(
+      ctx,
+      "/tmp/acp-enhancements-test",
+      (sid) => notifiedSessions.push(sid),
+      {
+        pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}),
+        discoverAgyMcps: () => [],
+        createProc: () => {
+          const p = makeFakeProc()
+          procs.push(p)
+          return p
+        },
+      },
+    )
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["figma", { type: "remote", url: `${upstream.url}/figma` }],
+        [
+          "linear",
+          {
+            type: "remote",
+            url: `${upstream.url}/linear`,
+            headers: { Authorization: "Bearer linear-key" },
+          },
+        ],
+      ])
+
+      const sid = "ses-oauth-proxy"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: {
+          execute: { description: "Code Mode", input: { type: "object" } },
+          search: { description: "Search", input: { type: "object" } },
+          subagent: { description: "Subagent", input: { type: "object" } },
+          figma_get_design_context: { description: "Figma design", input: { type: "object" } },
+          linear_list_issues: { description: "Linear issues", input: { type: "object" } },
+        },
+      })
+
+      // Before proxy probe: both figma and linear are excluded from `oc` relay.
+      expect(bridge.getRelayedToolNames(sid).sort()).toEqual(["execute", "search", "subagent"])
+      expect(
+        bridge.getState(sid).availableMcpServers.find((s) => s.name === "figma")?.authRequired,
+      ).toBeUndefined()
+
+      // Start turn 1 so relay starts and registers /proxy/figma and /proxy/linear.
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": sid },
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      const figmaMcp = procs[0].newSessionCalls[0].mcpServers.find((m: any) => m.name === "figma")
+      expect(figmaMcp?.type).toBe("http")
+
+      notifiedSessions.length = 0
+
+      // Simulate `agy acp` probing `/proxy/figma` and getting upstream 401.
+      const probe401 = await fetch(figmaMcp.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...Object.fromEntries(figmaMcp.headers.map((h: any) => [h.name, h.value])),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      })
+      expect(probe401.status).toBe(401)
+
+      // 1. State change notification fired immediately.
+      expect(notifiedSessions).toContain(sid)
+
+      // 2. getState() exposes authRequired: true for figma (and not linear).
+      const stateAfter401 = bridge.getState(sid)
+      expect(stateAfter401.availableMcpServers).toEqual([
+        { name: "figma", type: "remote", disabled: false, enabled: true, authRequired: true },
+        { name: "linear", type: "remote", disabled: false, enabled: true },
+      ])
+
+      // 3. /agy-mcp status notice includes the clear 401 hint.
+      const notice = formatMcpStatusNotice(stateAfter401)
+      expect(notice).toContain(
+        "- figma (remote): DIRECT ON (401 auth required — OpenCode OAuth not forwarded; use Code Mode or sign in via agy)",
+      )
+      expect(notice).toContain("- linear (remote): DIRECT ON")
+      expect(notice).not.toContain("linear (remote): DIRECT ON (401")
+
+      // 4. `figma_*` is no longer excluded from `oc` relay while `linear_*` stays excluded.
+      expect(bridge.getRelayedToolNames(sid).sort()).toEqual([
+        "execute",
+        "figma_get_design_context",
+        "search",
+        "subagent",
+      ])
+      const ocListResp = await fetch(bridge.mcpRelay.urlForSession(sid), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...Object.fromEntries(bridge.mcpRelay.authHeaders().map((h) => [h.name, h.value])),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      })
+      const ocListJson = (await ocListResp.json()) as any
+      expect((ocListJson.result?.tools ?? []).map((t: any) => t.name).sort()).toEqual([
+        "execute",
+        "figma_get_design_context",
+        "search",
+        "subagent",
+      ])
+
+      // 5. Turn 2 sees the updated excluded-prefix signature and refreshes the ACP session.
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": sid },
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "ok" }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "turn 2" }] },
+            ],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(2)
+
+      // 6. Subsequent 200 clears authRequired and re-excludes figma_* from `oc`.
+      figmaStatus = 200
+      notifiedSessions.length = 0
+      const probe200 = await fetch(figmaMcp.url, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...Object.fromEntries(figmaMcp.headers.map((h: any) => [h.name, h.value])),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "initialize", params: {} }),
+      })
+      expect(probe200.status).toBe(200)
+      expect(notifiedSessions).toContain(sid)
+      const stateAfter200 = bridge.getState(sid)
+      expect(
+        stateAfter200.availableMcpServers.find((s) => s.name === "figma")?.authRequired,
+      ).toBeUndefined()
+      expect(formatMcpStatusNotice(stateAfter200)).not.toContain("401 auth required")
+      expect(bridge.getRelayedToolNames(sid).sort()).toEqual(["execute", "search", "subagent"])
+    } finally {
+      await bridge.disposeAll()
+      await upstream.close()
     }
   })
 })
