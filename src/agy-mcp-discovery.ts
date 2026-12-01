@@ -344,11 +344,13 @@ function matchesPattern(name: string, pattern: string): boolean {
 
 function matchesFilter(
   name: string,
-  includeOnly?: readonly string[],
+  includeOnlyGroups?: readonly (readonly string[])[],
   exclude?: readonly string[],
 ): boolean {
-  if (includeOnly && includeOnly.length > 0) {
-    if (!includeOnly.some((pat) => matchesPattern(name, pat))) return false
+  if (includeOnlyGroups && includeOnlyGroups.length > 0) {
+    if (!includeOnlyGroups.every((group) => group.some((pat) => matchesPattern(name, pat)))) {
+      return false
+    }
   }
   if (exclude && exclude.length > 0) {
     if (exclude.some((pat) => matchesPattern(name, pat))) return false
@@ -479,14 +481,14 @@ function scanPluginsDirectory(
   overrides: ReadonlyMap<string, boolean>,
   watched: Set<string>,
   merged: Map<string, MergedEntry>,
-  includeOnly?: readonly string[],
+  includeOnlyGroups?: readonly (readonly string[])[],
   exclude?: readonly string[],
 ): void {
   watched.add(pluginsDir)
   for (const entry of safeReadDirEntries(pluginsDir)) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
     const dirName = entry.name
-    if (!matchesFilter(dirName, includeOnly, exclude)) continue
+    if (!matchesFilter(dirName, includeOnlyGroups, exclude)) continue
     const pluginDir = path.join(pluginsDir, dirName)
     try {
       if (!fs.statSync(pluginDir).isDirectory()) continue
@@ -520,7 +522,7 @@ function scanPluginsJson(
   merged: Map<string, MergedEntry>,
   visited: Set<string>,
   depth: number,
-  inheritedIncludeOnly?: readonly string[],
+  inheritedIncludeGroups?: readonly (readonly string[])[],
   inheritedExclude?: readonly string[],
 ): void {
   if (depth > MAX_PLUGINS_JSON_DEPTH) return
@@ -533,12 +535,11 @@ function scanPluginsJson(
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
   const doc = parsed as Record<string, unknown>
 
-  const combineInclude = (local?: readonly string[]): readonly string[] | undefined => {
-    if (!inheritedIncludeOnly) return local
-    if (!local) return inheritedIncludeOnly
-    return local.filter((item) =>
-      inheritedIncludeOnly.some((pat) => matchesPattern(item, pat)),
-    )
+  const combineInclude = (
+    local?: readonly string[],
+  ): readonly (readonly string[])[] | undefined => {
+    if (!local) return inheritedIncludeGroups
+    return [...(inheritedIncludeGroups ?? []), local]
   }
   const combineExclude = (local?: readonly string[]): readonly string[] | undefined => {
     const out = [...(inheritedExclude ?? []), ...(local ?? [])]

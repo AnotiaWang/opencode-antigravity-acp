@@ -1717,7 +1717,11 @@ export class SessionBridgeManager {
     ) {
       return false
     }
-    if (turn.activeNativeTools.size > 0 || turn.activeRelayedTools.size > 0) {
+    if (
+      turn.activeNativeTools.size > 0 ||
+      turn.activeRelayedTools.size > 0 ||
+      turn.dispatchedCallIds.size > 0
+    ) {
       return false
     }
     void this.executeSteerCancel(s, turn)
@@ -1760,7 +1764,11 @@ export class SessionBridgeManager {
       return
     }
 
-    const hasInFlightTools = turn.activeNativeTools.size > 0 || turn.activeRelayedTools.size > 0
+    const hasInFlightTools =
+      turn.activeNativeTools.size > 0 ||
+      turn.activeRelayedTools.size > 0 ||
+      turn.dispatchedCallIds.size > 0 ||
+      turn.pendingMcpCalls.size > 0
     if (hasInFlightTools && !turn.pendingSteerCancel) {
       turn.pendingSteerCancel = true
       return
@@ -3364,6 +3372,9 @@ export class SessionBridgeManager {
                     const res = matchedResults.get(callId) ?? {
                       text: "Tool result missing for " + callId,
                       isError: true,
+                    }
+                    if (pending.userQuestion && pending.nativeToolCallId) {
+                      existingTurn.activeRelayedTools.add(pending.nativeToolCallId)
                     }
                     pending.resolve({
                       content: [{ type: "text", text: res.text }],

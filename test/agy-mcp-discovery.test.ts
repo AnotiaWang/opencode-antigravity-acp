@@ -420,6 +420,45 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
     expect(servers.map((s) => s.name)).toEqual(["alpha-mcp"])
   })
 
+  test("intersects include_only groups across plugins.json inherits without failing open", () => {
+    const home = makeTempDir("agy-home-pjson-inc-")
+    const repo = makeTempDir("agy-repo-pjson-inc-")
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true })
+
+    const sharedDir = path.join(repo, "shared-plugins")
+    for (const name of ["alpha", "beta", "foo", "bar", "foobar", "other"]) {
+      writeJson(path.join(sharedDir, name, "plugin.json"), { name })
+      writeJson(path.join(sharedDir, name, "mcp_config.json"), {
+        mcpServers: { [`${name}-mcp`]: { url: `https://${name}.example.com/mcp` } },
+      })
+    }
+
+    // Disjoint include_only: parent allows ["alpha"], child allows ["beta"] -> must allow NONE
+    const disjointChild = path.join(repo, "disjoint-child.json")
+    const wsPluginsJson = path.join(repo, ".agents", "plugins.json")
+    writeJson(disjointChild, {
+      entries: [{ path: "shared-plugins", include_only: ["beta"] }],
+    })
+    writeJson(wsPluginsJson, {
+      inherits: [{ path: disjointChild, include_only: ["alpha"] }],
+    })
+    expect(discoverActiveAgyMcpServers({ homeDir: home, cwd: repo })).toEqual([])
+
+    // Regex intersection: parent allows ["foo.*"], child allows [".*bar"] -> must allow ONLY "foobar"
+    const regexChild = path.join(repo, "regex-child.json")
+    writeJson(regexChild, {
+      entries: [{ path: "shared-plugins", include_only: [".*bar"] }],
+    })
+    writeJson(wsPluginsJson, {
+      inherits: [{ path: regexChild, include_only: ["foo.*"] }],
+    })
+    const future = new Date(Date.now() + 5000)
+    fs.utimesSync(wsPluginsJson, future, future)
+
+    const servers = discoverActiveAgyMcpServers({ homeDir: home, cwd: repo })
+    expect(servers.map((s) => s.name)).toEqual(["foobar-mcp"])
+  })
+
   test("refreshes automatically via mtimeMs/size check on live edits and fails open on malformed JSON", () => {
     const home = makeTempDir("agy-home-mtime-")
     const configPath = path.join(home, ".gemini", "config", "mcp_config.json")

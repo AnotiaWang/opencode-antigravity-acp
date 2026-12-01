@@ -514,9 +514,13 @@ export class AgyQuotaService {
       )
     }
 
-    // Even if exitCode is non-zero, try parsing JSON first when stdout looks like
-    // a JSON envelope (agy may return structured status/error JSON on stdout).
-    if (result.exitCode !== 0 && result.exitCode !== null) {
+    // Even if exitCode is non-zero (or null due to spawn/signal error), try parsing
+    // JSON first when stdout looks like a JSON envelope (agy may return structured
+    // status/error JSON on stdout).
+    const failedExecution =
+      (result.exitCode !== 0 && result.exitCode !== null) ||
+      (result.exitCode === null && Boolean(result.errorCode || result.errorMessage))
+    if (failedExecution) {
       if (result.stdout.trim().startsWith("{")) {
         try {
           return parseAgyUsageOutput(result.stdout, {
@@ -545,6 +549,13 @@ export class AgyQuotaService {
         )
       }
       const detail = (result.stderr.trim() || result.errorMessage?.trim() || "").slice(0, 300)
+      if (result.exitCode === null) {
+        const codeTag = result.errorCode ? ` (${result.errorCode})` : ""
+        throw new AgyQuotaError(
+          "command_failed",
+          `Failed to run "${binary} -p /usage"${codeTag}${detail ? `: ${detail}` : "."}`,
+        )
+      }
       throw new AgyQuotaError(
         "command_failed",
         `Antigravity CLI exited with code ${result.exitCode} while checking /usage${detail ? `: ${detail}` : "."}`,

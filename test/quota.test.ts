@@ -533,6 +533,29 @@ describe("AgyQuotaService caching, single-flight, env hygiene, and error handlin
         expectedCode: "command_failed",
         matchMessage: /exited with code 2.*unexpected backend failure/i,
       },
+      {
+        name: "exitCode null spawn error (EACCES)",
+        result: {
+          stdout: "",
+          stderr: "",
+          exitCode: null,
+          errorCode: "EACCES",
+          errorMessage: "spawn /missing/agy EACCES",
+        },
+        expectedCode: "command_failed",
+        matchMessage: /EACCES.*spawn \/missing\/agy EACCES/i,
+      },
+      {
+        name: "exitCode null external signal error",
+        result: {
+          stdout: "",
+          stderr: "",
+          exitCode: null,
+          errorMessage: "Command failed: killed by SIGKILL",
+        },
+        expectedCode: "command_failed",
+        matchMessage: /Failed to run.*killed by SIGKILL/i,
+      },
     ]
 
     for (const c of cases) {

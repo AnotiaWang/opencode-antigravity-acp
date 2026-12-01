@@ -1022,6 +1022,167 @@ describe("Code Mode & ask_question trailing steer fix", () => {
     await parts2Promise
     await bridge.disposeAll()
   })
+
+  test("first steer while ask_question is open defers so answer is preserved; second steer cancels immediately", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      relayedToolDrainTimeoutMs: 50,
+    })
+
+    // Part A: 1st steer while question UI is open defers -> user submits answer + steer -> answer preserved
+    const sid1 = "sess-question-steer-defer"
+    bridge.updateContextSnapshot(sid1, {
+      systemText: "",
+      agent: "build",
+      tools: { question: { description: "Ask user", input: { type: "object" } } },
+    })
+
+    const lm = bridge.createLanguageModel("gemini-3-flash")
+    const turn1 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid1 },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Ask me a choice" }] }],
+    } as any)
+    const parts1Promise = readAllParts(turn1.stream)
+    await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+    const h1 = handles[0]
+    const acpSid1 = h1.promptCalls[0].sid
+
+    h1.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "native-ask-defer",
+      name: "ask_question",
+      status: "in_progress",
+      rawInput: { question: "Pick color?" },
+    })
+    const elicit1Promise = h1.requestElicitation({
+      mode: "form",
+      toolCallId: "native-ask-defer",
+      message: "Pick color?",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q0: {
+            type: "string",
+            title: "Pick color?",
+            oneOf: [
+              { const: "blue", title: "Blue" },
+              { const: "green", title: "Green" },
+            ],
+          },
+        },
+        required: ["q0"],
+      },
+    })
+
+    const parts1 = await parts1Promise
+    const q1 = parts1.find((p) => p.type === "tool-call" && p.toolName === "question")
+    expect(q1).toBeDefined()
+
+    // User sends steer while question UI is still open -> must NOT cancel prematurely!
+    let elicit1Resolved = false
+    void elicit1Promise.then(() => {
+      elicit1Resolved = true
+    })
+    await bridge.handleSteer(sid1)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(h1.cancelCalls).toEqual([])
+    expect(elicit1Resolved).toBe(false)
+
+    // User submits answer + trailing steer in OpenCode -> answer delivered unmodified + steer sent on same acpSid
+    const turn2Promise = lm.doStream({
+      headers: { "x-opencode-session-id": sid1 },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Ask me a choice" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: q1.toolCallId,
+              toolName: "question",
+              output: {
+                type: "text",
+                value:
+                  'User has answered your questions: "Pick color?"="Blue". You can now continue with the user\'s answers in mind.',
+              },
+            },
+          ],
+        },
+        { role: "user", content: [{ type: "text", text: "Make it navy blue" }] },
+      ],
+    } as any)
+
+    expect(await elicit1Promise).toEqual({ action: "accept", content: { q0: "blue" } })
+    h1.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "native-ask-defer",
+      status: "completed",
+    })
+
+    const turn2 = await turn2Promise
+    const parts2Promise = readAllParts(turn2.stream)
+    await waitUntil(() => h1.promptCalls.length === 2)
+    expect(h1.cancelCalls).toEqual([acpSid1])
+    expect(h1.promptCalls[1].sid).toBe(acpSid1)
+    expect(h1.promptCalls[1].blocks).toEqual([{ type: "text", text: "Make it navy blue" }])
+    h1.promptCalls[1].settle.resolve({ stopReason: "end_turn" })
+    await parts2Promise
+
+    // Part B: 2nd steer while question UI is open immediately cancels as safety hatch
+    const sid2 = "sess-question-steer-force"
+    bridge.updateContextSnapshot(sid2, {
+      systemText: "",
+      agent: "build",
+      tools: { question: { description: "Ask user", input: { type: "object" } } },
+    })
+    const t2a = await lm.doStream({
+      headers: { "x-opencode-session-id": sid2 },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Ask another" }] }],
+    } as any)
+    const p2aPromise = readAllParts(t2a.stream)
+    await waitUntil(() => handles.length === 2 && handles[1].promptCalls.length === 1)
+    const h2 = handles[1]
+    const acpSid2 = h2.promptCalls[0].sid
+
+    h2.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "native-ask-force",
+      name: "ask_question",
+      status: "in_progress",
+      rawInput: { question: "Pick size?" },
+    })
+    const elicit2Promise = h2.requestElicitation({
+      mode: "form",
+      toolCallId: "native-ask-force",
+      message: "Pick size?",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q0: {
+            type: "string",
+            title: "Pick size?",
+            oneOf: [
+              { const: "small", title: "Small" },
+              { const: "large", title: "Large" },
+            ],
+          },
+        },
+        required: ["q0"],
+      },
+    })
+    await p2aPromise
+
+    await bridge.handleSteer(sid2)
+    expect(h2.cancelCalls).toEqual([])
+    await bridge.handleSteer(sid2)
+    expect(await elicit2Promise).toEqual({ action: "cancel" })
+    expect(h2.cancelCalls).toEqual([acpSid2])
+
+    await bridge.disposeAll()
+  })
 })
 
 describe("index.ts inbox steer event subscription", () => {
