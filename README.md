@@ -4,197 +4,120 @@
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-Use your **Antigravity subscription models** inside **OpenCode Desktop & CLI** through Google's official local `agy acp` stdio protocol — seamless cross-model & same-process model switching via plain-text-only handoff, Code Mode by default, with Pure ACP opt-out.
+Use your **Antigravity subscription models** in **OpenCode v2** (Desktop, TUI, and OpenChamber) via Google's official local `agy acp` stdio protocol — ToS-compliant, zero OAuth scraping, seamless cross-model switching, MCP deduplication, mid-turn `steer`, and live quota display.
 
 ![Antigravity ACP running Gemini 4 Hydrogen in OpenCode Desktop](./assets/screenshot.jpg)
 
----
+## Quick Start
 
-## Terms of Service & Compliance — Read First
-
-This plugin drives **only** the official local `agy acp --stdio --process-per-session --disable-telemetry` Agent Client Protocol server installed by Google. It never extracts OAuth tokens, never spoofs IDE/API headers, and never replays private HTTP endpoints.
-
-- Antigravity Terms: https://antigravity.google/terms
-- Why third-party clients are restricted: https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login
-- ACP authentication docs: https://antigravity.google/docs/ide/extensions/acp#authentication
-- Community ToS clarification: https://discuss.ai.google.dev/t/tos-clarification-is-opencode-antigravity-acp-official-agy-acp-in-opencode-permitted-under-the-antigravity-terms-of-service/202970/2
-
-### Auth boundary: `oauth-personal` vs `GEMINI_API_KEY` vs `agent-platform`
-
-- **Consumer default (`oauth-personal`):** thin personal Google sign-in via your local `agy` CLI. After `initialize`, the plugin calls official `authenticate` with `{ methodId: "oauth-personal" }`. Use this for normal personal Antigravity usage.
-- **`GEMINI_API_KEY` (`gemini-api-key`):** if `GEMINI_API_KEY` is set (or `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key`), the plugin authenticates with `{ methodId: "gemini-api-key" }` using the Developer API key path documented for ACP. Benign already-authenticated responses are ignored so cached/env auth keeps working.
-- **`agent-platform`:** set `ANTIGRAVITY_ACP_AUTH_METHOD=agent-platform` (with `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` + Application Default Credentials) for Gemini Enterprise Agent Platform usage.
-- You can force a method explicitly with `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal|oauth-business|gemini-api-key|agent-platform`.
-
-You are responsible for complying with the Antigravity Terms of Service, quota limits, and any Google policy changes. Every request runs against your real Antigravity account and shares your quota.
-
----
-
-## Why ACP instead of OAuth / API-proxy plugins?
-
-Plugins like OAuth token extractors or local reverse proxies pull credentials out of local storage and replay private Cloud Code / Antigravity HTTP endpoints with spoofed headers. Combined with automated retry loops on `429` responses, that pattern routinely triggers abuse bans.
-
-This plugin follows the same official-harness architecture used by tools like **T3 Code** and **Zed ACP**:
-
-| Aspect | OAuth / Proxy Plugins | `opencode-antigravity-plugin` (Code Mode default, Pure ACP opt-out) |
-| :--- | :--- | :--- |
-| **Auth & headers** | Extracts OAuth tokens; spoofs IDE/API headers | None — spawns your local signed-in `agy acp` binary directly + official `authenticate` |
-| **Protocol** | Unofficial private HTTP API emulation | Official stdio JSON-RPC Agent Client Protocol (`agy acp --stdio --process-per-session --disable-telemetry`) |
-| **Prompt injection** | Raw outer-harness system prompts / tool schemas leak upstream | Zero system injection — `input.system = []`, no `<workspace_tools_bridge>` / `<workspace_context>` (tool schemas never injected; `input.tools` reduced to `question` in Pure ACP opt-out, allowlist preserved in Code Mode default only for `mcp_oc_*` round-trips). The [optional preamble](#optional-preamble) is a user-supplied prompt block, not a system prompt. |
-| **History replay** | Replays foreign model turns verbatim (incl. tool calls) | Never replays tool/reasoning state — cross-model switches send a plain-text-only handoff (`[Historical user/assistant]`, 16k cap) + latest prompt |
-| **429 / Quota error handling** | Often retries repeatedly in tight loops | Fail-fast circuit breaker halts on attempt #1 and trips a 60s persisted cooldown |
-
----
-
-## Features
-
-- **Seamless cross-model & fast same-process switching (T3-Code-style `create_with_handoff`):** switch freely between Antigravity ACP and normal OpenCode models—or between different Antigravity models on the same `agy acp` process—in the same session with no lock-outs and no lost context. By default, the normal ACP-to-ACP flow sends only the raw latest human prompt + image attachments via `buildThinAcpPromptBlocks`. Switching models or returning from normal-model turns starts a fresh `agy acp` session (`session/new`) and restores the earlier conversation via a plain-text-only handoff (`buildTextOnlyHandoffPromptBlocks`: ONLY `[Historical user]` / `[Historical assistant]` text, 16k cap, dropping all reasoning, tool calls, tool results, schemas, todos, approvals) followed by the latest prompt. No tool/reasoning replay, ever. Toggling ACP modes reconnects automatically with the same seamless restore.
-- **Code Mode by default + Pure ACP opt-out:** attaches only the single `oc` Code Mode MCP server (`execute`, `subagent`, etc.) without injecting tool schemas (switch via the ACP popover: `+ Code Mode` vs `Pure ACP`). Pure ACP opt-out uses `mcpServers: []` (zero bridged MCPs, 100% native `agy acp`).
-- **Native tool cards:** known `agy` tools use [OpenCode display names and fields](#native-tool-names) in either ACP mode; `agy` still executes them.
-- **Accurate token & context usage reporting:** tracks live `usage_update` context size and per-turn token usage (preserving usage on interrupts and isolating turns cleanly).
-- **Robust process & session lifecycle:** process-group teardown, stdio guards, prompt deadlines and `AbortSignal` cancellation, plus session-scoped cleanup when OpenCode sessions are deleted.
-- **Explicit ACP `authenticate()` + oauth env scrub:** after `initialize`, the bridge calls official `authenticate` (`oauth-personal` by default, `gemini-api-key` when `GEMINI_API_KEY` is set, or `ANTIGRAVITY_ACP_AUTH_METHOD` override), ignoring benign already-authenticated errors. When spawning `agy acp` for `oauth-personal`, ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide with the personal login (kept for `gemini-api-key` / `agent-platform`).
-- **Dynamic Live Model & Reasoning Effort Discovery:** Queries `agy acp` (`session/new` `configOptions` + `models.availableModels`), caches the catalog in OpenCode plugin storage (6h TTL, deduplicated across open workspaces), and exposes all models with their individual reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) without family-collapsing in OpenCode Desktop (`/agy-reload` busts stale language-model caches on reload).
-- **Mid-turn `steer` support (default on):** sending a steered follow-up while Antigravity is busy waits for any in-flight native or relayed tool call to finish cleanly (or cancels immediately on a second steer), sends `session/cancel`, closes the turn cleanly (`stop`/`steered`), and continues on the same live ACP session with completed tool context preserved. Also delivers trailing steer messages cleanly at Code Mode / `ask_question` boundaries without mutating tool output (`ANTIGRAVITY_ACP_STEER=off` or `options.steer: false` disables mid-turn steer cancellation).
-- **Zero Impact on Normal OpenCode Usage:** `McpRelayServer` (only used for Code Mode) and `agy acp` processes start lazily only when an `antigravity-acp/*` model is invoked. Normal OpenCode providers keep full Code Mode and prompt/response paths untouched.
-- **Native OpenCode Desktop Controls & Slash Commands:** Compact `ACP` composer popover for switching Approval Modes (`Turbo`, `Auto`, `Accept edits`, `Ask`, `Plan`), ACP modes (`+ Code Mode` vs `Pure ACP`), Direct MCP passthrough, viewing live Antigravity quota bars (5h & weekly limits per model pool, plan tier, reset countdowns — lazy-fetched when opened via official `agy -p "/usage" --output-format json` at 0 token cost with single-flight + 90s caching), or refreshing models (`/agy-reload`). `/agy-reset` stays available as a background slash command, and `/agy-usage`, `/agy-mode`, `/agy-codemode`, `/agy-mcp` work across OpenCode Desktop, TUI, and OpenChamber. Selecting an Antigravity model pre-warms `agy acp` in the background, so the status pill moves `Standby` → `Starting...` → `Connected` before you even send the first message.
-
----
-
-## Safety Guardrails & Honest Risks
-
-### Built-in Guardrails
-
-1. **Zero token extraction / zero spoofing:** Never reads Antigravity auth databases or modifies official `agy` headers or binaries.
-2. **Zero outer-harness injection:** Outer `system` instructions are always cleared (`input.system = []`) for ACP models. Pure ACP opt-out reduces `input.tools` to OpenCode's `question` tool, used only to answer `ask_question`; the Code Mode default preserves the `input.tools` allowlist only so `mcp_oc_*` round-trips are permitted (tool schemas are never injected either way). No `appendSystemPrompt` is ever passed to `session/new` / `session/resume`. By default, `session/prompt` contains the latest human prompt and attachments, with a plain-text history handoff when needed. A user can explicitly supply an [optional preamble](#optional-preamble) for the first prompt.
-3. **No tool/reasoning replay:** Cross-model switches carry over ONLY plain-text `[Historical user]` / `[Historical assistant]` turns (16k cap). Reasoning, tool calls/results, schemas, todos, and approvals are dropped — Antigravity always owns a clean native session after a switch.
-4. **Fail-fast attempt-1 circuit breaker:** Detects upstream API/quota errors (`RESOURCE_EXHAUSTED`, `code 429`, `code 403`, `PERMISSION_DENIED`, `API error (attempt N)`), cancels/kills `agy acp` immediately, trips a persisted 60-second cooldown, and suppresses automatic replay after server restarts.
-5. **Clean plugin disable / reload:** Disposing mid-turn terminates the AI SDK stream cleanly without emitting retryable error chunks so OpenCode doesn't enter retry loops.
-
-### Honest Risks to Know
-
-- **Not zero-risk:** Every request runs against your real Antigravity account and shares your Antigravity usage quota. Upstream terms of service, rate limits, or `agy acp` flags can change at Google's discretion.
-- **Local CLI requirement:** Requires `agy` installed and authenticated on your machine.
-- **GUI surface stability:** The Desktop popover uses OpenCode v2's `gui-experimental` API (`@opencode/plugin/gui`), which is marked experimental by OpenCode and may evolve in future OpenCode releases.
-
----
-
-## Prerequisites
-
-1. **OpenCode** `>= 2.3.2`
-2. **Antigravity CLI (`agy`)** installed and signed in (`agy --version` should work)
-   - If OpenCode Desktop launches from a GUI menu without `~/.local/bin` or `/opt/homebrew/bin` in `PATH`, the plugin automatically probes common install paths and also supports setting `AGY_BIN=/path/to/agy`.
-
----
-
-## Installation
-
-### Option 1: Install via OpenCode CLI (Recommended)
+**Prerequisites:** **OpenCode** `>= 2.3.2` and a signed-in **Antigravity CLI** (`agy --version`). If OpenCode Desktop launches without `~/.local/bin` or `/opt/homebrew/bin` in `PATH`, the plugin probes common paths automatically (or set `AGY_BIN=/path/to/agy`).
 
 ```bash
 opencode plugin add opencode-antigravity-plugin
 opencode service restart
 ```
 
-*(You can also install directly from GitHub via `opencode plugin add github:AnotiaWang/opencode-antigravity-acp`.)*
-
-### Option 2: Clone into OpenCode's Auto-Discovered Plugin Folder
-
-OpenCode v2 automatically discovers local plugins placed under `~/.config/opencode/plugins/` (no build step required — the compiled `dist/gui-experimental.cjs` bundle is included):
+Or install from GitHub (`opencode plugin add github:AnotiaWang/opencode-antigravity-acp`) or clone into OpenCode's auto-discovered plugins folder (`dist/gui-experimental.cjs` is pre-bundled):
 
 ```bash
 git clone https://github.com/AnotiaWang/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-plugin
 opencode service restart
 ```
 
-After restarting the OpenCode service, press `Ctrl+R` in OpenCode Desktop (if already open) and select any model under **Antigravity (ACP)** in the model picker.
+Press `Ctrl+R` in OpenCode Desktop if open, then pick a model under **Antigravity (ACP)**.
 
----
+## ToS Compliance & Auth
 
-## Controls & Slash Commands
+This plugin drives **only** Google's official local `agy acp --stdio --process-per-session --disable-telemetry` server (the same official-harness architecture used by Zed ACP and T3 Code):
 
-When an **Antigravity (ACP)** model is active, an **`ACP`** pill appears above the composer in OpenCode Desktop (and cross-client slash commands work across OpenCode Desktop, OpenCode TUI, and OpenChamber):
+- **Zero credential scraping or spoofing:** Never reads OAuth storage, alters `agy` headers, or replays private HTTP endpoints.
+- **Zero system-prompt injection:** Clears `input.system = []` and never injects tool schemas or `appendSystemPrompt`. Cross-model and mode switches start a fresh ACP session with a plain-text-only handoff (`[Historical user]` / `[Historical assistant]`, 16k cap — never replaying tool calls or reasoning).
+- **Official `authenticate()`:** Uses `oauth-personal` by default (scrubbing ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` from the child env), auto-selects `gemini-api-key` when `GEMINI_API_KEY` is set, and supports `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal|oauth-business|gemini-api-key|agent-platform` (`agent-platform` uses `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` + ADC).
 
-- **Approval mode (bidirectionally synced via `current_mode_update`):**
-  - `Turbo` — Launches `agy acp` with `--dangerously-skip-permissions` and keeps `agy` out of `auto` mode so the terminal sandbox is not auto-enabled.
-  - `Auto` — Approves edits and shell commands automatically.
-  - `Accept edits` — Approves file edits; prompts before shell commands.
-  - `Ask` — Prompts before file edits and shell commands.
-  - `Plan` — Creates a plan before executing changes.
-- **Tool bridge & Direct MCP passthrough:**
-  - `+ Code Mode` *(default)* — Attaches the single `oc` Code Mode MCP server *(reconnects automatically with conversation preserved; no tool schemas injected; duplicates of native `agy` tools like `read`/`edit`/`bash`/`webfetch`/`websearch`/`todowrite` and directly passed-through MCP servers are automatically excluded from `oc` so tools are never double-injected)*.
-  - `Pure ACP` — Zero bridged Code Mode or OpenCode MCP tools (`mcpServers: []` unless direct passthrough is enabled); any custom non-MCP tools injected by OpenCode plugins or hosts such as OpenChamber still relay cleanly when present.
-  - **Direct MCP passthrough & deduplication (`off` / `manual` / `dedup` / `all`):** Control how OpenCode MCP servers (`local` stdio or `remote` HTTP) attach directly to `agy acp` via `/agy-mcp`, the Desktop popover, or config (`ANTIGRAVITY_ACP_MCP_MODE` / `mcpPassthroughMode`):
-    - `manual` *(default)* — Only explicitly selected servers attach directly (and are excluded from the `oc` relay to prevent double-injection); duplicates already active in `agy` are flagged with an `in agy` badge.
-    - `dedup` — Automatically attaches all enabled OpenCode MCPs **except** those matching an active `agy` MCP server (discovered live across global/workspace/enabled-plugin `mcp_config.json` files and matched by normalized name, remote URL including cross-transport `mcp-remote <url>`, or stdio command/args). When Code Mode is enabled, `dedup` also filters both duplicate `agy` `<server>_*` tools and directly attached `<server>_*` tools out of the `oc` relay while keeping `execute`/`search`/`subagent`/`question` intact.
-    - `all` — Attaches all enabled OpenCode MCP servers directly regardless of `agy` duplicates (excluding them from the `oc` relay to prevent double-injection).
-    - `off` — Attaches zero direct OpenCode MCP servers.
-    *(Note: `agy acp` shares a ~20k-token eager schema budget across direct MCPs, so prefer `dedup` or `manual` to avoid hitting the cap.)*
-- **Quota display (zero turns, zero tokens):**
-  - The Desktop `ACP` popover includes a compact **Quota** section showing your plan tier (when reported by `agy acp`), per-pool 5h & weekly remaining bars, reset countdowns, low-quota highlights (`<= 20%`), and a manual **Refresh** button. Quota is fetched lazily only when you open the popover or run `/agy-usage` (no background polling), backed by `agy -p "/usage" --output-format json` with single-flight deduplication and a 90s cache.
-- **Actions & Slash commands:**
-  - `/agy-usage [refresh | force]` — Display Antigravity subscription quota (plan tier, model pools, 5h & weekly remaining %, visual bars, and reset times) without consuming LLM tokens; pass `refresh` or `force` to bypass the 90s cache (Desktop, TUI, OpenChamber).
-  - `/agy-mode [turbo|auto|accept-edits|ask|plan]` — Show or switch approval mode (Desktop, TUI, OpenChamber).
-  - `/agy-codemode [on|off]` — Show or toggle `+ Code Mode` vs `Pure ACP` (Desktop, TUI, OpenChamber).
-  - `/agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]` — Inspect or configure direct OpenCode MCP passthrough and deduplication (Desktop, TUI, OpenChamber).
-  - `/agy-reset` — Disposes and resets the active Antigravity ACP session for the current session (Desktop).
-  - `/agy-reload` — Forces live model & reasoning-effort discovery from `agy acp` and reloads providers (Desktop).
+> Requests run against your real Antigravity account and quota. You are responsible for complying with the [Antigravity Terms](https://antigravity.google/terms) ([FAQ](https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login), [ACP Auth Docs](https://antigravity.google/docs/ide/extensions/acp#authentication), [Community Clarification](https://discuss.ai.google.dev/t/tos-clarification-is-opencode-antigravity-acp-official-agy-acp-in-opencode-permitted-under-the-antigravity-terms-of-service/202970/2)).
 
----
+## Core Capabilities
 
-## Native tool names
+### Pure ACP vs Code Mode
 
-Known `agy` tool calls show as native OpenCode cards by default. Only the displayed names and inputs change: `agy` still executes the tools and handles permissions. Unknown names with no recognized kind fall back to `acp_<name>` with raw inputs. Set `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` to use legacy names and raw inputs for all native calls.
+Toggle between **+ Code Mode** and **Pure ACP** via `/agy-codemode` or the Desktop popover (switching reconnects seamlessly with plain-text conversation handoff):
 
-| `agy` tool names | Fallback ACP kind | OpenCode name | Example fields |
-| :--- | :--- | :--- | :--- |
-| `run_command`, `execute` | `execute` | `bash` | `CommandLine` → `command`, `toolSummary` → `description` |
-| `read_file`, `view_file` | `read` | `read` | `Path` → `filePath` |
-| `write_to_file` | `edit` with `CodeContent` or `content` | `write` | `TargetFile` → `filePath`, `CodeContent` → `content` |
-| `edit_file`, `replace_file_content`, `multi_replace_file_content` | `edit` | `edit` | `Path` → `filePath`, `Target` → `oldString`, `Replacement` → `newString` |
-| `grep_search`, `search` | `search` | `grep` | `Query` → `pattern`, `SearchPath` → `path` |
-| `find_by_name` | — | `glob` | `Pattern` → `pattern`, `SearchDirectory` → `path` |
-| `list_dir` | — | `list` | `DirectoryPath` → `path` |
-| `read_url_content`, `search_web` | `fetch` | `webfetch` | `Url` → `url` |
+- **+ Code Mode *(default)*:** Attaches only the single `oc` Code Mode MCP server (`execute`, `search`, `subagent`, etc.) with zero prompt/schema injection. Automatically shadows overlapping OpenCode built-ins (`read`, `write`, `edit`, `multiedit`, `apply_patch`, `bash`, `shell`, `grep`, `glob`, `ls`, `list`, `webfetch`, `websearch`, `todowrite`, `todoread`, `codesearch`, `question`) and directly attached MCP servers so tools are never double-injected.
+- **Pure ACP *(opt-out)*:** Zero bridged Code Mode or OpenCode MCP tools (`mcpServers: []` unless direct passthrough is enabled). Custom non-MCP tools injected by OpenCode plugins or hosts (such as OpenChamber) still relay cleanly (shown as `Pure ACP (+N)` in Desktop) while overlapping OpenCode built-ins remain shadowed.
+- **Approval Modes (`/agy-mode`):** Bidirectionally synced via `current_mode_update` — `Turbo` (`--dangerously-skip-permissions`, bypasses `Auto`'s terminal sandbox), `Auto` *(default)*, `Accept edits`, `Ask`, and `Plan`.
 
-Names take precedence over fallback kinds. Multi-edit cards map the first replacement chunk. If any required field is missing, the call falls back to `acp_<name>` with the raw input unchanged. Execution is unchanged.
+### MCP Passthrough & Deduplication
 
-### Add support for another agy tool
+Control how OpenCode MCP servers (`local` stdio / `remote` HTTP) attach directly to `agy acp` via `/agy-mcp`, the Desktop popover, or `ANTIGRAVITY_ACP_MCP_MODE` / `mcpPassthroughMode`:
 
-1. Add one row to `toolMappings` in [`src/native-tool-map.ts`](src/native-tool-map.ts): list the `agy` name(s), the OpenCode `toolName`, and aliases for each display field. Add a fallback `kind` only if it reliably identifies that shape.
-2. Add one case to `examples` in [`test/native-tool-map.test.ts`](test/native-tool-map.test.ts) with a representative, sanitized input and the expected display fields. Run `bun test test/native-tool-map.test.ts`.
+| Mode | Behavior |
+| :--- | :--- |
+| `off` | Attaches zero OpenCode MCP servers directly to `agy acp`. |
+| `manual` *(default)* | Attaches only selected servers (excluded from the `oc` relay to prevent double-injection) and marks servers already active in `agy` with an `in agy` badge. |
+| `dedup` | Ideal for **CC Switch** and shared MCP setups. Discovers active `agy` global, workspace (`.agents`/`.agent`/`_agents`/`_agent`), and enabled-plugin MCP configs with tiered matching (normalized name → remote URL incl. cross-transport `mcp-remote <url>` → canonical stdio command/args). Auto-attaches non-duplicate OpenCode MCPs, skips duplicates, keeps `ctx.mcp` read-only, and filters duplicate `agy` and direct `<server>_*` tools out of the `oc` relay. |
+| `all` | Attaches all enabled OpenCode MCP servers directly regardless of `agy` duplicates (excluding them from the `oc` relay). |
 
-## Optional preamble
+> `agy acp` shares a ~20k-token eager schema budget across direct MCPs — prefer `dedup` or `manual` to avoid dropped tools.
 
-The zero-system-injection default is unchanged. To opt in, create `~/.config/opencode/antigravity-acp-preamble.md` under your home directory or point `ANTIGRAVITY_ACP_PREAMBLE_FILE` to another file. No preamble is sent unless the selected file exists, is readable, and renders to nonblank text. An override does not fall back to the default file. `ANTIGRAVITY_ACP_PREAMBLE=off` disables both paths.
+### Mid-Turn `steer` Support
 
-The preamble is a separate text block at the start of the first prompt to a new ACP session, before any handoff history and the latest user message. It is not resent on follow-ups. The delivered marker is persisted per session, so a plugin reload neither skips a warmed session's first preamble nor repeats an already-delivered one. The bridge substitutes `{{SESSION_ID}}` (the OpenCode session ID) and `{{DIRECTORY}}` (the session's working directory). It omits lines matching internal OpenCode control signatures, ignores files larger than 64 KiB, and caps the rendered text at 4,000 characters.
+Enabled by default (`ANTIGRAVITY_ACP_STEER=0` or `options.steer: false` to disable). Sending a steered follow-up while Antigravity is busy waits for any in-flight native or relayed tool call to finish before issuing `session/cancel`, then continues seamlessly on the same live `acpSessionId` with completed tool context intact. A second steer triggers an immediate-cancel safety hatch, and trailing steer messages at Code Mode / `ask_question` boundaries deliver cleanly without mutating tool output.
 
-The rendered text goes to the model, including any substituted values. Include only information you intend to share. See the [generic example](https://github.com/system1970/opencode-antigravity-acp/blob/main/examples/antigravity-acp-preamble.example.md).
+### Quota Display (`/agy-usage`)
 
-## Debugging tool shapes
+Inspect live subscription limits at **0 turns and 0 tokens** via `agy -p "/usage" --output-format json --print-timeout 15s` (single-flight deduplicated, 90s cache, zero background polling):
 
-Set `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` to log native tool shapes as JSON Lines. The bridge attempts one write per exact `agy` name/kind pair per plugin process and prints one warning to stderr when logging is enabled. Logged values are redacted (home directory path → `~`, email addresses → `<email>`, and token-like strings → `<redacted>`) before individual strings are truncated to 300 characters. Logging is off unless explicitly enabled; the output path alone does not enable it.
+- Run `/agy-usage` (or `/agy-usage refresh`) in OpenCode Desktop, TUI, or OpenChamber.
+- Open the Desktop **`ACP`** popover for lazy-loaded 5h & weekly remaining bars, reset countdowns, low-quota highlights (`<= 20%` warning, `<= 10%` critical), and your plan tier (from ACP metadata).
 
-**Privacy:** Redaction is best-effort and the log can still contain command and file snippets. Keep it private and review it before sharing any excerpt. The bridge skips files it cannot open safely.
+### Desktop GUI, Native Tools & Safety
 
-### Plugin options & environment variables
+- **`ACP` pill & popover:** Pre-warms `agy acp` on model selection (`Standby` → `Starting...` → `Connected`), exposing approval/ACP/MCP controls, lazy quota bars, and model reload via OpenCode v2's `gui-experimental` API without affecting other providers.
+- **Dynamic models & thinking variants:** Discovers live models and per-model reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) from `agy acp` (6h cache; `/agy-reload` forces refresh).
+- **Native tool cards & prompts:** Maps known `agy` tools (`run_command`, `read_file`, `write_to_file`, `edit_file`, `grep_search`, `find_by_name`, `list_dir`, `read_url_content`, `search_web`, etc.) to native OpenCode cards (`bash`, `read`, `write`, `edit`, `grep`, `glob`, `list`, `webfetch`; disable with `ANTIGRAVITY_ACP_NATIVE_TOOLS=off`). Bridges `ask_question` and approvals to OpenCode's native UI.
+- **Lifecycle & usage:** Tracks live token/context usage, runs auto-titling and outer compaction locally without burning ACP turns, auto-adds OpenCode worktrees via `--add-dir`, starts clean handoffs on forked sessions, and tears down child processes on session delete/reload.
+- **Per-pool circuit breaker:** Halts on attempt #1 for `429`/`RESOURCE_EXHAUSTED`/`403`/`PERMISSION_DENIED`, suppresses OpenCode retry loops, and trips a persisted 60s cooldown per quota pool (`claude-gpt`, `gemini`, `other`) — or `global` on `403`/`PERMISSION_DENIED` — keeping unaffected pools usable immediately.
+- **Optional preamble & tool diagnostics:** Put a first-prompt note in `~/.config/opencode/antigravity-acp-preamble.md` (substitutes `{{SESSION_ID}}` and `{{DIRECTORY}}`, delivered once per session across reloads; see [example](./examples/antigravity-acp-preamble.example.md)). Set `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` for redacted JSONL tool-shape logging.
 
-Most runtime options can be configured either via OpenCode plugin `options` in `opencode.json` (`turbo`, `sandbox`, `steer`, `extraDirs`, `mcpPassthroughMode`, `passthroughMcpServers`, `defaultMode`) or via environment variables (environment variables take precedence when set).
+## Slash Commands
 
-| Variable | Plugin option | Behavior |
+| Command | Clients | Description |
 | :--- | :--- | :--- |
-| `ANTIGRAVITY_ACP_TURBO` | `turbo` | Off by default; `1`/`true` starts sessions in `Turbo` mode (`--dangerously-skip-permissions`, avoids `auto` sandbox). |
-| `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | Off by default; `1`/`true` passes `--sandbox` to `agy acp`. |
-| `ANTIGRAVITY_ACP_STEER` | `steer` | On by default; `0`/`false`/`off` disables mid-turn `steer` cancellation (queued messages wait for turn completion). |
-| `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` | Additional workspace directories passed via `--add-dir` (`PATH`-delimited env var or string array; OpenCode worktrees are also included automatically). |
-| `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` / `mcpMode` | Direct MCP passthrough mode: `manual` *(default)*, `dedup` *(aliases: `non-duplicate`, `unique`, `auto`)*, `all` (`*`), or `off` (`none`). |
-| `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` | Default allowlist of OpenCode MCP server names for `manual` mode (comma-separated env var or string array; also accepts single-token mode shorthands like `dedup` or `*`; toggleable at runtime via `/agy-mcp` or the Desktop popover). |
-| `ANTIGRAVITY_ACP_NATIVE_TOOLS` | — | On by default; `off` restores `acp_<name>` and raw inputs. |
-| `ANTIGRAVITY_ACP_PREAMBLE` | — | `off` disables the preamble, even if a file is configured. Otherwise a populated file is required. |
-| `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | Overrides `~/.config/opencode/antigravity-acp-preamble.md`. |
-| `ANTIGRAVITY_ACP_DEBUG_TOOLS` | — | Only `1` enables logging. |
-| `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | — | Overrides `antigravity-acp-toolcalls.jsonl` in the OS temporary directory. |
+| `/agy-mode [turbo\|auto\|accept-edits\|ask\|plan]` | Desktop, TUI, OpenChamber | Show or switch the ACP approval mode. |
+| `/agy-codemode [on\|off]` | Desktop, TUI, OpenChamber | Show or toggle `+ Code Mode` vs `Pure ACP`. |
+| `/agy-mcp [list \| mode <off\|manual\|dedup\|all> \| off \| manual \| dedup \| all \| on <name> \| off <name> \| toggle <name> \| clear]` | Desktop, TUI, OpenChamber | Inspect or configure direct MCP passthrough and deduplication. |
+| `/agy-usage [refresh\|force]` | Desktop, TUI, OpenChamber | Display 5h & weekly quota bars and reset times (0 tokens); `refresh`/`force` bypasses the 90s cache. |
+| `/agy-reload` | Desktop | Force live model & reasoning-effort discovery and reload providers. |
+| `/agy-reset` | Desktop | Dispose and reset the active Antigravity ACP session for the current thread. |
+
+## Configuration
+
+Set via OpenCode plugin `options` in `opencode.json` or environment variables (**env vars take precedence**):
+
+| Environment Variable | `opencode.json` Option | Default | Behavior |
+| :--- | :--- | :--- | :--- |
+| `ANTIGRAVITY_ACP_TURBO` *(alias: `ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS`)* | `turbo` *(alias: `dangerouslySkipPermissions`)* | `false` | `1`/`true` starts in `Turbo` mode (`--dangerously-skip-permissions`, bypasses `Auto` sandbox). |
+| `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | `false` | `1`/`true` passes `--sandbox` to `agy acp`. |
+| `ANTIGRAVITY_ACP_STEER` | `steer` *(alias: `steerEnabled`)* | `true` | `0`/`false`/`off` disables mid-turn `steer` cancellation (queued prompts wait for turn end). |
+| `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *(alias: `addDirs`)* | `[]` | Extra `--add-dir` paths (`PATH`-delimited env var or array; OpenCode worktrees auto-included). |
+| `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *(alias: `mcpMode`)* | `"manual"` | Direct MCP mode: `off` (`none`), `manual`, `dedup` (`unique`, `auto`), or `all` (`*`). |
+| `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` *(alias: `mcpServers`)* | `[]` | Allowlist for `manual` mode (comma-separated or array; accepts single-token shorthands `dedup`, `*`/`all`, `off`). |
+| — | `defaultMode` | `"auto"` | Initial approval mode (`turbo`, `auto`, `accept-edits`, `ask`/`default`, `plan`); `"turbo"` when `turbo` is true. |
+| `AGY_BIN` | — | auto | Explicit path to the `agy` binary. |
+| `ANTIGRAVITY_ACP_AUTH_METHOD` | — | auto | Force auth method (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`). |
+| `ANTIGRAVITY_ACP_NATIVE_TOOLS` | — | on | `off` restores legacy `acp_<name>` tool names and raw inputs. |
+| `ANTIGRAVITY_ACP_PREAMBLE` | — | on (if file exists) | `off` disables the optional preamble. |
+| `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | `~/.config/opencode/antigravity-acp-preamble.md` | Custom preamble path (64 KiB file limit, 4,000-char rendered cap). |
+| `ANTIGRAVITY_ACP_DEBUG_TOOLS` | — | off | `1` enables redacted JSONL native tool-shape logging. |
+| `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | — | `<tmpdir>/antigravity-acp-toolcalls.jsonl` | Custom output path for tool-shape debug logs. |
+
+## Troubleshooting
+
+- **`agy` not found:** Confirm `agy --version` works in your shell, or export `AGY_BIN=/path/to/agy`.
+- **Auth or `/agy-usage` errors:** Run `agy` once to sign in, then retry `/agy-usage refresh`. If `GEMINI_API_KEY` is exported alongside a personal login, set `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal`.
+- **60s cooldown active:** Quota errors cool down only that model's pool (`claude-gpt`, `gemini`, or `other`) — switch to another pool to continue immediately, or wait 60s.
+- **Duplicate or missing MCP tools:** Use `/agy-mcp dedup` (especially with CC Switch) to skip servers already active in `agy` and stay within the ~20k-token eager schema budget.
+- **Stale models or wedged session:** Run `/agy-reload` to refresh models, or `/agy-reset` to restart the current ACP session.
 
 ## Development
 
@@ -205,11 +128,10 @@ bun test
 bun run build
 ```
 
-## Contributing & Security
+To map another `agy` tool to a native OpenCode card, add an entry to `toolMappings` in [`src/native-tool-map.ts`](./src/native-tool-map.ts) and a matching test in [`test/native-tool-map.test.ts`](./test/native-tool-map.test.ts).
 
-- See [CONTRIBUTING.md](./CONTRIBUTING.md) for development workflow and safety invariants.
-- See [SECURITY.md](./SECURITY.md) for the security model and reporting guidelines.
+## Contributing, Security & License
 
-## License
-
-[MIT](./LICENSE) © system1970
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — development workflow and safety invariants
+- [SECURITY.md](./SECURITY.md) — security model and vulnerability reporting
+- [MIT License](./LICENSE) © system1970
