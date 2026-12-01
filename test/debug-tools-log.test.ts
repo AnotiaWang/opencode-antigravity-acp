@@ -2,13 +2,14 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
-import { logNativeTool, redactDebugValue } from "../src/debug-tools-log.js"
+import { logNativeTool, redactDebugValue, resetDebugToolsLogState } from "../src/debug-tools-log.js"
 
 let prevDebug: string | undefined
 let prevDebugFile: string | undefined
 let tempDir: string | undefined
 
 beforeEach(() => {
+  resetDebugToolsLogState()
   prevDebug = process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS
   prevDebugFile = process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE
   delete process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS
