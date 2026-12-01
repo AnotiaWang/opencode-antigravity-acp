@@ -1833,19 +1833,22 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
     }
   })
 
-  test("enriches execute, search, and mcp-relay initialize instructions with Code Mode and cross-session discovery hints", async () => {
+  test("enriches execute/subagent with generic relay wording, supports fallback namespace summary, and marks alwaysLoad on execute/subagent", async () => {
     const executeDesc = enrichMcpToolDescription("execute", "Run JS")
-    const searchDesc = enrichMcpToolDescription("search", "Search tools")
-    for (const desc of [executeDesc, searchDesc]) {
-      expect(desc).toContain("codemode: true")
-      expect(desc).toContain("openchamber")
-      expect(desc).toContain("session.list")
-      expect(desc).toContain("session.messages")
-      expect(desc).toContain('search({ query: "openchamber" })')
-      expect(desc).toContain("opencode session list --format json")
-      expect(desc).toContain("opencode session export <id>")
-      expect(desc).toContain("conversations")
-    }
+    expect(executeDesc).toContain("tools.<namespace>.<tool>")
+    expect(executeDesc).toContain("search({ query })")
+    expect(executeDesc).not.toContain("openchamber")
+    expect(executeDesc).not.toContain("conversations")
+
+    const executeWithFallback = enrichMcpToolDescription("execute", "Run JS", {
+      codeModeFallbackSummary: "Available Code Mode namespaces: figma (50), openchamber (1), opencode (6)",
+    })
+    expect(executeWithFallback).toContain(
+      "Available Code Mode namespaces: figma (50), openchamber (1), opencode (6)",
+    )
+
+    // `search` is not a top-level OpenCode v2 tool (it lives inside `execute`), so no special enrichment.
+    expect(enrichMcpToolDescription("search", "Search tools")).toBe("Search tools")
     expect(enrichMcpToolDescription("custom_tool", "Raw desc")).toBe("Raw desc")
 
     const { ctx } = makeMockCtx()
@@ -1862,8 +1865,8 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         agent: "build",
         tools: {
           execute: { description: "Run JS", input: { type: "object" } },
-          search: { description: "Search tools", input: { type: "object" } },
           subagent: { description: "Spawn subagent", input: { type: "object" } },
+          custom_tool: { description: "Custom workspace tool", input: { type: "object" } },
         },
       })
       await bridge.mcpRelay.start()
@@ -1881,11 +1884,11 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       })
       const initJson = (await initResp.json()) as any
       const instructions = String(initJson.result?.instructions ?? "")
-      expect(instructions).toContain("codemode: true")
-      expect(instructions).toContain("OpenChamber")
-      expect(instructions).toContain("`search`/`execute`")
-      expect(instructions).toContain("opencode session list")
-      expect(instructions).toContain("conversations")
+      expect(instructions).toContain("`execute`")
+      expect(instructions).toContain("`subagent`")
+      expect(instructions).toContain("`search(...)`")
+      expect(instructions).not.toContain("OpenChamber")
+      expect(instructions).not.toContain("conversations")
 
       const listResp = await fetch(url, {
         method: "POST",
@@ -1893,11 +1896,13 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
       })
       const listJson = (await listResp.json()) as any
-      const byName = new Map<string, string>(
-        (listJson.result?.tools ?? []).map((t: any) => [t.name, String(t.description ?? "")]),
+      const byName = new Map<string, any>(
+        (listJson.result?.tools ?? []).map((t: any) => [t.name, t]),
       )
-      expect(byName.get("execute")).toBe(executeDesc)
-      expect(byName.get("search")).toBe(searchDesc)
+      expect(byName.get("execute")?.description).toBe(executeDesc)
+      expect(byName.get("execute")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(byName.get("subagent")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(byName.get("custom_tool")?._meta).toBeUndefined()
     } finally {
       await bridge.disposeAll()
     }

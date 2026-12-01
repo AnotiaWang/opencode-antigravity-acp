@@ -29,6 +29,8 @@ export interface McpHttpProxyTarget {
   readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
 }
 
+const ALWAYS_LOAD_RELAY_TOOLS = new Set(["execute", "subagent"])
+
 const SCHEMA_MAP_KEYS = new Set([
   "properties",
   "patternProperties",
@@ -709,13 +711,16 @@ export class McpRelayServer {
             version: "0.2.2",
           },
           instructions:
-            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` for hidden MCP/workspace namespaces), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`). Hidden `codemode: true` MCPs, OpenChamber host tools (sessions, memory, knowledge, web, notify), and cross-session OpenCode/OpenChamber history are discovered via `search`/`execute` or `opencode session list` / `opencode session export <id>` — not Antigravity's built-in `conversations` skill.",
+            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` inside `execute` to discover available Code Mode tools), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`).",
         }
       } else if (method === "tools/list") {
         const tools = this.handlers.getTools(sessionID).map((t) => ({
           name: t.name,
           description: stripUnsafeInternalLines(t.description || "") || `Tool: ${t.name}`,
           inputSchema: normalizeMcpInputSchema(t.inputSchema),
+          ...(ALWAYS_LOAD_RELAY_TOOLS.has(t.name)
+            ? { _meta: { "antigravity/alwaysLoad": true } }
+            : {}),
         }))
         result = { tools }
       } else if (method === "tools/call") {

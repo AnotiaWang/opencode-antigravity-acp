@@ -538,6 +538,23 @@ export function extractAcpPlanTier(response: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null
 }
 
+/**
+ * Returns true when `agentCapabilities` advertises first-class Antigravity
+ * `_meta.antigravity.systemPrompt.append: true` support on `session/new` and
+ * `session/resume`.
+ */
+export function supportsAcpSystemPromptAppend(
+  capabilities: AcpAgentCapabilities | undefined,
+): boolean {
+  const meta = capabilities?._meta
+  if (!meta || typeof meta !== "object") return false
+  const agy = (meta as { readonly antigravity?: unknown }).antigravity
+  if (!agy || typeof agy !== "object") return false
+  const systemPrompt = (agy as { readonly systemPrompt?: unknown }).systemPrompt
+  if (!systemPrompt || typeof systemPrompt !== "object") return false
+  return (systemPrompt as { readonly append?: unknown }).append === true
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -644,6 +661,10 @@ export class AcpProcess {
 
   get agentCapabilities(): AcpAgentCapabilities | undefined {
     return this._agentCapabilities
+  }
+
+  supportsSystemPromptAppend(): boolean {
+    return supportsAcpSystemPromptAppend(this._agentCapabilities)
   }
 
   private capturePlanTier(response: unknown): void {
@@ -939,10 +960,21 @@ export class AcpProcess {
   newSession(params: {
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServer[]
+    readonly systemPromptAppend?: string
   }): Promise<any> {
     const payload: any = {
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
+    }
+    const append = params.systemPromptAppend?.trim()
+    if (append && this.supportsSystemPromptAppend()) {
+      payload._meta = {
+        antigravity: {
+          systemPrompt: {
+            append,
+          },
+        },
+      }
     }
     return this.request("session/new", payload, 30_000).then((res) => {
       this.capturePlanTier(res)
@@ -954,11 +986,22 @@ export class AcpProcess {
     readonly sessionId: string
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServer[]
+    readonly systemPromptAppend?: string
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
+    }
+    const append = params.systemPromptAppend?.trim()
+    if (append && this.supportsSystemPromptAppend()) {
+      payload._meta = {
+        antigravity: {
+          systemPrompt: {
+            append,
+          },
+        },
+      }
     }
     return this.request("session/resume", payload, 20_000).then((res) => {
       this.capturePlanTier(res)

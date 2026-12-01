@@ -15,6 +15,7 @@ import {
   discoverAcpModels,
   extractAcpPlanTier,
   resolveAcpModelTarget,
+  supportsAcpSystemPromptAppend,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -31,6 +32,7 @@ import {
   type AgyMcpDuplicateMatch,
   type AgyMcpServerDescriptor,
 } from "./agy-mcp-discovery.js"
+import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
 import {
   normalizeExtraDirs,
   parseAcpMode,
@@ -132,6 +134,9 @@ export interface SessionContextSnapshot {
   readonly agent: string
   readonly toolSignature: string
   readonly dedupFilterSignature: string
+  readonly rawCodeModeCatalog?: string
+  readonly effectiveCodeModeCatalog?: string
+  readonly codeModeFallbackSummary?: string
   readonly tools: Record<string, { readonly description: string; readonly input: any }>
   readonly mcpSafeToOriginal: Map<string, string>
   readonly mcpDescriptors: McpToolDescriptor[]
@@ -257,6 +262,8 @@ interface BridgeSession {
    * session instead of reusing a stale 0-tool id.
    */
   acpToolsSignature?: string
+  /** Cached `supportsSystemPromptAppend()` capability of the active/starting `agy` proc. */
+  systemPromptAppendSupported?: boolean
 }
 
 interface WarmSpare {
@@ -438,16 +445,20 @@ function sanitizeMcpToolName(name: string, used: Set<string>): string {
   return candidate
 }
 
-export function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
+export function enrichMcpToolDescription(
+  toolName: string,
+  rawDescription: string,
+  options?: { readonly codeModeFallbackSummary?: string },
+): string {
   const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
   if (toolName === "subagent") {
     return `${base}\n\nOpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
   }
   if (toolName === "execute") {
-    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` to discover hidden \`codemode: true\` MCPs and OpenCode/OpenChamber host tools (e.g. OpenChamber's \`openchamber\` \`session.list\`/\`session.messages\`, memory, knowledge, web, notify), whose catalog is omitted from the system prompt. For cross-session OpenCode/OpenChamber history (not Antigravity's built-in \`conversations\` skill), call \`search({ query: "openchamber" })\` / \`execute\` or run \`opencode session list --format json\` and \`opencode session export <id>\`.`
-  }
-  if (toolName === "search") {
-    return `${base}\n\nDiscover hidden \`codemode: true\` MCPs and OpenCode/OpenChamber host tools (e.g. OpenChamber's \`openchamber\` \`session.list\`/\`session.messages\`, memory, knowledge, web, notify) whose catalog is omitted from the system prompt, then invoke them via \`execute\`. For cross-session OpenCode/OpenChamber history (not Antigravity's built-in \`conversations\` skill), call \`search({ query: "openchamber" })\` or run \`opencode session list --format json\` and \`opencode session export <id>\`.`
+    const suffix = options?.codeModeFallbackSummary
+      ? `\n\n${options.codeModeFallbackSummary}`
+      : ""
+    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` inside \`execute\` to discover and invoke Code Mode tools.${suffix}`
   }
   return base
 }
@@ -466,6 +477,7 @@ function buildDescriptors(
   includeNativeShadowed: boolean,
   excludedMcpPrefixes?: ReadonlySet<string>,
   excludeCodeModeOnly = false,
+  codeModeFallbackSummary?: string,
 ): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
   const used = new Set<string>()
   const mcpSafeToOriginal = new Map<string, string>()
@@ -480,7 +492,11 @@ function buildDescriptors(
     mcpSafeToOriginal.set(safeName, toolName)
     mcpDescriptors.push({
       name: safeName,
-      description: enrichMcpToolDescription(toolName, info.description || ""),
+      description: enrichMcpToolDescription(
+        toolName,
+        info.description || "",
+        codeModeFallbackSummary ? { codeModeFallbackSummary } : undefined,
+      ),
       inputSchema: info.input,
     })
   }
@@ -861,12 +877,40 @@ export class SessionBridgeManager {
     return s
   }
 
+  private computeEffectiveCodeModeCatalog(
+    codeModeEnabled: boolean,
+    rawCodeModeCatalog: string | undefined,
+    excludedNamespaces: ReadonlySet<string>,
+  ): string | undefined {
+    if (!codeModeEnabled || !rawCodeModeCatalog) return undefined
+    const filtered = filterCodeModeCatalog(rawCodeModeCatalog, {
+      excludedNamespaces,
+      stripSessionMove: true,
+    })
+    return filtered || undefined
+  }
+
+  private procSupportsSystemPromptAppend(proc: AcpProcess | undefined): boolean {
+    if (!proc) return false
+    if (typeof (proc as any).supportsSystemPromptAppend === "function") {
+      return Boolean((proc as any).supportsSystemPromptAppend())
+    }
+    return supportsAcpSystemPromptAppend((proc as any).agentCapabilities)
+  }
+
+  private systemPromptAppendForSession(s: BridgeSession, proc: AcpProcess): string | undefined {
+    if (!s.codeModeEnabled) return undefined
+    if (!this.procSupportsSystemPromptAppend(proc)) return undefined
+    return s.contextSnapshot?.effectiveCodeModeCatalog || undefined
+  }
+
   updateContextSnapshot(
     sessionID: string,
     input: {
       readonly systemText: string
       readonly agent: string
       readonly tools: Record<string, { readonly description: string; readonly input: any }>
+      readonly codeModeCatalog?: string
     },
   ): void {
     const s = this.getOrCreateSession(sessionID)
@@ -886,32 +930,49 @@ export class SessionBridgeManager {
       .sort()
       .join("\0")
     const resolved = this.resolveEffectivePassthroughMcps(s.cwd)
-    const { prefixes: excludedMcpPrefixes, signature } = this.buildExcludedMcpPrefixes(
+    const { serverNames, prefixes: excludedMcpPrefixes, signature } = this.buildExcludedMcpPrefixes(
       s.codeModeEnabled,
       resolved,
     )
-    const dedupFilterSignature = `${s.codeModeEnabled ? "code" : "pure"}:${signature}`
+    const rawCodeModeCatalog =
+      s.codeModeEnabled && input.codeModeCatalog?.trim() ? input.codeModeCatalog.trim() : undefined
+    const useFallbackSummary = s.systemPromptAppendSupported === false
+    const dedupFilterSignature = `${s.codeModeEnabled ? "code" : "pure"}:${signature}:${useFallbackSummary ? "fb" : "sp"}`
     const prev = s.contextSnapshot
     if (
       prev &&
       prev.systemText === input.systemText &&
       prev.agent === input.agent &&
       prev.toolSignature === toolSignature &&
-      prev.dedupFilterSignature === dedupFilterSignature
+      prev.dedupFilterSignature === dedupFilterSignature &&
+      prev.rawCodeModeCatalog === rawCodeModeCatalog
     ) {
       return
     }
+    const effectiveCodeModeCatalog = this.computeEffectiveCodeModeCatalog(
+      s.codeModeEnabled,
+      rawCodeModeCatalog,
+      serverNames,
+    )
+    const codeModeFallbackSummary =
+      useFallbackSummary && effectiveCodeModeCatalog
+        ? summarizeCodeModeNamespaces(effectiveCodeModeCatalog)
+        : undefined
     const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(
       input.tools,
       false,
       excludedMcpPrefixes,
       !s.codeModeEnabled,
+      codeModeFallbackSummary,
     )
     s.contextSnapshot = {
       systemText: input.systemText,
       agent: input.agent,
       toolSignature,
       dedupFilterSignature,
+      ...(rawCodeModeCatalog ? { rawCodeModeCatalog } : {}),
+      ...(effectiveCodeModeCatalog ? { effectiveCodeModeCatalog } : {}),
+      ...(codeModeFallbackSummary ? { codeModeFallbackSummary } : {}),
       tools: input.tools,
       mcpDescriptors,
       mcpSafeToOriginal,
@@ -994,6 +1055,7 @@ export class SessionBridgeManager {
     codeModeEnabled: boolean,
     resolved: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
   ): {
+    readonly serverNames: ReadonlySet<string>
     readonly prefixes: Set<string>
     readonly signature: string
   } {
@@ -1035,7 +1097,7 @@ export class SessionBridgeManager {
         prefixes.add(`${sanitizedUnderscore}_`)
       }
     }
-    return { prefixes, signature: [...prefixes].sort().join("\0") }
+    return { serverNames, prefixes, signature: [...prefixes].sort().join("\0") }
   }
 
   private shouldMountOcRelay(s: BridgeSession): boolean {
@@ -1170,21 +1232,42 @@ export class SessionBridgeManager {
     const snap = s.contextSnapshot
     if (!snap) return
     const resolved = preResolved ?? this.resolveEffectivePassthroughMcps(s.cwd)
-    const { prefixes, signature } = this.buildExcludedMcpPrefixes(s.codeModeEnabled, resolved)
-    const filterKey = `${s.codeModeEnabled ? "code" : "pure"}:${signature}`
+    const { serverNames, prefixes, signature } = this.buildExcludedMcpPrefixes(
+      s.codeModeEnabled,
+      resolved,
+    )
+    const useFallbackSummary = s.systemPromptAppendSupported === false
+    const filterKey = `${s.codeModeEnabled ? "code" : "pure"}:${signature}:${useFallbackSummary ? "fb" : "sp"}`
     if (snap.dedupFilterSignature === filterKey) return
+    const effectiveCodeModeCatalog = this.computeEffectiveCodeModeCatalog(
+      s.codeModeEnabled,
+      snap.rawCodeModeCatalog,
+      serverNames,
+    )
+    const codeModeFallbackSummary =
+      useFallbackSummary && effectiveCodeModeCatalog
+        ? summarizeCodeModeNamespaces(effectiveCodeModeCatalog)
+        : undefined
     const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(
       snap.tools,
       false,
       prefixes,
       !s.codeModeEnabled,
+      codeModeFallbackSummary,
     )
-    s.contextSnapshot = {
-      ...snap,
+    const nextSnap: SessionContextSnapshot = {
+      systemText: snap.systemText,
+      agent: snap.agent,
+      toolSignature: snap.toolSignature,
       dedupFilterSignature: filterKey,
+      ...(snap.rawCodeModeCatalog ? { rawCodeModeCatalog: snap.rawCodeModeCatalog } : {}),
+      ...(effectiveCodeModeCatalog ? { effectiveCodeModeCatalog } : {}),
+      ...(codeModeFallbackSummary ? { codeModeFallbackSummary } : {}),
+      tools: snap.tools,
       mcpDescriptors,
       mcpSafeToOriginal,
     }
+    s.contextSnapshot = nextSnap
   }
 
   async loadPersistedPassthroughMcps(): Promise<void> {
@@ -1368,9 +1451,11 @@ export class SessionBridgeManager {
     const excludedSig = s.codeModeEnabled
       ? this.buildExcludedMcpPrefixes(true, resolved).signature
       : ""
+    const catalog = s.codeModeEnabled ? (s.contextSnapshot?.effectiveCodeModeCatalog ?? "") : ""
     const passthrough = resolved.activeAcpServers.map((srv) => JSON.stringify(srv)).join("\0")
     const parts = [base, `mcpMode:${resolved.mode}`]
     if (excludedSig) parts.push(`excl:${excludedSig}`)
+    if (catalog) parts.push(`cm:${catalog}`)
     if (passthrough) parts.push(`mcp:${passthrough}`)
     return parts.join("\0")
   }
@@ -1698,6 +1783,7 @@ export class SessionBridgeManager {
         }
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
+        s.systemPromptAppendSupported = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastError = null
@@ -1783,6 +1869,7 @@ export class SessionBridgeManager {
             }
             s.proc = undefined
             s.acpSessionId = undefined
+            s.systemPromptAppendSupported = undefined
             if (s.settlingPrompt === settling) s.settlingPrompt = undefined
           }
         }
@@ -1793,6 +1880,7 @@ export class SessionBridgeManager {
         }
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
+        s.systemPromptAppendSupported = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastError = null
@@ -2284,6 +2372,7 @@ export class SessionBridgeManager {
         ) {
           const proc = s.proc
           const staleId = s.acpSessionId
+          s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
           const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
           this.ensureFreshDescriptors(s, resolvedMcps)
           const mountOc = this.shouldMountOcRelay(s)
@@ -2303,11 +2392,16 @@ export class SessionBridgeManager {
             relayUrl,
             resolvedMcps,
           )
+          const systemPromptAppend = this.systemPromptAppendForSession(s, proc)
           try {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
+            const res = await proc.newSession({
+              cwd: s.cwd,
+              mcpServers,
+              ...(systemPromptAppend ? { systemPromptAppend } : {}),
+            })
             this.capturePlanTier(res)
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
@@ -2457,6 +2551,7 @@ export class SessionBridgeManager {
         // Code Mode by default (or Pure ACP when host/OpenChamber custom tools
         // are present): attaches the single 'oc' MCP relay when needed, plus any
         // direct passthrough MCP servers selected by the active mode.
+        s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
         const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
         this.ensureFreshDescriptors(s, resolvedMcps)
         const mountOc = this.shouldMountOcRelay(s)
@@ -2474,6 +2569,7 @@ export class SessionBridgeManager {
           relayUrl,
           resolvedMcps,
         )
+        const systemPromptAppend = this.systemPromptAppendForSession(s, proc)
 
         const storedId = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
@@ -2485,6 +2581,7 @@ export class SessionBridgeManager {
               sessionId: storedId,
               cwd: s.cwd,
               mcpServers,
+              ...(systemPromptAppend ? { systemPromptAppend } : {}),
             })
             this.capturePlanTier(res)
           } catch {
@@ -2499,6 +2596,7 @@ export class SessionBridgeManager {
           res = await proc.newSession({
             cwd: s.cwd,
             mcpServers,
+            ...(systemPromptAppend ? { systemPromptAppend } : {}),
           })
           this.capturePlanTier(res)
         }
@@ -2572,6 +2670,9 @@ export class SessionBridgeManager {
           s.proc = undefined
           s.acpSessionId = undefined
           s.acpToolsSignature = undefined
+          s.systemPromptAppendSupported = undefined
+        } else if (!s.proc) {
+          s.systemPromptAppendSupported = undefined
         }
         await proc.dispose()
         throw err
@@ -2631,6 +2732,7 @@ export class SessionBridgeManager {
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined
+    s.systemPromptAppendSupported = undefined
     s.lastModelId = undefined
     s.lastModeApplied = undefined
     s.settlingPrompt = undefined

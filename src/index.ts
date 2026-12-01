@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
 import { discoverAcpModels, type AcpDiscoveredModel } from "./acp-client.js"
+import { extractCoreCodeModeCatalog } from "./codemode-catalog.js"
 import {
   parseAcpMode,
   parseMcpPassthroughMode,
@@ -265,19 +266,25 @@ export default Plugin.define({
       )
 
       // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
-      // catalog for the Code Mode MCP relay (default), then always clear outer
-      // system instructions. `input.tools` is preserved in Code Mode so
-      // `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure ACP
-      // opt-out (schemas are never injected either way).
+      // catalog (and ONLY `core/codemode` when Code Mode is active with `execute`)
+      // before clearing outer system instructions. `input.tools` is preserved in
+      // Code Mode so `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure
+      // ACP opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
           stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
             sanitizeForAcpModel(input.messages as any[])
+            const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
+            const codeModeCatalog =
+              codeModeEnabled && "execute" in input.tools
+                ? extractCoreCodeModeCatalog(input.system as readonly unknown[])
+                : undefined
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
               tools: input.tools,
+              ...(codeModeCatalog ? { codeModeCatalog } : {}),
             })
             input.system = []
             // Only clear OpenCode's request tool allowlist in Pure ACP mode;
@@ -286,7 +293,7 @@ export default Plugin.define({
             // (our `doStream` ignores `options.tools` and never injects schemas).
             // Pure ACP still keeps `question` so agy's ask_question can be answered,
             // plus any non-shadowed host/OpenChamber custom tools relayed via `oc`.
-            if (!bridge.getState(input.sessionID).codeModeEnabled) {
+            if (!codeModeEnabled) {
               const allowed: typeof input.tools = {}
               if (input.tools.question) {
                 allowed.question = input.tools.question
