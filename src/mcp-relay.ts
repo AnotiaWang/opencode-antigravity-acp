@@ -709,7 +709,7 @@ export class McpRelayServer {
             version: "0.2.2",
           },
           instructions:
-            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` for hidden MCP/workspace namespaces), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`).",
+            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` for hidden MCP/workspace namespaces), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`). Hidden `codemode: true` MCPs, OpenChamber host tools (sessions, memory, knowledge, web, notify), and cross-session OpenCode/OpenChamber history are discovered via `search`/`execute` or `opencode session list` / `opencode session export <id>` — not Antigravity's built-in `conversations` skill.",
         }
       } else if (method === "tools/list") {
         const tools = this.handlers.getTools(sessionID).map((t) => ({

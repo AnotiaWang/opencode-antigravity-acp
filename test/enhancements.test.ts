@@ -27,7 +27,7 @@ import {
   isNonRetryableAcpError,
 } from "../src/history-sanitizer.js"
 import pluginDef, { formatMcpStatusNotice } from "../src/index.js"
-import { SessionBridgeManager } from "../src/session-bridge.js"
+import { SessionBridgeManager, enrichMcpToolDescription } from "../src/session-bridge.js"
 
 async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
   const reader = stream.getReader()
@@ -1563,6 +1563,76 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
     } finally {
       await bridge.disposeAll()
       await upstream.close()
+    }
+  })
+
+  test("enriches execute, search, and mcp-relay initialize instructions with Code Mode and cross-session discovery hints", async () => {
+    const executeDesc = enrichMcpToolDescription("execute", "Run JS")
+    const searchDesc = enrichMcpToolDescription("search", "Search tools")
+    for (const desc of [executeDesc, searchDesc]) {
+      expect(desc).toContain("codemode: true")
+      expect(desc).toContain("openchamber")
+      expect(desc).toContain("session.list")
+      expect(desc).toContain("session.messages")
+      expect(desc).toContain('search({ query: "openchamber" })')
+      expect(desc).toContain("opencode session list --format json")
+      expect(desc).toContain("opencode session export <id>")
+      expect(desc).toContain("conversations")
+    }
+    expect(enrichMcpToolDescription("custom_tool", "Raw desc")).toBe("Raw desc")
+
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => makeFakeProc(),
+    })
+
+    try {
+      const sid = "ses-codemode-hints"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: {
+          execute: { description: "Run JS", input: { type: "object" } },
+          search: { description: "Search tools", input: { type: "object" } },
+          subagent: { description: "Spawn subagent", input: { type: "object" } },
+        },
+      })
+      await bridge.mcpRelay.start()
+
+      const headers = {
+        "content-type": "application/json",
+        ...Object.fromEntries(bridge.mcpRelay.authHeaders().map((h) => [h.name, h.value])),
+      }
+      const url = bridge.mcpRelay.urlForSession(sid)
+
+      const initResp = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      })
+      const initJson = (await initResp.json()) as any
+      const instructions = String(initJson.result?.instructions ?? "")
+      expect(instructions).toContain("codemode: true")
+      expect(instructions).toContain("OpenChamber")
+      expect(instructions).toContain("`search`/`execute`")
+      expect(instructions).toContain("opencode session list")
+      expect(instructions).toContain("conversations")
+
+      const listResp = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+      })
+      const listJson = (await listResp.json()) as any
+      const byName = new Map<string, string>(
+        (listJson.result?.tools ?? []).map((t: any) => [t.name, String(t.description ?? "")]),
+      )
+      expect(byName.get("execute")).toBe(executeDesc)
+      expect(byName.get("search")).toBe(searchDesc)
+    } finally {
+      await bridge.disposeAll()
     }
   })
 })

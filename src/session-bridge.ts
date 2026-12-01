@@ -421,13 +421,16 @@ function sanitizeMcpToolName(name: string, used: Set<string>): string {
   return candidate
 }
 
-function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
+export function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
   const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
   if (toolName === "subagent") {
     return `${base}\n\nOpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
   }
   if (toolName === "execute") {
-    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` to inspect hidden MCP and workspace tool namespaces.`
+    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` to discover hidden \`codemode: true\` MCPs and OpenCode/OpenChamber host tools (e.g. OpenChamber's \`openchamber\` \`session.list\`/\`session.messages\`, memory, knowledge, web, notify), whose catalog is omitted from the system prompt. For cross-session OpenCode/OpenChamber history (not Antigravity's built-in \`conversations\` skill), call \`search({ query: "openchamber" })\` / \`execute\` or run \`opencode session list --format json\` and \`opencode session export <id>\`.`
+  }
+  if (toolName === "search") {
+    return `${base}\n\nDiscover hidden \`codemode: true\` MCPs and OpenCode/OpenChamber host tools (e.g. OpenChamber's \`openchamber\` \`session.list\`/\`session.messages\`, memory, knowledge, web, notify) whose catalog is omitted from the system prompt, then invoke them via \`execute\`. For cross-session OpenCode/OpenChamber history (not Antigravity's built-in \`conversations\` skill), call \`search({ query: "openchamber" })\` or run \`opencode session list --format json\` and \`opencode session export <id>\`.`
   }
   return base
 }
