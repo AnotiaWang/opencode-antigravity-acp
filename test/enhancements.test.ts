@@ -599,6 +599,10 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       expect(firstMcps[1]).toEqual({
         type: "http",
         name: "context7",
+        url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/proxy\/context7$/),
+        headers: bridge.mcpRelay.authHeaders(),
+      })
+      expect(bridge.mcpRelay.getHttpProxyTarget("context7")).toEqual({
         url: "https://mcp.context7.com/mcp",
       })
 

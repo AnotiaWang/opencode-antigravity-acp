@@ -23,11 +23,368 @@ export interface McpRelayHandlers {
   ) => Promise<McpCallToolResult>
 }
 
-export function normalizeMcpInputSchema(schema: any): Record<string, any> {
-  if (!schema || typeof schema !== "object") {
+export interface McpHttpProxyTarget {
+  readonly url: string
+  readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
+}
+
+const SCHEMA_MAP_KEYS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+])
+
+const SCHEMA_ARRAY_KEYS = new Set(["prefixItems", "anyOf", "oneOf", "allOf"])
+
+const SINGLE_SUBSCHEMA_KEYS = new Set([
+  "additionalProperties",
+  "not",
+  "if",
+  "then",
+  "else",
+  "contains",
+  "propertyNames",
+])
+
+const FORWARDED_PROXY_REQUEST_HEADERS = [
+  "accept",
+  "content-type",
+  "mcp-session-id",
+  "last-event-id",
+  "mcp-protocol-version",
+] as const
+
+const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  // fetch transparently decompresses response bodies, so upstream encoding/length
+  // headers no longer match the decoded payload we forward.
+  "content-encoding",
+  "content-length",
+])
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
+function cloneValue(value: unknown, seen: WeakMap<object, unknown>): unknown {
+  if (!value || typeof value !== "object") return value
+  if (seen.has(value)) return seen.get(value)
+  if (Array.isArray(value)) {
+    const arr: unknown[] = []
+    seen.set(value, arr)
+    for (const item of value) {
+      arr.push(cloneValue(item, seen))
+    }
+    return arr
+  }
+  const copy: Record<string, unknown> = {}
+  seen.set(value, copy)
+  for (const [k, v] of Object.entries(value)) {
+    copy[k] = cloneValue(v, seen)
+  }
+  return copy
+}
+
+function enumValueKey(value: unknown): string | undefined {
+  if (value === null) return "null"
+  const t = typeof value
+  if (t === "string") return `s:${value}`
+  if (t === "number") return `n:${Object.is(value, -0) ? "-0" : String(value)}`
+  if (t === "boolean") return `b:${String(value)}`
+  if (t === "undefined") return "undefined"
+  try {
+    return `j:${JSON.stringify(value)}`
+  } catch {
+    return undefined
+  }
+}
+
+function dedupeNonEmptyEnum(raw: readonly unknown[]): unknown[] {
+  const seenKeys = new Set<string>()
+  const seenRefs = new Set<unknown>()
+  const out: unknown[] = []
+  for (const v of raw) {
+    if (v === "") continue
+    const key = enumValueKey(v)
+    if (key !== undefined) {
+      if (seenKeys.has(key)) continue
+      seenKeys.add(key)
+    } else {
+      if (seenRefs.has(v)) continue
+      seenRefs.add(v)
+    }
+    out.push(v)
+  }
+  return out
+}
+
+function enumContains(values: readonly unknown[], candidate: unknown): boolean {
+  const candKey = enumValueKey(candidate)
+  for (const v of values) {
+    if (Object.is(v, candidate)) return true
+    if (candKey !== undefined && enumValueKey(v) === candKey) return true
+  }
+  return false
+}
+
+function sanitizeSchemaNode(
+  node: Record<string, unknown>,
+  seenSchemas: WeakMap<object, Record<string, unknown>>,
+  seenValues: WeakMap<object, unknown>,
+): Record<string, unknown> {
+  const existing = seenSchemas.get(node)
+  if (existing) return existing
+
+  const out: Record<string, unknown> = {}
+  seenSchemas.set(node, out)
+
+  for (const [key, val] of Object.entries(node)) {
+    if (SCHEMA_MAP_KEYS.has(key) && isPlainRecord(val)) {
+      const mapOut: Record<string, unknown> = {}
+      for (const [subKey, subVal] of Object.entries(val)) {
+        mapOut[subKey] = isPlainRecord(subVal)
+          ? sanitizeSchemaNode(subVal, seenSchemas, seenValues)
+          : cloneValue(subVal, seenValues)
+      }
+      out[key] = mapOut
+    } else if (SCHEMA_ARRAY_KEYS.has(key) && Array.isArray(val)) {
+      out[key] = val.map((item) =>
+        isPlainRecord(item)
+          ? sanitizeSchemaNode(item, seenSchemas, seenValues)
+          : cloneValue(item, seenValues),
+      )
+    } else if (key === "items") {
+      if (Array.isArray(val)) {
+        out[key] = val.map((item) =>
+          isPlainRecord(item)
+            ? sanitizeSchemaNode(item, seenSchemas, seenValues)
+            : cloneValue(item, seenValues),
+        )
+      } else if (isPlainRecord(val)) {
+        out[key] = sanitizeSchemaNode(val, seenSchemas, seenValues)
+      } else {
+        out[key] = cloneValue(val, seenValues)
+      }
+    } else if (SINGLE_SUBSCHEMA_KEYS.has(key) && isPlainRecord(val)) {
+      out[key] = sanitizeSchemaNode(val, seenSchemas, seenValues)
+    } else {
+      out[key] = cloneValue(val, seenValues)
+    }
+  }
+
+  if (Array.isArray(out.enum)) {
+    const rawEnum = out.enum
+    const filtered = dedupeNonEmptyEnum(rawEnum)
+    const enumModified = filtered.length !== rawEnum.length
+    if (filtered.length === 0) {
+      delete out.enum
+    } else {
+      out.enum = filtered
+    }
+    if (
+      out.default === "" ||
+      (enumModified && out.default !== undefined && !enumContains(filtered, out.default))
+    ) {
+      delete out.default
+    }
+  }
+
+  return out
+}
+
+/**
+ * Recursively clones and sanitizes a JSON Schema for Gemini function-declaration
+ * compatibility without mutating the input (cycle-safe):
+ * - Strips empty string `""` entries from `enum` arrays and deduplicates in order.
+ * - Drops `enum` entirely if no valid values remain.
+ * - Drops `default` when `default === ""` (under an `enum`) or when `enum` was
+ *   modified and `default` is no longer present in the sanitized `enum`.
+ */
+export function sanitizeMcpInputSchema(schema: unknown): Record<string, unknown> {
+  if (!isPlainRecord(schema)) {
     return { type: "object", properties: {} }
   }
-  const copy = { ...schema }
+  return sanitizeSchemaNode(schema, new WeakMap(), new WeakMap())
+}
+
+function sanitizeToolsListResponseItem(item: unknown): {
+  readonly value: unknown
+  readonly changed: boolean
+} {
+  if (!isPlainRecord(item)) {
+    return { value: item, changed: false }
+  }
+  const result = item.result
+  if (!isPlainRecord(result) || !Array.isArray(result.tools)) {
+    return { value: item, changed: false }
+  }
+  const sanitizedTools = result.tools.map((tool) => {
+    if (!isPlainRecord(tool) || !isPlainRecord(tool.inputSchema)) {
+      return tool
+    }
+    return {
+      ...tool,
+      inputSchema: sanitizeMcpInputSchema(tool.inputSchema),
+    }
+  })
+  return {
+    value: {
+      ...item,
+      result: {
+        ...result,
+        tools: sanitizedTools,
+      },
+    },
+    changed: true,
+  }
+}
+
+/**
+ * Sanitizes upstream MCP `tools/list` JSON-RPC responses (both single objects
+ * and batch arrays) without mutating the input payload.
+ */
+export function sanitizeToolsListPayload(payload: unknown): unknown {
+  if (Array.isArray(payload)) {
+    let anyChanged = false
+    const mapped = payload.map((item) => {
+      const res = sanitizeToolsListResponseItem(item)
+      if (res.changed) anyChanged = true
+      return res.value
+    })
+    return anyChanged ? mapped : payload
+  }
+  return sanitizeToolsListResponseItem(payload).value
+}
+
+interface RawSseLine {
+  readonly text: string
+  readonly eol: string
+}
+
+function splitLinesPreservingEol(raw: string): RawSseLine[] {
+  const lines: RawSseLine[] = []
+  const re = /([^\r\n]*)(\r\n|\n|\r|$)/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(raw)) !== null) {
+    if (m[0].length === 0) break
+    lines.push({ text: m[1], eol: m[2] })
+  }
+  return lines
+}
+
+function sanitizeSseEvent(eventLines: readonly RawSseLine[]): string {
+  const dataParts: string[] = []
+  let firstDataIdx = -1
+  for (let i = 0; i < eventLines.length; i++) {
+    const t = eventLines[i].text
+    if (t.startsWith("data:")) {
+      if (firstDataIdx === -1) firstDataIdx = i
+      let val = t.slice(5)
+      if (val.startsWith(" ")) val = val.slice(1)
+      dataParts.push(val)
+    }
+  }
+  if (firstDataIdx === -1) {
+    return eventLines.map((l) => l.text + l.eol).join("")
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(dataParts.join("\n"))
+  } catch {
+    return eventLines.map((l) => l.text + l.eol).join("")
+  }
+  const sanitized = sanitizeToolsListPayload(parsed)
+  if (sanitized === parsed) {
+    return eventLines.map((l) => l.text + l.eol).join("")
+  }
+  const serialized = JSON.stringify(sanitized)
+  let out = ""
+  for (let i = 0; i < eventLines.length; i++) {
+    const line = eventLines[i]
+    if (i === firstDataIdx) {
+      out += `data: ${serialized}${line.eol}`
+    } else if (line.text.startsWith("data:")) {
+      continue
+    } else {
+      out += line.text + line.eol
+    }
+  }
+  return out
+}
+
+/**
+ * Sanitizes `tools/list` JSON-RPC payloads embedded inside SSE `data:` frames
+ * while preserving SSE framing, metadata lines, comments, and line endings.
+ */
+export function sanitizeSseToolsListBody(raw: string): string {
+  const lines = splitLinesPreservingEol(raw)
+  let out = ""
+  let currentEvent: RawSseLine[] = []
+  for (const line of lines) {
+    if (line.text === "") {
+      if (currentEvent.length > 0) {
+        out += sanitizeSseEvent(currentEvent)
+        currentEvent = []
+      }
+      out += line.eol
+    } else {
+      currentEvent.push(line)
+    }
+  }
+  if (currentEvent.length > 0) {
+    out += sanitizeSseEvent(currentEvent)
+  }
+  return out
+}
+
+function isToolsListRequestBody(bodyBuf: Buffer): boolean {
+  if (bodyBuf.byteLength === 0) return false
+  try {
+    const parsed = JSON.parse(bodyBuf.toString("utf8"))
+    if (Array.isArray(parsed)) {
+      return parsed.some((item) => isPlainRecord(item) && item.method === "tools/list")
+    }
+    return isPlainRecord(parsed) && parsed.method === "tools/list"
+  } catch {
+    return false
+  }
+}
+
+function buildProxyResponseHeaders(upstreamHeaders: Headers): Record<string, string | string[]> {
+  const out: Record<string, string | string[]> = {}
+  upstreamHeaders.forEach((value, key) => {
+    const lower = key.toLowerCase()
+    if (HOP_BY_HOP_RESPONSE_HEADERS.has(lower)) return
+    if (lower === "set-cookie") return
+    out[lower] = value
+  })
+  const cookies =
+    typeof (upstreamHeaders as any).getSetCookie === "function"
+      ? ((upstreamHeaders as any).getSetCookie() as string[])
+      : []
+  if (cookies.length > 0) {
+    out["set-cookie"] = cookies
+  } else {
+    const sc = upstreamHeaders.get("set-cookie")
+    if (sc) out["set-cookie"] = sc
+  }
+  return out
+}
+
+export function normalizeMcpInputSchema(schema: any): Record<string, any> {
+  if (!isPlainRecord(schema)) {
+    return { type: "object", properties: {} }
+  }
+  const copy = sanitizeMcpInputSchema(schema)
   if (!copy.type && copy.properties) {
     copy.type = "object"
   }
@@ -45,9 +402,14 @@ export class McpRelayServer {
   private started = false
   private generation = 0
   private startPromise?: Promise<void>
+  private proxyTargets = new Map<string, McpHttpProxyTarget>()
 
   constructor(private readonly handlers: McpRelayHandlers) {
     this.token = crypto.randomBytes(24).toString("hex")
+  }
+
+  isStarted(): boolean {
+    return this.started && this.port > 0
   }
 
   async start(): Promise<void> {
@@ -138,6 +500,35 @@ export class McpRelayServer {
     return `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(sessionID)}`
   }
 
+  registerHttpProxy(name: string, target: McpHttpProxyTarget): string {
+    if (!this.started || !this.port) {
+      throw new Error("McpRelayServer has not started")
+    }
+    this.proxyTargets.set(name, {
+      url: target.url,
+      ...(target.headers && target.headers.length > 0
+        ? { headers: target.headers.map((h) => ({ name: h.name, value: h.value })) }
+        : {}),
+    })
+    return `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
+  }
+
+  unregisterHttpProxy(name: string): void {
+    this.proxyTargets.delete(name)
+  }
+
+  syncHttpProxies(activeNames: ReadonlySet<string>): void {
+    for (const key of this.proxyTargets.keys()) {
+      if (!activeNames.has(key)) {
+        this.proxyTargets.delete(key)
+      }
+    }
+  }
+
+  getHttpProxyTarget(name: string): McpHttpProxyTarget | undefined {
+    return this.proxyTargets.get(name)
+  }
+
   authHeaders(): ReadonlyArray<{ readonly name: string; readonly value: string }> {
     return [{ name: "Authorization", value: `Bearer ${this.token}` }]
   }
@@ -149,6 +540,7 @@ export class McpRelayServer {
     this.port = 0
     this.startPromise = undefined
     this.server = undefined
+    this.proxyTargets.clear()
     if (!server) return
 
     try {
@@ -184,7 +576,23 @@ export class McpRelayServer {
       }
 
       const rawUrl = req.url ?? "/"
-      const pathname = new URL(rawUrl, "http://127.0.0.1").pathname
+      const parsedUrl = new URL(rawUrl, "http://127.0.0.1")
+      const pathname = parsedUrl.pathname
+
+      const proxyMatch = /^\/proxy\/([^/]+)$/.exec(pathname)
+      if (proxyMatch) {
+        let serverName: string
+        try {
+          serverName = decodeURIComponent(proxyMatch[1])
+        } catch {
+          res.writeHead(400, { "Content-Type": "application/json" })
+          res.end(JSON.stringify({ error: "Invalid proxy path" }))
+          return
+        }
+        await this.handleHttpProxy(req, res, serverName, parsedUrl.search)
+        return
+      }
+
       const match = /^\/mcp\/([^/]+)$/.exec(pathname)
       if (!match) {
         res.writeHead(404, { "Content-Type": "application/json" })
@@ -297,6 +705,193 @@ export class McpRelayServer {
           }),
         )
       }
+    }
+  }
+
+  private async handleHttpProxy(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    serverName: string,
+    incomingSearch: string,
+  ): Promise<void> {
+    const target = this.proxyTargets.get(serverName)
+    if (!target) {
+      res.writeHead(404, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: "Proxy target not found" }))
+      return
+    }
+
+    const method = req.method ?? ""
+    if (method !== "POST" && method !== "GET" && method !== "DELETE") {
+      res.writeHead(405, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: "Method not allowed" }))
+      return
+    }
+
+    let upstreamUrl: URL
+    try {
+      upstreamUrl = new URL(target.url)
+    } catch {
+      res.writeHead(502, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ error: "Invalid upstream MCP target URL" }))
+      return
+    }
+    if (incomingSearch) {
+      const incomingParams = new URLSearchParams(incomingSearch)
+      for (const [k, v] of incomingParams.entries()) {
+        upstreamUrl.searchParams.append(k, v)
+      }
+    }
+
+    // Inject upstream target.headers first, then forward relevant MCP headers.
+    // CRITICAL: Never forward the loopback relay's own Authorization header;
+    // upstream only receives Authorization if target.headers explicitly sets it.
+    const upstreamHeaders = new Headers()
+    if (target.headers) {
+      for (const h of target.headers) {
+        if (h.name) {
+          upstreamHeaders.set(h.name, h.value)
+        }
+      }
+    }
+    for (const headerName of FORWARDED_PROXY_REQUEST_HEADERS) {
+      const val = req.headers[headerName]
+      if (typeof val === "string" && val.length > 0) {
+        upstreamHeaders.set(headerName, val)
+      } else if (Array.isArray(val) && val.length > 0) {
+        upstreamHeaders.set(headerName, val.join(", "))
+      }
+    }
+
+    let bodyBuf: Buffer | undefined
+    let isToolsList = false
+    if (method === "POST") {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+      }
+      bodyBuf = Buffer.concat(chunks)
+      isToolsList = isToolsListRequestBody(bodyBuf)
+    }
+
+    const ac = new AbortController()
+    const onClose = () => {
+      if (!res.writableFinished) ac.abort()
+    }
+    res.on("close", onClose)
+
+    try {
+      const upstreamRes = await fetch(upstreamUrl.toString(), {
+        method,
+        headers: upstreamHeaders,
+        body: bodyBuf !== undefined ? new Uint8Array(bodyBuf) : undefined,
+        signal: ac.signal,
+        redirect: "follow",
+      })
+
+      if (res.writableEnded || res.destroyed) {
+        await upstreamRes.body?.cancel().catch(() => {})
+        return
+      }
+
+      const resHeaders = buildProxyResponseHeaders(upstreamRes.headers)
+
+      if (isToolsList) {
+        const rawText = await upstreamRes.text()
+        if (res.writableEnded || res.destroyed) return
+
+        const contentType = (upstreamRes.headers.get("content-type") ?? "").toLowerCase()
+        let outText = rawText
+        if (contentType.includes("text/event-stream")) {
+          outText = sanitizeSseToolsListBody(rawText)
+        } else {
+          try {
+            const parsed = JSON.parse(rawText)
+            const sanitized = sanitizeToolsListPayload(parsed)
+            if (sanitized !== parsed) {
+              outText = JSON.stringify(sanitized)
+            }
+          } catch {
+            // Non-JSON upstream error / empty body: pass through unchanged.
+          }
+        }
+        const outBuf = Buffer.from(outText, "utf8")
+        resHeaders["content-length"] = String(outBuf.byteLength)
+        res.writeHead(upstreamRes.status, resHeaders)
+        res.end(outBuf)
+        return
+      }
+
+      // Stream all non-tools/list responses (tools/call, initialize, GET SSE, DELETE)
+      // straight through without buffering indefinite streams.
+      res.writeHead(upstreamRes.status, resHeaders)
+      if (typeof (res as any).flushHeaders === "function") {
+        ;(res as any).flushHeaders()
+      }
+      if (!upstreamRes.body) {
+        res.end()
+        return
+      }
+      const reader = upstreamRes.body.getReader()
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (res.writableEnded || res.destroyed) {
+            await reader.cancel().catch(() => {})
+            break
+          }
+          const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+          if (!res.write(chunk)) {
+            await new Promise<void>((resolve) => {
+              const finish = () => {
+                res.off("drain", finish)
+                res.off("close", finish)
+                res.off("error", finish)
+                resolve()
+              }
+              res.once("drain", finish)
+              res.once("close", finish)
+              res.once("error", finish)
+            })
+          }
+        }
+      } finally {
+        try {
+          reader.releaseLock()
+        } catch {}
+      }
+      if (!res.writableEnded && !res.destroyed) {
+        res.end()
+      }
+    } catch (err) {
+      if (ac.signal.aborted || res.destroyed || res.writableEnded) {
+        return
+      }
+      if (!res.headersSent) {
+        const errBody = Buffer.from(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32603,
+              message: `Upstream MCP proxy error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          }),
+          "utf8",
+        )
+        res.writeHead(502, {
+          "Content-Type": "application/json",
+          "Content-Length": String(errBody.byteLength),
+        })
+        res.end(errBody)
+      } else {
+        try {
+          res.end()
+        } catch {}
+      }
+    } finally {
+      res.off("close", onClose)
     }
   }
 

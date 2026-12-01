@@ -598,10 +598,12 @@ export class SessionBridgeManager {
 
   async start(): Promise<void> {
     // Lazy: only start the loopback relay when at least one session has
-    // Code Mode enabled or host-injected custom tools to relay in Pure ACP.
+    // Code Mode enabled, host-injected custom tools to relay in Pure ACP,
+    // or an active HTTP MCP passthrough server requiring schema sanitization.
     for (const s of this.sessions.values()) {
-      this.ensureFreshDescriptors(s)
-      if (this.shouldMountOcRelay(s)) {
+      const resolved = this.resolveEffectivePassthroughMcps(s.cwd)
+      this.ensureFreshDescriptors(s, resolved)
+      if (this.shouldMountOcRelay(s) || this.hasActiveHttpPassthrough(resolved)) {
         await this.mcpRelay.start()
         return
       }
@@ -940,6 +942,7 @@ export class SessionBridgeManager {
     for (const s of this.sessions.values()) {
       this.ensureFreshDescriptors(s)
     }
+    this.syncHttpProxyTargets()
     for (const sid of this.sessions.keys()) {
       this.notifyChanged(sid)
     }
@@ -1000,6 +1003,47 @@ export class SessionBridgeManager {
   private shouldMountOcRelay(s: BridgeSession): boolean {
     if (s.codeModeEnabled) return true
     return (s.contextSnapshot?.mcpDescriptors.length ?? 0) > 0
+  }
+
+  private hasActiveHttpPassthrough(
+    resolved: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
+  ): boolean {
+    return resolved.activeAcpServers.some((srv) => "type" in srv && srv.type === "http")
+  }
+
+  private syncHttpProxyTargets(
+    preResolvedCwd?: string,
+    preResolved?: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
+  ): void {
+    const activeNames = new Set<string>()
+    const cwds = new Set<string>()
+    if (preResolvedCwd) cwds.add(preResolvedCwd)
+    for (const s of this.sessions.values()) {
+      cwds.add(s.cwd)
+    }
+    if (cwds.size === 0) {
+      cwds.add(this.defaultCwd)
+    }
+
+    const relayStarted = this.mcpRelay.isStarted()
+    for (const cwd of cwds) {
+      const resolved =
+        preResolved && preResolvedCwd === cwd
+          ? preResolved
+          : this.resolveEffectivePassthroughMcps(cwd)
+      for (const srv of resolved.activeAcpServers) {
+        if ("type" in srv && srv.type === "http") {
+          activeNames.add(srv.name)
+          if (relayStarted) {
+            this.mcpRelay.registerHttpProxy(srv.name, {
+              url: srv.url,
+              headers: srv.headers,
+            })
+          }
+        }
+      }
+    }
+    this.mcpRelay.syncHttpProxies(activeNames)
   }
 
   private resolveEffectivePassthroughMcps(cwd: string): {
@@ -1167,6 +1211,7 @@ export class SessionBridgeManager {
       for (const s of this.sessions.values()) {
         this.ensureFreshDescriptors(s)
       }
+      this.syncHttpProxyTargets()
       const s = this.sessions.get(sessionID)
       if (s && (s.proc || s.startLock || s.acpSessionId)) {
         await this.softResetForHandoff(sessionID)
@@ -1199,6 +1244,7 @@ export class SessionBridgeManager {
       for (const s of this.sessions.values()) {
         this.ensureFreshDescriptors(s)
       }
+      this.syncHttpProxyTargets()
       const s = this.sessions.get(sessionID)
       if (s && (s.proc || s.startLock || s.acpSessionId)) {
         await this.softResetForHandoff(sessionID)
@@ -1223,6 +1269,7 @@ export class SessionBridgeManager {
       for (const s of this.sessions.values()) {
         this.ensureFreshDescriptors(s)
       }
+      this.syncHttpProxyTargets()
       const s = this.sessions.get(sessionID)
       if (s && (s.proc || s.startLock || s.acpSessionId)) {
         await this.softResetForHandoff(sessionID)
@@ -1253,11 +1300,26 @@ export class SessionBridgeManager {
       })
     }
     const resolved = preResolved ?? this.resolveEffectivePassthroughMcps(cwd)
+    const relayStarted = this.mcpRelay.isStarted()
     for (const srv of resolved.activeAcpServers) {
       if (seen.has(srv.name)) continue
       seen.add(srv.name)
-      servers.push(srv)
+      if ("type" in srv && srv.type === "http" && relayStarted) {
+        const proxyUrl = this.mcpRelay.registerHttpProxy(srv.name, {
+          url: srv.url,
+          headers: srv.headers,
+        })
+        servers.push({
+          type: "http",
+          name: srv.name,
+          url: proxyUrl,
+          headers: this.mcpRelay.authHeaders(),
+        })
+      } else {
+        servers.push(srv)
+      }
     }
+    this.syncHttpProxyTargets(cwd, resolved)
     return servers
   }
 
@@ -2184,8 +2246,9 @@ export class SessionBridgeManager {
           const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
           this.ensureFreshDescriptors(s, resolvedMcps)
           const mountOc = this.shouldMountOcRelay(s)
+          const needHttpProxy = this.hasActiveHttpPassthrough(resolvedMcps)
           try {
-            if (mountOc) {
+            if (mountOc || needHttpProxy) {
               await this.mcpRelay.start()
             }
           } catch {}
@@ -2272,12 +2335,16 @@ export class SessionBridgeManager {
       } catch {}
 
       if (this.disposed) throw new PluginDisposedError()
-      this.ensureFreshDescriptors(s)
+      const preResolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
+      this.ensureFreshDescriptors(s, preResolvedMcps)
       let relayUrl = ""
-      if (this.shouldMountOcRelay(s)) {
+      const preMountOc = this.shouldMountOcRelay(s)
+      if (preMountOc || this.hasActiveHttpPassthrough(preResolvedMcps)) {
         await this.mcpRelay.start()
         if (this.disposed) throw new PluginDisposedError()
-        relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+        if (preMountOc) {
+          relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+        }
       }
       if (this.disposed) throw new PluginDisposedError()
       const extraDirs = await this.resolveSessionExtraDirs(s.cwd)
@@ -2352,9 +2419,12 @@ export class SessionBridgeManager {
         const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
         this.ensureFreshDescriptors(s, resolvedMcps)
         const mountOc = this.shouldMountOcRelay(s)
-        if (mountOc && !relayUrl) {
+        const needHttpProxy = this.hasActiveHttpPassthrough(resolvedMcps)
+        if ((mountOc && !relayUrl) || (needHttpProxy && !this.mcpRelay.isStarted())) {
           await this.mcpRelay.start()
           if (this.disposed) throw new PluginDisposedError()
+        }
+        if (mountOc && !relayUrl) {
           relayUrl = this.mcpRelay.urlForSession(s.sessionID)
         }
         const mcpServers = this.buildMcpServersForSession(
