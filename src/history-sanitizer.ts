@@ -1013,14 +1013,33 @@ export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boo
   return false
 }
 
+const LOCAL_COMPACTION_HEADER =
+  "Antigravity ACP maintains its own native conversation context. Local checkpoint of recent turns:"
+const LOCAL_COMPACTION_EMPTY_HEADER =
+  "Antigravity ACP maintains its own native conversation context."
+
+function stripLocalCompactionBoilerplate(raw: string): string {
+  let out = raw.trim()
+  while (out.startsWith(LOCAL_COMPACTION_HEADER)) {
+    out = out.slice(LOCAL_COMPACTION_HEADER.length).trim()
+  }
+  if (out === LOCAL_COMPACTION_EMPTY_HEADER) return ""
+  return out
+}
+
 /**
  * Builds a deterministic plain-text checkpoint summary for OpenCode's
  * `compaction` hook so outer compaction never injects a synthetic summary turn
  * into the live `agy acp` conversation.
+ *
+ * Also preserves prior `compaction` parts (stripping duplicated headers) and
+ * uses a generous default budget (24,000 chars) so repeated auto-compactions
+ * triggered by high cumulative multi-step `cacheRead` tokens never wipe out
+ * earlier conversation context needed for later handoffs.
  */
 export function buildLocalCompactionSummary(
   messages: readonly any[],
-  maxChars = 6000,
+  maxChars = 24_000,
 ): string {
   const turns: string[] = []
   for (const msg of messages) {
@@ -1028,25 +1047,42 @@ export function buildLocalCompactionSummary(
     if (!Array.isArray(msg.content)) continue
     if (msg.role === "assistant" && isLocalStatusMessage(msg)) continue
 
-    const text = msg.content
-      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-      .map((p: any) => p.text.trim())
-      .filter(Boolean)
-      .join("\n")
-      .trim()
+    const priorCheckpointChunks: string[] = []
+    const textChunks: string[] = []
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") continue
+      if (part.type === "compaction" && typeof part.text === "string") {
+        const stripped = stripLocalCompactionBoilerplate(part.text)
+        if (stripped) priorCheckpointChunks.push(stripped)
+      } else if (part.type === "text" && typeof part.text === "string") {
+        const trimmed = part.text.trim()
+        if (trimmed) textChunks.push(trimmed)
+      }
+    }
+
+    if (priorCheckpointChunks.length > 0) {
+      const priorText = priorCheckpointChunks.join("\n\n").trim()
+      const cleanedPrior = UNSAFE_INTERNAL_SIGNATURE.test(priorText)
+        ? stripUnsafeInternalLines(priorText)
+        : priorText
+      if (cleanedPrior) {
+        turns.push(cleanedPrior)
+      }
+    }
+
+    const text = textChunks.join("\n").trim()
     if (!text) continue
 
     const cleaned = UNSAFE_INTERNAL_SIGNATURE.test(text) ? stripUnsafeInternalLines(text) : text
     if (!cleaned) continue
 
     const label = msg.role === "user" ? "[User]" : "[Assistant]"
-    turns.push(`${label}\n${truncateText(cleaned, 1200)}`)
+    turns.push(`${label}\n${truncateText(cleaned, 4000)}`)
   }
 
-  const header =
-    "Antigravity ACP maintains its own native conversation context. Local checkpoint of recent turns:"
+  const header = LOCAL_COMPACTION_HEADER
   if (turns.length === 0) {
-    return "Antigravity ACP maintains its own native conversation context."
+    return LOCAL_COMPACTION_EMPTY_HEADER
   }
 
   const budget = Math.max(200, maxChars - header.length - 4)
@@ -1058,6 +1094,11 @@ export function buildLocalCompactionSummary(
     if (used + sep + entry.length > budget) {
       if (kept.length === 0) {
         kept.unshift(truncateText(entry, budget))
+      } else {
+        const remaining = budget - used - sep
+        if (remaining >= 200) {
+          kept.unshift(truncateText(entry, remaining))
+        }
       }
       break
     }

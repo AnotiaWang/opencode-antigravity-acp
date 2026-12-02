@@ -1,0 +1,426 @@
+import { existsSync, statSync } from "node:fs"
+import { createRequire } from "node:module"
+import * as os from "node:os"
+import * as path from "node:path"
+import type { AcpPromptResult } from "./acp-client.js"
+
+/**
+ * Minimal read-only SQLite abstraction supporting both `bun:sqlite` (Bun /
+ * OpenCode CLI runtime) and `node:sqlite` (`DatabaseSync`, Node >= 22.5)
+ * without requiring static `bun:sqlite` type definitions in `tsconfig.json`.
+ */
+interface ReadonlySqliteStatement {
+  get(...params: readonly unknown[]): unknown
+  all(...params: readonly unknown[]): unknown[]
+}
+
+interface ReadonlySqliteDatabase {
+  prepare(sql: string): ReadonlySqliteStatement
+  close(): void
+}
+
+type SqliteDriver = (target: string) => ReadonlySqliteDatabase
+
+let cachedDriver: SqliteDriver | null | undefined
+
+function loadSqliteDriver(): SqliteDriver | null {
+  if (cachedDriver !== undefined) return cachedDriver
+  const req = createRequire(import.meta.url)
+
+  // Prefer bun:sqlite when running under Bun (including OpenCode CLI).
+  try {
+    const bunSqlite = req("bun:sqlite") as {
+      Database?: new (
+        filename: string,
+        options?: { readonly?: boolean; readwrite?: boolean; create?: boolean },
+      ) => {
+        query(sql: string): ReadonlySqliteStatement
+        close(): void
+      }
+    }
+    if (typeof bunSqlite?.Database === "function") {
+      const BunDatabase = bunSqlite.Database
+      cachedDriver = (target: string) => {
+        const db = new BunDatabase(target, { readonly: true })
+        return {
+          prepare: (sql: string) => db.query(sql),
+          close: () => db.close(),
+        }
+      }
+      return cachedDriver
+    }
+  } catch {}
+
+  // Fallback for Node >= 22.5 (node:sqlite).
+  try {
+    const nodeSqlite = req("node:sqlite") as {
+      DatabaseSync?: new (
+        filename: string,
+        options?: { readOnly?: boolean },
+      ) => {
+        prepare(sql: string): ReadonlySqliteStatement
+        close(): void
+      }
+    }
+    if (typeof nodeSqlite?.DatabaseSync === "function") {
+      const NodeDatabase = nodeSqlite.DatabaseSync
+      cachedDriver = (target: string) => {
+        const db = new NodeDatabase(target, { readOnly: true })
+        return {
+          prepare: (sql: string) => db.prepare(sql),
+          close: () => db.close(),
+        }
+      }
+      return cachedDriver
+    }
+  } catch {}
+
+  cachedDriver = null
+  return null
+}
+
+/**
+ * Converts an absolute filesystem path into a SQLite `file:` URI path
+ * suitable for `?mode=ro&immutable=1` across POSIX and Windows.
+ */
+function toSqliteImmutableUri(dbPath: string): string {
+  const resolved = path.resolve(dbPath)
+  const normalized = resolved.replace(/\\/g, "/")
+  const leadingSlash = normalized.startsWith("/") ? normalized : `/${normalized}`
+  const encoded = leadingSlash
+    .split("/")
+    .map((segment, index) => (index === 1 && /^[a-zA-Z]:$/.test(segment) ? segment : encodeURIComponent(segment)))
+    .join("/")
+  return `file:${encoded}?mode=ro&immutable=1`
+}
+
+function hasNonEmptyWalFile(dbPath: string): boolean {
+  const walPath = `${dbPath}-wal`
+  try {
+    return existsSync(walPath) && statSync(walPath).size > 0
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Opens an `agy` conversation SQLite DB strictly read-only.
+ *
+ * - First attempts normal read-only open (works while `agy` holds the live
+ *   WAL + `-shm`, reading uncommitted WAL frames in real time).
+ * - If SQLite refuses read-only open on a cleanly closed WAL database that no
+ *   longer has a `-shm` file (`SQLITE_CANTOPEN`), falls back to
+ *   `?mode=ro&immutable=1` ONLY when there is no non-empty `-wal` file (so we
+ *   never ignore uncheckpointed WAL data or create files in `agy`'s directory).
+ */
+function openAgyDbReadonly(dbPath: string): ReadonlySqliteDatabase | undefined {
+  const open = loadSqliteDriver()
+  if (!open) return undefined
+
+  let db: ReadonlySqliteDatabase | undefined
+  try {
+    db = open(dbPath)
+    // Force SQLite to actually open/validate the WAL/header (bun:sqlite defers
+    // SQLITE_CANTOPEN on closed WAL DBs until first statement preparation).
+    db.prepare("SELECT 1").get()
+    return db
+  } catch {
+    try {
+      db?.close()
+    } catch {}
+    db = undefined
+  }
+
+  if (hasNonEmptyWalFile(dbPath)) {
+    return undefined
+  }
+
+  try {
+    db = open(toSqliteImmutableUri(dbPath))
+    db.prepare("SELECT 1").get()
+    return db
+  } catch {
+    try {
+      db?.close()
+    } catch {}
+    return undefined
+  }
+}
+
+interface ProtobufField {
+  readonly fieldNumber: number
+  readonly wireType: number
+  readonly value: number | Uint8Array
+}
+
+function parseProtobufFields(buf: Uint8Array): ProtobufField[] | null {
+  let i = 0
+  const out: ProtobufField[] = []
+  while (i < buf.length) {
+    let tag = 0
+    let shift = 0
+    while (i < buf.length) {
+      const b = buf[i++]
+      tag += (b & 0x7f) * 2 ** shift
+      if ((b & 0x80) === 0) break
+      shift += 7
+      if (shift > 49) return null
+    }
+    if (!Number.isSafeInteger(tag) || tag <= 0) return null
+    const fieldNumber = Math.floor(tag / 8)
+    const wireType = tag & 7
+    if (fieldNumber <= 0) return null
+
+    if (wireType === 0) {
+      let val = 0
+      let vShift = 0
+      while (i < buf.length) {
+        const b = buf[i++]
+        val += (b & 0x7f) * 2 ** vShift
+        if ((b & 0x80) === 0) break
+        vShift += 7
+        if (vShift > 49) return null
+      }
+      if (!Number.isSafeInteger(val) || val < 0) return null
+      out.push({ fieldNumber, wireType, value: val })
+    } else if (wireType === 2) {
+      let len = 0
+      let lShift = 0
+      while (i < buf.length) {
+        const b = buf[i++]
+        len += (b & 0x7f) * 2 ** lShift
+        if ((b & 0x80) === 0) break
+        lShift += 7
+        if (lShift > 35) return null
+      }
+      if (!Number.isSafeInteger(len) || len < 0 || i + len > buf.length) return null
+      out.push({ fieldNumber, wireType, value: buf.subarray(i, i + len) })
+      i += len
+    } else if (wireType === 1) {
+      if (i + 8 > buf.length) return null
+      out.push({ fieldNumber, wireType, value: buf.subarray(i, i + 8) })
+      i += 8
+    } else if (wireType === 5) {
+      if (i + 4 > buf.length) return null
+      out.push({ fieldNumber, wireType, value: buf.subarray(i, i + 4) })
+      i += 4
+    } else {
+      return null
+    }
+  }
+  return out
+}
+
+export interface DecodedGenMetadataUsage {
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly cachedReadTokens: number
+  readonly thoughtTokens: number
+}
+
+/**
+ * Decodes per-step token usage from an `agy` `gen_metadata.data` protobuf blob.
+ *
+ * Verified against `agy` 1.5.21 (`~/.gemini/antigravity-cli/conversations/*.db`):
+ *   root.f1 (GenerationMetadata) -> f4 (ChatModelUsage):
+ *     - f2: inputTokens (uncached prompt tokens)
+ *     - f3: outputTokens (total output tokens, inclusive of thoughtTokens)
+ *     - f5: cachedReadTokens
+ *     - f9: thoughtTokens (reasoning tokens)
+ *     - f10: textOutputTokens (non-thought output tokens; f3 === f9 + f10)
+ */
+export function decodeAgyGenMetadataUsage(raw: unknown): DecodedGenMetadataUsage | undefined {
+  let bytes: Uint8Array | undefined
+  if (raw instanceof Uint8Array) {
+    bytes = raw
+  } else if (ArrayBuffer.isView(raw)) {
+    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  } else if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw)
+  }
+  if (!bytes || bytes.length === 0) return undefined
+
+  const top = parseProtobufFields(bytes)
+  if (!top) return undefined
+  const f1 = top.find((f) => f.fieldNumber === 1 && f.wireType === 2)?.value
+  if (!(f1 instanceof Uint8Array)) return undefined
+
+  const meta = parseProtobufFields(f1)
+  if (!meta) return undefined
+  const f4 = meta.find((f) => f.fieldNumber === 4 && f.wireType === 2)?.value
+  if (!(f4 instanceof Uint8Array)) return undefined
+
+  const usageFields = parseProtobufFields(f4)
+  if (!usageFields) return undefined
+
+  let inputTokens: number | undefined
+  let outputTokens: number | undefined
+  let cachedReadTokens: number | undefined
+  let thoughtTokens: number | undefined
+  let textOutputTokens: number | undefined
+
+  for (const field of usageFields) {
+    if (field.wireType !== 0 || typeof field.value !== "number") continue
+    if (field.fieldNumber === 2) inputTokens = field.value
+    else if (field.fieldNumber === 3) outputTokens = field.value
+    else if (field.fieldNumber === 5) cachedReadTokens = field.value
+    else if (field.fieldNumber === 9) thoughtTokens = field.value
+    else if (field.fieldNumber === 10) textOutputTokens = field.value
+  }
+
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cachedReadTokens === undefined &&
+    thoughtTokens === undefined &&
+    textOutputTokens === undefined
+  ) {
+    return undefined
+  }
+
+  const resolvedThought = thoughtTokens ?? 0
+  const resolvedOutput =
+    outputTokens !== undefined
+      ? outputTokens
+      : textOutputTokens !== undefined
+        ? textOutputTokens + resolvedThought
+        : resolvedThought
+
+  return {
+    inputTokens: inputTokens ?? 0,
+    outputTokens: resolvedOutput,
+    cachedReadTokens: cachedReadTokens ?? 0,
+    thoughtTokens: resolvedThought,
+  }
+}
+
+export function resolveAgyConversationsDir(options?: {
+  readonly conversationsDir?: string
+  readonly homeDir?: string
+  readonly env?: NodeJS.ProcessEnv
+}): string {
+  if (options?.conversationsDir) return path.resolve(options.conversationsDir)
+  const env = options?.env ?? process.env
+  const home = options?.homeDir || env.HOME || env.USERPROFILE || os.homedir()
+  return path.join(home, ".gemini", "antigravity-cli", "conversations")
+}
+
+function resolveConversationDbPath(
+  acpSessionId: string,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): string | undefined {
+  const trimmed = acpSessionId.trim()
+  if (!trimmed) return undefined
+  // Reject path traversal or separators; agy session IDs are UUID-like basenames.
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+    return undefined
+  }
+  const dir = resolveAgyConversationsDir(options)
+  return path.join(dir, `${trimmed}.db`)
+}
+
+/**
+ * Captures the current `MAX(idx)` in `gen_metadata` before a turn starts.
+ *
+ * - Returns `-1` when the conversation DB does not exist yet (brand-new session
+ *   before its first persisted step) or when `gen_metadata` is empty.
+ * - Returns the numeric `MAX(idx)` when the existing DB is read cleanly.
+ * - Returns `undefined` when an existing DB cannot be opened/queried so the
+ *   caller will NOT risk double-counting earlier turns on interrupt.
+ */
+export function readAgyUsageBaselineMaxIdx(
+  acpSessionId: string,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): number | undefined {
+  const dbPath = resolveConversationDbPath(acpSessionId, options)
+  if (!dbPath) return undefined
+  if (!existsSync(dbPath)) return -1
+
+  const db = openAgyDbReadonly(dbPath)
+  if (!db) return undefined
+  try {
+    const row = db.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata").get() as
+      | { maxIdx?: unknown }
+      | undefined
+    const maxIdx = row?.maxIdx
+    if (typeof maxIdx === "number" && Number.isInteger(maxIdx) && maxIdx >= -1) {
+      return maxIdx
+    }
+    return undefined
+  } catch {
+    return undefined
+  } finally {
+    try {
+      db.close()
+    } catch {}
+  }
+}
+
+/**
+ * Sums token usage from `gen_metadata` rows written after `baselineMaxIdx`
+ * (`WHERE idx > baselineMaxIdx`) for an interrupted or usage-less ACP turn.
+ *
+ * Returns `undefined` on any read/decode failure or when no new steps with
+ * usage data were recorded (caller records 0 usage).
+ */
+export function readAgyUsageDelta(
+  acpSessionId: string,
+  baselineMaxIdx: number | undefined,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): AcpPromptResult["usage"] | undefined {
+  if (
+    typeof baselineMaxIdx !== "number" ||
+    !Number.isInteger(baselineMaxIdx) ||
+    baselineMaxIdx < -1
+  ) {
+    return undefined
+  }
+
+  const dbPath = resolveConversationDbPath(acpSessionId, options)
+  if (!dbPath || !existsSync(dbPath)) return undefined
+
+  const db = openAgyDbReadonly(dbPath)
+  if (!db) return undefined
+
+  try {
+    const rows = db
+      .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
+      .all(baselineMaxIdx) as Array<{ idx?: unknown; data?: unknown }>
+    if (!Array.isArray(rows) || rows.length === 0) return undefined
+
+    let inputTokens = 0
+    let outputTokens = 0
+    let cachedReadTokens = 0
+    let thoughtTokens = 0
+    let decodedRows = 0
+
+    for (const row of rows) {
+      const parsed = decodeAgyGenMetadataUsage(row?.data)
+      if (!parsed) continue
+      decodedRows++
+      inputTokens += parsed.inputTokens
+      outputTokens += parsed.outputTokens
+      cachedReadTokens += parsed.cachedReadTokens
+      thoughtTokens += parsed.thoughtTokens
+    }
+
+    if (decodedRows === 0) return undefined
+    const totalTokens = inputTokens + cachedReadTokens + outputTokens
+    if (totalTokens === 0 && thoughtTokens === 0) return undefined
+
+    return {
+      inputTokens,
+      outputTokens,
+      cachedReadTokens,
+      cachedWriteTokens: 0,
+      thoughtTokens,
+      totalTokens,
+    }
+  } catch {
+    return undefined
+  } finally {
+    try {
+      db.close()
+    } catch {}
+  }
+}

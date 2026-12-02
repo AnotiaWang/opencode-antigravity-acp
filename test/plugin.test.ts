@@ -2852,8 +2852,9 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("b) usage_update used as fallback when prompt omits usage; used:0 ignored", async () => {
-    // Fallback: used > 0
+  test("b) usage_update.used is never fed into uncached input when prompt omits usage; falls back to DB delta or 0", async () => {
+    // When prompt omits usage and DB delta is unavailable, report undefined (0)
+    // even if usage_update reported context occupancy (never inflate uncached input).
     {
       const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
         onUpdate?.(sid, { sessionUpdate: "usage_update", used: 4567 })
@@ -2862,11 +2863,13 @@ describe("Token/context window usage reporting", () => {
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const res = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-b-fallback" },
+        headers: { "x-opencode-session-id": "ses-usage-b-no-fake-input" },
       } as any)
       const parts = await readAllParts(res.stream)
       const finish = parts.find((p) => p.type === "finish")
-      expect(finish.usage.inputTokens.total).toBe(4567)
+      expect(finish.usage.inputTokens.total).toBeUndefined()
+      expect(finish.usage.inputTokens.noCache).toBeUndefined()
+      expect(finish.usage.inputTokens.cacheRead).toBeUndefined()
       await bridge.disposeAll()
     }
     // Ignored: used = 0
@@ -2887,13 +2890,23 @@ describe("Token/context window usage reporting", () => {
     }
   })
 
-  test("c) lastContextUsed cleared at start of new turn (no bleed into turn 2)", async () => {
+  test("c) usage does not bleed from turn 1 into turn 2 when turn 2 omits usage", async () => {
     let calls = 0
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       calls++
       if (calls === 1) {
         onUpdate?.(sid, { sessionUpdate: "usage_update", used: 9999 })
-        return { stopReason: "end_turn" }
+        return {
+          stopReason: "end_turn",
+          usage: {
+            inputTokens: 1200,
+            outputTokens: 80,
+            cachedReadTokens: 8000,
+            cachedWriteTokens: 0,
+            thoughtTokens: 30,
+            totalTokens: 9280,
+          },
+        }
       }
       return { stopReason: "end_turn" }
     })
@@ -2904,7 +2917,10 @@ describe("Token/context window usage reporting", () => {
       headers: { "x-opencode-session-id": sid },
     } as any)
     const parts1 = await readAllParts(res1.stream)
-    expect(parts1.find((p) => p.type === "finish")?.usage.inputTokens.total).toBe(9999)
+    const finish1 = parts1.find((p) => p.type === "finish")
+    expect(finish1?.usage.inputTokens.noCache).toBe(1200)
+    expect(finish1?.usage.inputTokens.cacheRead).toBe(8000)
+    expect(finish1?.usage.inputTokens.total).toBe(9200)
 
     const res2 = await lm.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "turn two" }] }],
@@ -2915,7 +2931,7 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
+  test("d) finishTurnCleanStop ignores usage_update.used and records 0 when DB delta is unavailable", async () => {
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
       throw new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached")
@@ -2928,7 +2944,8 @@ describe("Token/context window usage reporting", () => {
     const parts = await readAllParts(res.stream)
     const finish = parts.find((p) => p.type === "finish")
     expect(finish?.finishReason?.raw).toBe("quota_cooldown")
-    expect(finish?.usage.inputTokens.total).toBe(7777)
+    expect(finish?.usage.inputTokens.total).toBeUndefined()
+    expect(finish?.usage.inputTokens.noCache).toBeUndefined()
     await bridge.disposeAll()
   })
 })

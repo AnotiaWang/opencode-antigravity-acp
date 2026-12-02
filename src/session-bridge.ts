@@ -34,6 +34,7 @@ import {
   type AgyMcpDuplicateMatch,
   type AgyMcpServerDescriptor,
 } from "./agy-mcp-discovery.js"
+import { readAgyUsageBaselineMaxIdx, readAgyUsageDelta } from "./agy-usage-db.js"
 import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
 import {
   apiInstructionsSignature,
@@ -245,6 +246,12 @@ interface ActiveTurn {
   steerCancelPromise?: Promise<void>
   promptResult?: AcpPromptResult
   promptError?: Error
+  /** ACP session ID bound to this turn for SQLite `gen_metadata` fallback lookup. */
+  acpSessionId?: string
+  /** `MAX(idx)` in `agy`'s `gen_metadata` table captured right before this turn's first prompt. */
+  usageDbBaselineMaxIdx?: number
+  /** True when the most recent `session/prompt` response on this turn carried numeric usage. */
+  lastPromptHadUsage?: boolean
 }
 
 interface BridgeSession {
@@ -291,7 +298,6 @@ interface BridgeSession {
   settlingPrompt?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
-  lastContextUsed?: number
   /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
@@ -453,13 +459,33 @@ function mergePromptUsage(
   }
 }
 
-function buildUsage(
-  raw?: AcpPromptResult["usage"],
-  activeContextUsed?: number,
-): LanguageModelV3Usage {
+function hasPromptUsageMetrics(raw?: AcpPromptResult["usage"]): boolean {
+  if (!raw || typeof raw !== "object") return false
+  const r = raw as Record<string, unknown>
+  const keys = [
+    "inputTokens",
+    "input_tokens",
+    "outputTokens",
+    "output_tokens",
+    "cachedReadTokens",
+    "cached_read_tokens",
+    "cachedWriteTokens",
+    "cached_write_tokens",
+    "thoughtTokens",
+    "thought_tokens",
+    "totalTokens",
+    "total_tokens",
+  ]
+  return keys.some((k) => {
+    const v = r[k]
+    return typeof v === "number" && Number.isFinite(v) && v >= 0
+  })
+}
+
+export function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
   const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
   const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined
   const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
   const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
   const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
@@ -470,26 +496,46 @@ function buildUsage(
     rawTotal !== undefined && rawOutput !== undefined
       ? Math.max(0, rawTotal - rawOutput)
       : undefined
-  const fallbackContext =
-    typeof activeContextUsed === "number" &&
-    Number.isFinite(activeContextUsed) &&
-    activeContextUsed > 0
-      ? activeContextUsed
-      : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
-  const cacheRead =
-    rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheRead, inputTotal)
-      : rawCacheRead
-  const cacheWrite =
-    rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
-      : rawCacheWrite
+  const rawCacheTotal = (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
+  // `agy acp` reports non-inclusive `inputTokens` (uncached input only) with
+  // `totalTokens === inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
+  // Only treat `rawInput` as inclusive of cache when `rawTotal` explicitly proves
+  // `rawTotal === rawInput + rawOutput` and `rawCacheTotal <= rawInput`.
+  const inputIsInclusive =
+    rawInput !== undefined &&
+    rawCacheTotal > 0 &&
+    rawCacheTotal <= rawInput &&
+    rawTotal !== undefined &&
+    rawOutput !== undefined &&
+    rawTotal === rawInput + rawOutput
+
+  let inputTotal: number | undefined
+  let cacheRead: number | undefined
+  let cacheWrite: number | undefined
+  let noCache: number | undefined
+
+  if (rawInput !== undefined && !inputIsInclusive) {
+    cacheRead = rawCacheRead
+    cacheWrite = rawCacheWrite
+    noCache = rawInput
+    inputTotal = rawInput + rawCacheTotal
+  } else {
+    inputTotal = rawInput ?? derivedInputFromTotal
+    cacheRead =
+      rawCacheRead !== undefined && inputTotal !== undefined
+        ? Math.min(rawCacheRead, inputTotal)
+        : rawCacheRead
+    cacheWrite =
+      rawCacheWrite !== undefined && inputTotal !== undefined
+        ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
+        : rawCacheWrite
+    noCache =
+      inputTotal !== undefined
+        ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
+        : undefined
+  }
+
   const outputTotal = rawOutput
-  const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
   const text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
   return {
@@ -652,6 +698,11 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly readUsageDbBaselineFn: (acpSessionId: string) => number | undefined
+  private readonly readUsageDbDeltaFn: (
+    acpSessionId: string,
+    baselineMaxIdx: number | undefined,
+  ) => AcpPromptResult["usage"] | undefined
   private readonly pluginConfig: ResolvedPluginConfig
   private readonly discoverAgyMcpsFn: (cwd: string) => readonly AgyMcpServerDescriptor[]
   private readonly relayedToolDrainTimeoutMs: number
@@ -679,6 +730,13 @@ export class SessionBridgeManager {
       readonly relayedToolDrainTimeoutMs?: number
       /** Injectable cross-process lease manager for tests; defaults to real `AcpSessionLeaseManager`. */
       readonly sessionLease?: AcpSessionLeaseManager
+      /** Injectable `agy` SQLite `gen_metadata` baseline reader for tests. */
+      readonly readUsageDbBaseline?: (acpSessionId: string) => number | undefined
+      /** Injectable `agy` SQLite `gen_metadata` delta reader for tests. */
+      readonly readUsageDbDelta?: (
+        acpSessionId: string,
+        baselineMaxIdx: number | undefined,
+      ) => AcpPromptResult["usage"] | undefined
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -686,6 +744,10 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
+    this.readUsageDbBaselineFn =
+      options?.readUsageDbBaseline ?? ((sid) => readAgyUsageBaselineMaxIdx(sid))
+    this.readUsageDbDeltaFn =
+      options?.readUsageDbDelta ?? ((sid, baseline) => readAgyUsageDelta(sid, baseline))
     this.pluginConfig =
       options?.pluginConfig ?? resolvePluginConfig((ctx as any)?.options as Record<string, unknown> | undefined)
     this.discoverAgyMcpsFn =
@@ -2156,7 +2218,6 @@ export class SessionBridgeManager {
         s.pendingDesyncReset = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -2260,7 +2321,6 @@ export class SessionBridgeManager {
         s.pendingDesyncReset = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -2444,7 +2504,7 @@ export class SessionBridgeManager {
         this.emitPart(turn, {
           type: "finish",
           finishReason: { unified: "stop", raw: "steered" },
-          usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+          usage: this.resolveTurnUsage(s, turn),
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
         const ctrl = this.detachController(turn)
@@ -2574,7 +2634,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: this.resolveTurnUsage(s, turn),
       ...meta,
     })
     const ctrl = this.detachController(turn)
@@ -3765,9 +3825,9 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
-        s.lastContextUsed = update.used
-      }
+      // `usage_update.used` reports current context-window occupancy (mostly
+      // cached prefix), not turn billing usage; never feed it into uncached
+      // input tokens.
       return
     }
 
@@ -4032,6 +4092,28 @@ export class SessionBridgeManager {
     turn.activeNativeTools.clear()
   }
 
+  private resolveTurnUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
+    if (turn.lastPromptHadUsage && hasPromptUsageMetrics(turn.promptResult?.usage)) {
+      return buildUsage(turn.promptResult?.usage)
+    }
+    const acpSid = turn.acpSessionId ?? s.acpSessionId
+    if (acpSid && turn.usageDbBaselineMaxIdx !== undefined) {
+      let dbDelta: AcpPromptResult["usage"] | undefined
+      try {
+        dbDelta = this.readUsageDbDeltaFn(acpSid, turn.usageDbBaselineMaxIdx)
+      } catch {
+        dbDelta = undefined
+      }
+      if (hasPromptUsageMetrics(dbDelta)) {
+        return buildUsage(dbDelta)
+      }
+    }
+    if (hasPromptUsageMetrics(turn.promptResult?.usage)) {
+      return buildUsage(turn.promptResult?.usage)
+    }
+    return buildUsage()
+  }
+
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
     turn.finished = true
     turn.pendingSteerCancel = false
@@ -4072,7 +4154,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
+      usage: this.resolveTurnUsage(s, turn),
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
 
@@ -4182,7 +4264,6 @@ export class SessionBridgeManager {
     let finished = false
     let abortedOnApiError = false
     let acpSessionId: string | undefined
-    let lastContextUsed: number | undefined
 
     const closeOpen = () => {
       if (!streamController) return
@@ -4207,11 +4288,6 @@ export class SessionBridgeManager {
       onUpdate: (_sid, update) => {
         if (finished || !streamController) return
         if (update.sessionUpdate === "usage_update") {
-          const used =
-            typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0
-              ? update.used
-              : undefined
-          if (used !== undefined) lastContextUsed = used
           return
         }
         if (update.sessionUpdate === "agent_thought_chunk") {
@@ -4409,6 +4485,12 @@ export class SessionBridgeManager {
         options.abortSignal?.addEventListener("abort", onAbort, { once: true })
 
         const activeSid = acpSessionId!
+        let isolatedUsageBaseline: number | undefined
+        try {
+          isolatedUsageBaseline = this.readUsageDbBaselineFn(activeSid)
+        } catch {
+          isolatedUsageBaseline = undefined
+        }
         proc
           .prompt(activeSid, promptBlocks)
           .then((promptRes) => {
@@ -4430,11 +4512,22 @@ export class SessionBridgeManager {
             const stopReason = promptRes?.stopReason
             const unified: LanguageModelV3FinishReason["unified"] =
               stopReason === "max_tokens" ? "length" : "stop"
+            let resolvedRawUsage = hasPromptUsageMetrics(promptRes?.usage)
+              ? promptRes?.usage
+              : undefined
+            if (!resolvedRawUsage && isolatedUsageBaseline !== undefined) {
+              try {
+                const dbDelta = this.readUsageDbDeltaFn(activeSid, isolatedUsageBaseline)
+                if (hasPromptUsageMetrics(dbDelta)) {
+                  resolvedRawUsage = dbDelta
+                }
+              } catch {}
+            }
             try {
               controller.enqueue({
                 type: "finish",
                 finishReason: { unified, raw: stopReason ?? "end_turn" },
-                usage: buildUsage(promptRes?.usage, lastContextUsed),
+                usage: buildUsage(resolvedRawUsage),
                 providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
               })
             } catch {}
@@ -4944,8 +5037,9 @@ export class SessionBridgeManager {
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
+          acpSessionId,
+          lastPromptHadUsage: false,
         }
-        s.lastContextUsed = undefined
         s.activeTurn = turn
         bridge.notifyChanged(sessionID)
 
@@ -4969,8 +5063,14 @@ export class SessionBridgeManager {
             void bridge.runPreambleDeliveredSet(s.sessionID, acpSessionId)
           }
           s.acpSessionHasDispatchedPrompt = true
+          try {
+            turn.usageDbBaselineMaxIdx = bridge.readUsageDbBaselineFn(acpSessionId)
+          } catch {
+            turn.usageDbBaselineMaxIdx = undefined
+          }
           const dispatchPrompt = (blocks: readonly AcpContentBlock[]) => {
             turn.promptSettled = false
+            turn.lastPromptHadUsage = false
             const pending = proc.prompt(acpSessionId, blocks)
             turn.promptPromise = pending
             // Track the in-flight prompt so a follow-up turn waits for a
@@ -4988,9 +5088,13 @@ export class SessionBridgeManager {
             pending
               .then((res) => {
                 if (turn.promptPromise !== pending) return
+                const resHasUsage = hasPromptUsageMetrics(res?.usage)
+                turn.lastPromptHadUsage = resHasUsage
                 turn.promptResult = {
                   stopReason: res?.stopReason ?? turn.promptResult?.stopReason,
-                  usage: mergePromptUsage(turn.promptResult?.usage, res?.usage),
+                  usage: resHasUsage
+                    ? mergePromptUsage(turn.promptResult?.usage, res?.usage)
+                    : turn.promptResult?.usage,
                 }
                 if (
                   turn.abortedOnApiError ||
