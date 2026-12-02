@@ -104,6 +104,8 @@ export function buildModelEntries(
 }
 
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+  let hasImage = false
+  let hasAttachment = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
     if (msg?.metadata?.source === ACP_NOTICE_METADATA_SOURCE) continue
@@ -113,9 +115,19 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
       .join(" ")
       .replace(/\s+/g, " ")
       .trim()
-    if (!text) continue
-    return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    if (text) {
+      return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    }
+    for (const part of msg.content) {
+      if (part?.type === "media" || part?.type === "file") {
+        hasAttachment = true
+        const mime = String(part?.media?.mediaType ?? part?.mediaType ?? "")
+        if (mime.startsWith("image/")) hasImage = true
+      }
+    }
   }
+  if (hasImage) return "Image message"
+  if (hasAttachment) return "Attachment"
   return undefined
 }
 
@@ -319,6 +331,23 @@ export default Plugin.define({
         }),
       )
 
+      // Auxiliary `session.generate` requests run outside the main agent loop:
+      // sanitize history for both ACP and non-ACP models and strip outer system
+      // instructions / tools for Antigravity without touching the main session's
+      // live contextSnapshot.
+      yield* ctx.session.hook("generate", (input) =>
+        Effect.sync(() => {
+          stripAcpNoticeMessages(input.messages)
+          if (input.model.providerID === ACP_PROVIDER_ID) {
+            sanitizeForAcpModel(input.messages as any[])
+            input.system = []
+            input.tools = {}
+          } else {
+            sanitizeForNonAcpModel(input.messages as any[])
+          }
+        }),
+      )
+
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(
         "model.request",
@@ -384,6 +413,16 @@ export default Plugin.define({
         Effect.sync(() => {
           bridge.handleSessionFork(String(input.sessionID))
         }),
+      )
+
+      // Reclaim idle child/subagent `agy acp` processes when no background jobs remain.
+      yield* ctx.session.hook("experimental.idle", (input) =>
+        Effect.promise(() =>
+          bridge.handleSessionIdle(
+            String(input.sessionID),
+            Array.isArray(input.background) ? input.background : [],
+          ),
+        ).pipe(Effect.catch(() => Effect.void)),
       )
 
       const postNotice = (sessionID: any, text: string, description?: string) => {
@@ -762,6 +801,9 @@ export default Plugin.define({
               "session.execution.interrupted",
               "session.execution.failed",
               "session.deleted",
+              "session.archived",
+              "session.moved",
+              "session.revert.committed",
               "session.inbox.enqueued",
               "session.inbox.delivery.changed",
               "session.instructions.updated",
@@ -778,6 +820,22 @@ export default Plugin.define({
                   bridge.markApiInstructionsDirty(sid)
                 }
                 return Effect.void
+              }
+              if (evt.type === "session.revert.committed") {
+                return Effect.promise(() => bridge.handleSessionRevert(sid))
+              }
+              if (evt.type === "session.moved") {
+                const nextDir = evt?.data?.location?.directory
+                return Effect.promise(() =>
+                  bridge.handleSessionMoved(
+                    sid,
+                    typeof nextDir === "string" ? nextDir : undefined,
+                  ),
+                )
+              }
+              if (evt.type === "session.archived") {
+                if (!bridge.hasSession(sid)) return Effect.void
+                return Effect.promise(() => bridge.handleSessionArchived(sid))
               }
               if (evt.type === "session.deleted") {
                 nonUserInboxIds.delete(sid)

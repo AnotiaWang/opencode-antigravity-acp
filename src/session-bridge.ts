@@ -1189,6 +1189,176 @@ export class SessionBridgeManager {
   }
 
   /**
+   * Handles OpenCode `session.revert.committed`: `agy acp` has no in-place
+   * trajectory rewind RPC, so invalidate the old `acpSessionId` (without
+   * respawning the live `agy` proc when already running) and force a clean
+   * plain-text handoff of the post-revert conversation history on the next turn.
+   * Also clears persisted storage when the session is not yet loaded in memory
+   * so a post-restart revert cannot resume the pre-revert ACP session.
+   */
+  async handleSessionRevert(sessionID: string): Promise<void> {
+    if (!sessionID || this.disposed) return
+    if (!this.sessions.has(sessionID)) {
+      await this.runStorageRemove(sessionID)
+      return
+    }
+    await this.softResetForHandoff(sessionID)
+    const cur = this.sessions.get(sessionID)
+    if (cur) {
+      cur.pendingFreshHandoff = true
+      this.notifyChanged(sessionID)
+    }
+  }
+
+  /**
+   * Handles OpenCode `session.moved` (e.g. moving a session into a git worktree):
+   * `agy acp` binds process cwd, `--add-dir` (`extraDirs`), and cwd-scoped MCP
+   * discovery at spawn time, so a directory change updates `s.cwd`, tears down
+   * the old process + persisted `acpSessionId`, and marks `pendingFreshHandoff`
+   * so the next turn spawns in the new directory with conversation handoff.
+   */
+  async handleSessionMoved(sessionID: string, nextDirectory?: string): Promise<void> {
+    if (!sessionID || this.disposed) return
+    let dir = typeof nextDirectory === "string" ? nextDirectory.trim() : ""
+    if (!dir) {
+      try {
+        const info = await Effect.runPromise(
+          this.ctx.session.get({ sessionID: sessionID as any }),
+        )
+        const resolved = (info as any)?.location?.directory ?? (info as any)?.directory
+        if (typeof resolved === "string") dir = resolved.trim()
+      } catch {}
+    }
+    if (!dir) return
+
+    const s = this.sessions.get(sessionID)
+    if (!s) {
+      // Session not active in memory: cold sessions don't store their previous
+      // cwd, so drop any stored ACP session id to guarantee the next turn
+      // spawns cleanly in the new directory (history recovers via text handoff).
+      await this.runStorageRemove(sessionID)
+      return
+    }
+    if (s.cwd === dir) return
+
+    s.cwd = dir
+    await this.resetSession(sessionID)
+    const cur = this.sessions.get(sessionID)
+    if (cur) {
+      cur.cwd = dir
+      cur.pendingFreshHandoff = true
+      this.ensureFreshDescriptors(cur)
+      this.notifyChanged(sessionID)
+    }
+  }
+
+  /**
+   * Disposes only the in-memory `agy acp` child process for an idle session
+   * while preserving its persisted `acpSessionId` so a future turn can
+   * seamlessly `session/resume`. Serializes with `ensureAcpSession` /
+   * `resetSession` via `s.resetLock` and never interrupts an active turn, an
+   * in-flight start, a settling prompt, or a foreground-reserved turn.
+   */
+  async parkSessionProc(sessionID: string): Promise<boolean> {
+    if (!sessionID || this.disposed) return false
+    const s = this.sessions.get(sessionID)
+    if (
+      !s ||
+      s.resetLock ||
+      s.activeTurn ||
+      s.startLock ||
+      s.settlingPrompt ||
+      (s.foregroundCount && s.foregroundCount > 0)
+    ) {
+      return false
+    }
+    this.untrackWarmedIdle(sessionID)
+    const proc = s.proc
+    const parkedAcpSid = s.acpSessionId
+    if (!proc) {
+      if (parkedAcpSid) {
+        this.releaseSessionLease(parkedAcpSid, s)
+      }
+      return false
+    }
+    let releasePark!: () => void
+    const parkGate = new Promise<void>((r) => {
+      releasePark = r
+    })
+    s.resetLock = parkGate
+    try {
+      this.intentionallyDisposed.add(proc)
+      this.activeProcs.delete(proc)
+      if (s.proc === proc) {
+        s.proc = undefined
+        s.lastModelId = undefined
+        s.lastModeApplied = undefined
+        s.systemPromptAppendSupported = undefined
+      }
+      if (!proc.isClosed) {
+        try {
+          await proc.dispose()
+        } catch {}
+      }
+      if (parkedAcpSid && !s.proc && !s.startLock) {
+        this.releaseSessionLease(parkedAcpSid, s)
+      }
+    } finally {
+      if (s.resetLock === parkGate) s.resetLock = undefined
+      releasePark()
+    }
+    this.notifyChanged(sessionID)
+    return true
+  }
+
+  /**
+   * Handles OpenCode `session.archived`: parks any idle `agy acp` process to
+   * free memory while keeping the persisted `acpSessionId` resumable.
+   */
+  async handleSessionArchived(sessionID: string): Promise<void> {
+    if (!sessionID || this.disposed) return
+    if (!this.sessions.has(sessionID)) return
+    await this.parkSessionProc(sessionID)
+  }
+
+  /**
+   * Handles OpenCode `experimental.idle`: reclaims idle `agy acp` child
+   * processes for child/subagent sessions (those with a `parentID`) once no
+   * background work remains. Main top-level sessions stay warm for fast replies.
+   */
+  async handleSessionIdle(
+    sessionID: string,
+    background: ReadonlyArray<unknown> = [],
+  ): Promise<void> {
+    if (!sessionID || this.disposed || background.length > 0) return
+    const s = this.sessions.get(sessionID)
+    if (
+      !s ||
+      !s.proc ||
+      s.proc.isClosed ||
+      s.activeTurn ||
+      s.startLock ||
+      s.settlingPrompt ||
+      (s.foregroundCount && s.foregroundCount > 0)
+    ) {
+      return
+    }
+    let parentID: unknown
+    try {
+      const info = await Effect.runPromise(
+        this.ctx.session.get({ sessionID: sessionID as any }),
+      )
+      parentID = (info as any)?.parentID
+    } catch {
+      return
+    }
+    if (typeof parentID !== "string" || parentID.length === 0) {
+      return
+    }
+    await this.parkSessionProc(sessionID)
+  }
+
+  /**
    * Snapshots OpenCode's configured MCP servers (read-only) so users can opt in
    * to passing specific servers directly to `agy acp` in `session/new`.
    */
@@ -1745,13 +1915,7 @@ export class SessionBridgeManager {
       try {
         await proc.initialize()
         if (this.disposed) throw new PluginDisposedError()
-        try {
-          const authRes = await proc.authenticate()
-          this.capturePlanTier(authRes)
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
-        }
+        await this.authenticateProc(proc)
         if (this.disposed) throw new PluginDisposedError()
         if (proc.isClosed) throw new Error("warmed agy acp closed before use")
         this.warmSpare = {
@@ -1776,13 +1940,41 @@ export class SessionBridgeManager {
     return this.warmSpareLock
   }
 
+  private async authenticateProc(proc: AcpProcess): Promise<void> {
+    try {
+      const authRes = await proc.authenticate()
+      this.capturePlanTier(authRes)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
+    }
+  }
+
+  private async applyAcpModelTarget(
+    proc: AcpProcess,
+    acpSessionId: string,
+    target: ReturnType<typeof resolveAcpModelTarget>,
+  ): Promise<void> {
+    try {
+      await proc.setModel(acpSessionId, target.acpModelId)
+    } catch {
+      // Fallback to configOptions if combined ID isn't accepted on a model update
+      await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
+      if (target.thoughtLevel) {
+        await proc
+          .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
+          .catch(() => {})
+      }
+    }
+  }
+
   private async trackWarmedIdle(sessionID: string): Promise<void> {
     if (this.disposed) return
     const s = this.sessions.get(sessionID)
     // Only genuinely idle warmed sessions count: an in-flight start, a live
     // turn, a foreground reservation, a dead proc, or a torn-down session
     // means there's nothing to bound.
-    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || !s.acpSessionId) return
+    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || s.resetLock || s.settlingPrompt || !s.acpSessionId) return
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
@@ -1790,38 +1982,19 @@ export class SessionBridgeManager {
         const v = this.sessions.get(id)
         return (
           !!v &&
+          !v.resetLock &&
           !v.activeTurn &&
           !v.startLock &&
+          !v.settlingPrompt &&
           !(v.foregroundCount && v.foregroundCount > 0) &&
           v.proc &&
           !v.proc.isClosed
         )
       })
       if (!victimID) break
-      // Re-verify immediately before teardown so a turn that just started is
-      // never interrupted by eviction.
-      const victim = this.sessions.get(victimID)
-      if (!victim || victim.activeTurn || victim.startLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
       this.untrackWarmedIdle(victimID)
       try {
-        // LRU eviction disposes ONLY the in-memory proc and clears s.proc —
-        // it must NOT call resetSession / runStorageRemove, which would erase
-        // the persisted acpSessionId needed for a later resume.
-        const proc = victim.proc
-        const evictedAcpSid = victim.acpSessionId
-        if (proc) {
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
-          if (victim.proc === proc) victim.proc = undefined
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose()
-            } catch {}
-          }
-        }
-        if (evictedAcpSid && !victim.proc && !victim.startLock) {
-          this.releaseSessionLease(evictedAcpSid, victim)
-        }
+        await this.parkSessionProc(victimID)
       } catch {}
     }
   }
@@ -2825,13 +2998,7 @@ export class SessionBridgeManager {
           // Explicit ACP auth: gemini-api-key when GEMINI_API_KEY is set,
           // else ANTIGRAVITY_ACP_AUTH_METHOD override, else oauth-personal.
           // Benign already-authenticated errors are ignored so cached/env auth works.
-          try {
-            const authRes = await proc.authenticate()
-            this.capturePlanTier(authRes)
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err)
-            if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
-          }
+          await this.authenticateProc(proc)
         }
         if (this.disposed) throw new PluginDisposedError()
         // Unbounded waits above (initialize/authenticate, possibly gated for a
@@ -3321,7 +3488,13 @@ export class SessionBridgeManager {
       this.scheduleFlushToolCalls(s, turn)
     })
     if (result.isError) return undefined
-    const parsed = parseQuestionToolAnswers(result.content.map((c) => c.text).join("\n"), questions)
+    const parsed = parseQuestionToolAnswers(
+      result.content
+        .filter((c): c is { readonly type: "text"; readonly text: string } => c.type === "text")
+        .map((c) => c.text)
+        .join("\n"),
+      questions,
+    )
     if (!parsed) this.diag(s, "question bridge: could not parse OpenCode answers")
     return parsed
   }
@@ -3948,6 +4121,366 @@ export class SessionBridgeManager {
     })
   }
 
+  /**
+   * Executes a transient `kind: "generate"` or sessionless request in a
+   * dedicated, short-lived `agy acp` session without touching or mutating any
+   * main session's `acpSessionId`, `activeTurn`, `contextSnapshot`, or storage.
+   */
+  private async runIsolatedGenerateStream(input: {
+    readonly modelID: string
+    readonly variant?: string
+    readonly parentSessionID?: string
+    readonly options: LanguageModelV3CallOptions
+  }): Promise<{ readonly stream: ReadableStream<LanguageModelV3StreamPart> }> {
+    const { modelID, variant, parentSessionID, options } = input
+    options.abortSignal?.throwIfAborted()
+    if (this.disposed) {
+      return {
+        stream: this.createImmediateTextStream(
+          "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
+          "plugin_disposed",
+        ),
+      }
+    }
+
+    await this.loadPersistedCooldown()
+    const activeCooldown = this.cooldownForModel(modelID)
+    if (activeCooldown) {
+      const secs = Math.ceil((activeCooldown.until - Date.now()) / 1000)
+      return {
+        stream: this.createImmediateTextStream(
+          `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${activeCooldown.reason}) to protect your account from retry loops.`,
+          "circuit_open",
+        ),
+      }
+    }
+
+    let cwd = parentSessionID ? this.sessions.get(parentSessionID)?.cwd : undefined
+    if (!cwd && parentSessionID) {
+      try {
+        const info = await Effect.runPromise(
+          this.ctx.session.get({ sessionID: parentSessionID as any }),
+        )
+        const dir = (info as any)?.location?.directory ?? (info as any)?.directory
+        if (typeof dir === "string" && dir.trim().length > 0) {
+          cwd = dir.trim()
+        }
+      } catch {}
+    }
+    cwd = cwd || this.defaultCwd
+
+    const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
+    const promptBlocks =
+      nonSystemTurnCount > 1
+        ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
+        : buildThinAcpPromptBlocks(options.prompt)
+
+    let streamController: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
+    let openTextId: string | undefined
+    let openReasoningId: string | undefined
+    let partSeq = 0
+    let finished = false
+    let abortedOnApiError = false
+    let acpSessionId: string | undefined
+    let lastContextUsed: number | undefined
+
+    const closeOpen = () => {
+      if (!streamController) return
+      if (openReasoningId) {
+        try {
+          streamController.enqueue({ type: "reasoning-end", id: openReasoningId })
+        } catch {}
+        openReasoningId = undefined
+      }
+      if (openTextId) {
+        try {
+          streamController.enqueue({ type: "text-end", id: openTextId })
+        } catch {}
+        openTextId = undefined
+      }
+    }
+
+    const proc = this.createProcFn({
+      cwd,
+      dangerouslySkipPermissions: false,
+      sandbox: this.pluginConfig.sandbox,
+      onUpdate: (_sid, update) => {
+        if (finished || !streamController) return
+        if (update.sessionUpdate === "usage_update") {
+          const used =
+            typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0
+              ? update.used
+              : undefined
+          if (used !== undefined) lastContextUsed = used
+          return
+        }
+        if (update.sessionUpdate === "agent_thought_chunk") {
+          const content = update.content
+          const text =
+            content && !Array.isArray(content) && typeof (content as { readonly text?: unknown }).text === "string"
+              ? ((content as { readonly text: string }).text)
+              : ""
+          if (!text) return
+          if (openTextId) {
+            try {
+              streamController.enqueue({ type: "text-end", id: openTextId })
+            } catch {}
+            openTextId = undefined
+          }
+          if (!openReasoningId) {
+            openReasoningId = `r_${++partSeq}`
+            try {
+              streamController.enqueue({ type: "reasoning-start", id: openReasoningId })
+            } catch {}
+          }
+          try {
+            streamController.enqueue({ type: "reasoning-delta", id: openReasoningId, delta: text })
+          } catch {}
+          return
+        }
+        if (update.sessionUpdate === "agent_message_chunk") {
+          const content = update.content
+          const text =
+            content && !Array.isArray(content) && typeof (content as { readonly text?: unknown }).text === "string"
+              ? ((content as { readonly text: string }).text)
+              : ""
+          if (!text) return
+          if (API_ERROR_ABORT_PATTERN.test(text)) {
+            abortedOnApiError = true
+            finished = true
+            const bucket = isGlobalBreakerError(text) ? "global" : quotaBucketForModel(modelID)
+            const rec = this.tripCircuitBreaker(text, bucket)
+            if (acpSessionId && !proc.isClosed) {
+              try {
+                proc.notifyCancel(acpSessionId)
+              } catch {}
+            }
+            closeOpen()
+            try {
+              streamController.enqueue({
+                type: "error",
+                error: new Error(
+                  `Antigravity ACP halted generate immediately after upstream error (${rec.reason}).`,
+                ),
+              })
+            } catch {}
+            try {
+              streamController.close()
+            } catch {}
+            streamController = undefined
+            if (!proc.isClosed && typeof (proc as any).killImmediate === "function") {
+              try {
+                proc.killImmediate()
+              } catch {}
+            }
+            void runCleanup()
+            return
+          }
+          if (openReasoningId) {
+            try {
+              streamController.enqueue({ type: "reasoning-end", id: openReasoningId })
+            } catch {}
+            openReasoningId = undefined
+          }
+          if (!openTextId) {
+            openTextId = `t_${++partSeq}`
+            try {
+              streamController.enqueue({ type: "text-start", id: openTextId })
+            } catch {}
+          }
+          try {
+            streamController.enqueue({ type: "text-delta", id: openTextId, delta: text })
+          } catch {}
+        }
+      },
+      onPermissionRequest: async () => ({ outcome: "cancelled" }),
+      onElicitation: async () => ({ action: "cancel" }),
+    })
+    this.activeProcs.add(proc)
+
+    const cleanupProc = async () => {
+      this.intentionallyDisposed.add(proc)
+      this.activeProcs.delete(proc)
+      const sidToClose = acpSessionId
+      acpSessionId = undefined
+      if (sidToClose && !proc.isClosed) {
+        try {
+          await proc.closeSession(sidToClose)
+        } catch {}
+      }
+      if (!proc.isClosed) {
+        try {
+          await proc.dispose()
+        } catch {}
+      }
+    }
+
+    let cleanupOnce: Promise<void> | undefined
+    const runCleanup = () => {
+      cleanupOnce ??= cleanupProc()
+      return cleanupOnce
+    }
+
+    let startupAborted = false
+    const onStartupAbort = () => {
+      startupAborted = true
+      if (acpSessionId && !proc.isClosed) {
+        try {
+          proc.notifyCancel(acpSessionId)
+        } catch {}
+      }
+      void runCleanup()
+    }
+    options.abortSignal?.addEventListener("abort", onStartupAbort, { once: true })
+
+    try {
+      await proc.initialize()
+      if (this.disposed) throw new PluginDisposedError()
+      options.abortSignal?.throwIfAborted()
+      await this.authenticateProc(proc)
+      if (this.disposed) throw new PluginDisposedError()
+      options.abortSignal?.throwIfAborted()
+
+      const res = await proc.newSession({ cwd, mcpServers: [] })
+      this.capturePlanTier(res)
+      if (!res?.sessionId) {
+        throw new Error("empty sessionId from isolated ACP generate session")
+      }
+      acpSessionId = String(res.sessionId)
+
+      const target = resolveAcpModelTarget(this.catalog, modelID, variant)
+      await this.applyAcpModelTarget(proc, acpSessionId, target)
+      if (this.disposed) throw new PluginDisposedError()
+      options.abortSignal?.throwIfAborted()
+    } catch (err) {
+      await runCleanup()
+      if (startupAborted || options.abortSignal?.aborted) {
+        throw options.abortSignal?.reason ?? (err instanceof Error ? err : new Error("Aborted"))
+      }
+      if (err instanceof PluginDisposedError || this.disposed) {
+        return {
+          stream: this.createImmediateTextStream(
+            "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
+            "plugin_disposed",
+          ),
+        }
+      }
+      if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        const msg = err instanceof Error ? err.message : String(err)
+        return {
+          stream: this.createImmediateTextStream(msg, "agy_unavailable"),
+        }
+      }
+      throw err
+    } finally {
+      options.abortSignal?.removeEventListener("abort", onStartupAbort)
+    }
+
+    const stream = new ReadableStream<LanguageModelV3StreamPart>({
+      start: (controller) => {
+        streamController = controller
+        try {
+          controller.enqueue({ type: "stream-start", warnings: [] })
+        } catch {}
+
+        const onAbort = () => {
+          if (finished) return
+          finished = true
+          if (acpSessionId && !proc.isClosed) {
+            void proc.cancel(acpSessionId).catch(() => {})
+          }
+          closeOpen()
+          try {
+            controller.enqueue({
+              type: "error",
+              error: options.abortSignal?.reason ?? new Error("Aborted"),
+            })
+          } catch {}
+          try {
+            controller.close()
+          } catch {}
+          streamController = undefined
+          void runCleanup()
+        }
+        if (options.abortSignal?.aborted) {
+          onAbort()
+          return
+        }
+        options.abortSignal?.addEventListener("abort", onAbort, { once: true })
+
+        const activeSid = acpSessionId!
+        proc
+          .prompt(activeSid, promptBlocks)
+          .then((promptRes) => {
+            if (finished) return
+            finished = true
+            closeOpen()
+            if (abortedOnApiError) {
+              try {
+                controller.enqueue({
+                  type: "error",
+                  error: new Error("Antigravity ACP rate limit / quota error during generate."),
+                })
+              } catch {}
+              try {
+                controller.close()
+              } catch {}
+              return
+            }
+            const stopReason = promptRes?.stopReason
+            const unified: LanguageModelV3FinishReason["unified"] =
+              stopReason === "max_tokens" ? "length" : "stop"
+            try {
+              controller.enqueue({
+                type: "finish",
+                finishReason: { unified, raw: stopReason ?? "end_turn" },
+                usage: buildUsage(promptRes?.usage, lastContextUsed),
+                providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+              })
+            } catch {}
+            try {
+              controller.close()
+            } catch {}
+          })
+          .catch((err) => {
+            if (finished) return
+            finished = true
+            const error = err instanceof Error ? err : new Error(String(err))
+            if (API_ERROR_ABORT_PATTERN.test(error.message)) {
+              const bucket = isGlobalBreakerError(error.message)
+                ? "global"
+                : quotaBucketForModel(modelID)
+              this.tripCircuitBreaker(error.message, bucket)
+            }
+            closeOpen()
+            try {
+              controller.enqueue({ type: "error", error })
+            } catch {}
+            try {
+              controller.close()
+            } catch {}
+          })
+          .finally(() => {
+            options.abortSignal?.removeEventListener("abort", onAbort)
+            streamController = undefined
+            void runCleanup()
+          })
+      },
+      cancel: () => {
+        if (!finished) {
+          finished = true
+          if (acpSessionId && !proc.isClosed) {
+            void proc.cancel(acpSessionId).catch(() => {})
+          }
+        }
+        streamController = undefined
+        return runCleanup()
+      },
+    })
+
+    return { stream }
+  }
+
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
     return {
@@ -3996,8 +4529,19 @@ export class SessionBridgeManager {
           }
         }
         const hdrs = options.headers ?? {}
-        const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
+        const rawSessionID = String(hdrs["x-opencode-session-id"] ?? "").trim()
+        const requestKind = String(hdrs["x-opencode-request-kind"] ?? "").trim()
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        const isAuxiliaryRequest = requestKind.length > 0 && requestKind !== "primary"
+        if (isAuxiliaryRequest || !rawSessionID) {
+          return bridge.runIsolatedGenerateStream({
+            modelID,
+            variant,
+            parentSessionID: rawSessionID || undefined,
+            options,
+          })
+        }
+        const sessionID = rawSessionID
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -4031,17 +4575,18 @@ export class SessionBridgeManager {
                       pending.abortCleanup?.()
                     } catch {}
                     pending.abortCleanup = undefined
-                    const res = matchedResults.get(callId) ?? {
-                      text: "Tool result missing for " + callId,
-                      isError: true,
-                    }
+                    const res = matchedResults.get(callId)
                     if (pending.userQuestion && pending.nativeToolCallId) {
                       existingTurn.activeRelayedTools.add(pending.nativeToolCallId)
                     }
-                    pending.resolve({
-                      content: [{ type: "text", text: res.text }],
-                      isError: res.isError,
-                    })
+                    pending.resolve(
+                      res
+                        ? { content: res.content, isError: res.isError }
+                        : {
+                            content: [{ type: "text", text: "Tool result missing for " + callId }],
+                            isError: true,
+                          },
+                    )
                   } else {
                     try {
                       pending.abortCleanup?.()
@@ -4089,17 +4634,18 @@ export class SessionBridgeManager {
                   pending.abortCleanup?.()
                 } catch {}
                 pending.abortCleanup = undefined
-                const res = matchedResults.get(callId) ?? {
-                  text: "Tool result missing for " + callId,
-                  isError: true,
-                }
+                const res = matchedResults.get(callId)
                 if (pending.userQuestion && pending.nativeToolCallId) {
                   existingTurn.activeRelayedTools.add(pending.nativeToolCallId)
                 }
-                pending.resolve({
-                  content: [{ type: "text", text: res.text }],
-                  isError: res.isError,
-                })
+                pending.resolve(
+                  res
+                    ? { content: res.content, isError: res.isError }
+                    : {
+                        content: [{ type: "text", text: "Tool result missing for " + callId }],
+                        isError: true,
+                      },
+                )
               } else {
                 try {
                   pending.abortCleanup?.()
@@ -4315,17 +4861,7 @@ export class SessionBridgeManager {
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
         const applyModelTarget = async (): Promise<void> => {
           if (s.lastModelId !== target.acpModelId) {
-            try {
-              await proc.setModel(acpSessionId, target.acpModelId)
-            } catch {
-              // Fallback to configOptions if combined ID isn't accepted on a model update
-              await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
-              if (target.thoughtLevel) {
-                await proc
-                  .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
-                  .catch(() => {})
-              }
-            }
+            await bridge.applyAcpModelTarget(proc, acpSessionId, target)
             s.lastModelId = target.acpModelId
           }
         }

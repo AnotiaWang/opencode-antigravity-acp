@@ -3,8 +3,17 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 import type { AcpContentBlock } from "./acp-client.js"
+import type { McpToolResultContentBlock } from "./mcp-relay.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
+
+/**
+ * Exact text markers OpenCode's AI SDK adapter emits when lifting `image/*` or
+ * `application/pdf` attachments out of a `role: "tool"` result into a synthetic
+ * trailing `role: "user"` message.
+ */
+export const OPENCODE_TOOL_MEDIA_USER_PREFIX = "Attached media from tool result:"
+export const OPENCODE_TOOL_MEDIA_PLACEHOLDER = "Media attached in the following user message."
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
@@ -204,21 +213,161 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
   return out
 }
 
+export interface ExtractedToolResult {
+  readonly text: string
+  readonly content: ReadonlyArray<McpToolResultContentBlock>
+  readonly isError: boolean
+}
+
+/**
+ * Detects the synthetic `role: "user"` message that OpenCode's AI SDK bridge
+ * appends immediately after a contiguous `role: "tool"` block whenever a tool
+ * result contained `image/*` or `application/pdf` attachments:
+ * `{ role: "user", content: [{ type: "text", text: "Attached media from tool result:" }, ...files] }`.
+ */
+export function isSyntheticToolResultMediaMessage(
+  msg: LanguageModelV3Prompt[number] | undefined,
+): boolean {
+  if (!msg || msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length < 2) {
+    return false
+  }
+  const first = msg.content[0]
+  if (!first || first.type !== "text" || first.text !== OPENCODE_TOOL_MEDIA_USER_PREFIX) {
+    return false
+  }
+  for (let i = 1; i < msg.content.length; i++) {
+    if (msg.content[i]?.type !== "file") return false
+  }
+  return true
+}
+
+function extractMediaBlocksFromSyntheticUserMessage(
+  msg: LanguageModelV3Prompt[number],
+): McpToolResultContentBlock[] {
+  if (msg.role !== "user" || !Array.isArray(msg.content)) return []
+  const out: McpToolResultContentBlock[] = []
+  for (let i = 1; i < msg.content.length; i++) {
+    const part = msg.content[i]
+    if (!part || part.type !== "file") continue
+    const b64 = fileDataToBase64(part.data)
+    if (part.mediaType.startsWith("image/") && b64) {
+      out.push({ type: "image", data: b64, mimeType: part.mediaType })
+    } else {
+      out.push({
+        type: "text",
+        text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
+      })
+    }
+  }
+  return out
+}
+
+function summarizeMcpContentBlocksText(blocks: readonly McpToolResultContentBlock[]): string {
+  return blocks
+    .map((block) =>
+      block.type === "text" ? block.text : `[Attachment ${block.mimeType}]`,
+    )
+    .join("\n")
+}
+
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
   expectedCallIds: ReadonlySet<string>,
-): Map<string, { text: string; isError: boolean }> {
-  const results = new Map<string, { text: string; isError: boolean }>()
+): Map<string, ExtractedToolResult> {
+  const results = new Map<string, ExtractedToolResult>()
+  const matchedToolPositions = new Map<string, { readonly msgIdx: number; readonly partIdx: number }>()
+
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]
     if (msg.role !== "tool" && msg.role !== "assistant") continue
-    for (const part of msg.content) {
+    for (let partIdx = 0; partIdx < msg.content.length; partIdx++) {
+      const part = msg.content[partIdx]
       if (part.type !== "tool-result") continue
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
       results.set(part.toolCallId, formatToolResultOutput(part.output))
+      if (msg.role === "tool") {
+        matchedToolPositions.set(part.toolCallId, { msgIdx: i, partIdx })
+      }
     }
     if (results.size >= expectedCallIds.size) break
   }
+
+  // Re-attach media that OpenCode's AI SDK adapter lifted out of contiguous
+  // `role: "tool"` messages into an immediately following synthetic user message.
+  if (matchedToolPositions.size > 0) {
+    const blocksByEnd = new Map<
+      number,
+      Array<{ readonly callId: string; readonly msgIdx: number; readonly partIdx: number }>
+    >()
+    for (const [callId, pos] of matchedToolPositions) {
+      let blockEnd = pos.msgIdx
+      while (blockEnd + 1 < prompt.length && prompt[blockEnd + 1].role === "tool") {
+        blockEnd++
+      }
+      const list = blocksByEnd.get(blockEnd) ?? []
+      list.push({ callId, msgIdx: pos.msgIdx, partIdx: pos.partIdx })
+      blocksByEnd.set(blockEnd, list)
+    }
+
+    for (const [blockEnd, entries] of blocksByEnd) {
+      const nextMsg = prompt[blockEnd + 1]
+      if (!isSyntheticToolResultMediaMessage(nextMsg)) continue
+      const mediaBlocks = extractMediaBlocksFromSyntheticUserMessage(nextMsg)
+      if (mediaBlocks.length === 0) continue
+
+      // Preserve exact forward prompt order (msgIdx ASC, partIdx ASC) so 1-to-1
+      // attribution matches tool order across single or multiple tool messages.
+      const orderedCallIds = [...entries]
+        .sort((a, b) => a.msgIdx - b.msgIdx || a.partIdx - b.partIdx)
+        .map((e) => e.callId)
+      const placeholderCallIds = orderedCallIds.filter((id) => {
+        const res = results.get(id)
+        return res?.text.trim() === OPENCODE_TOOL_MEDIA_PLACEHOLDER
+      })
+
+      const attachToCall = (callId: string, extra: readonly McpToolResultContentBlock[]) => {
+        const cur = results.get(callId)
+        if (!cur || extra.length === 0) return
+        const baseBlocks = cur.content.filter(
+          (b) => !(b.type === "text" && b.text.trim() === OPENCODE_TOOL_MEDIA_PLACEHOLDER),
+        )
+        const merged = [...baseBlocks, ...extra]
+        results.set(callId, {
+          text: summarizeMcpContentBlocksText(merged),
+          content: merged,
+          isError: cur.isError,
+        })
+      }
+
+      if (placeholderCallIds.length === 1) {
+        attachToCall(placeholderCallIds[0], mediaBlocks)
+      } else if (
+        placeholderCallIds.length > 1 &&
+        placeholderCallIds.length === mediaBlocks.length
+      ) {
+        for (let k = 0; k < placeholderCallIds.length; k++) {
+          attachToCall(placeholderCallIds[k], [mediaBlocks[k]])
+        }
+      } else if (placeholderCallIds.length > 1) {
+        const targetCallId = placeholderCallIds[placeholderCallIds.length - 1]
+        for (const siblingId of placeholderCallIds) {
+          if (siblingId === targetCallId) continue
+          const sibling = results.get(siblingId)
+          if (!sibling) continue
+          const note = "Media attached in sibling tool result."
+          results.set(siblingId, {
+            text: note,
+            content: [{ type: "text", text: note }],
+            isError: sibling.isError,
+          })
+        }
+        attachToCall(targetCallId, mediaBlocks)
+      } else if (orderedCallIds.length > 0) {
+        attachToCall(orderedCallIds[orderedCallIds.length - 1], mediaBlocks)
+      }
+    }
+  }
+
   return results
 }
 
@@ -227,6 +376,10 @@ export function extractToolResultsFromPrompt(
  * the last message carrying a matched `tool-result` for `expectedCallIds` (for
  * example, when OpenCode delivers a queued `steer` user message at a Code Mode
  * or `ask_question` tool-result boundary).
+ *
+ * Ignores OpenCode's synthetic tool-result media carrier message immediately
+ * following the contiguous `role: "tool"` block so tools returning images do
+ * not falsely trigger a steer cancellation.
  */
 export function hasTrailingUserMessageAfterToolResults(
   prompt: LanguageModelV3Prompt,
@@ -246,9 +399,17 @@ export function hasTrailingUserMessageAfterToolResults(
   }
   if (lastMatchedIdx < 0) return false
 
-  for (let i = lastMatchedIdx + 1; i < prompt.length; i++) {
+  let toolBlockEnd = lastMatchedIdx
+  if (prompt[lastMatchedIdx].role === "tool") {
+    while (toolBlockEnd + 1 < prompt.length && prompt[toolBlockEnd + 1].role === "tool") {
+      toolBlockEnd++
+    }
+  }
+
+  for (let i = toolBlockEnd + 1; i < prompt.length; i++) {
     const msg = prompt[i]
     if (msg.role !== "user" || !Array.isArray(msg.content)) continue
+    if (i === toolBlockEnd + 1 && isSyntheticToolResultMediaMessage(msg)) continue
     const hasContent = msg.content.some((part) =>
       part.type === "text" ? part.text.trim().length > 0 : true,
     )
@@ -257,42 +418,61 @@ export function hasTrailingUserMessageAfterToolResults(
   return false
 }
 
-function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
-  text: string
-  isError: boolean
-} {
+function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): ExtractedToolResult {
   switch (output.type) {
     case "text":
-      return { text: output.value, isError: false }
-    case "json":
-      return { text: JSON.stringify(output.value), isError: false }
-    case "error-text":
-      return { text: output.value, isError: true }
-    case "error-json":
-      return { text: JSON.stringify(output.value), isError: true }
-    case "execution-denied":
-      return {
-        text: output.reason ? `Tool execution denied: ${output.reason}` : "Tool execution denied",
-        isError: true,
-      }
-    case "content": {
-      const text = output.value
-        .map((c) => {
-          if (c.type === "text") return c.text
-          if (c.type === "file-data" || c.type === "image-data") {
-            const fname = "filename" in c ? c.filename : undefined
-            return `[Attachment ${c.mediaType}${fname ? `: ${fname}` : ""}]`
-          }
-          if (c.type === "file-url" || c.type === "image-url") {
-            return `[Attachment URL: ${c.url}]`
-          }
-          return "[Attachment]"
-        })
-        .join("\n")
-      return { text, isError: false }
+      return { text: output.value, content: [{ type: "text", text: output.value }], isError: false }
+    case "json": {
+      const text = JSON.stringify(output.value)
+      return { text, content: [{ type: "text", text }], isError: false }
     }
-    default:
-      return { text: stringifyCompact(output), isError: false }
+    case "error-text":
+      return { text: output.value, content: [{ type: "text", text: output.value }], isError: true }
+    case "error-json": {
+      const text = JSON.stringify(output.value)
+      return { text, content: [{ type: "text", text }], isError: true }
+    }
+    case "execution-denied": {
+      const text = output.reason
+        ? `Tool execution denied: ${output.reason}`
+        : "Tool execution denied"
+      return { text, content: [{ type: "text", text }], isError: true }
+    }
+    case "content": {
+      const blocks: McpToolResultContentBlock[] = []
+      for (const c of output.value) {
+        if (c.type === "text") {
+          blocks.push({ type: "text", text: c.text })
+        } else if (c.type === "image-data" || c.type === "file-data") {
+          const b64 = fileDataToBase64(c.data)
+          if (c.mediaType.startsWith("image/") && b64) {
+            blocks.push({ type: "image", data: b64, mimeType: c.mediaType })
+          } else {
+            const fname = "filename" in c ? c.filename : undefined
+            blocks.push({
+              type: "text",
+              text: `[Attachment ${c.mediaType}${fname ? `: ${fname}` : ""}]`,
+            })
+          }
+        } else if (c.type === "file-url" || c.type === "image-url") {
+          blocks.push({ type: "text", text: `[Attachment URL: ${c.url}]` })
+        } else {
+          blocks.push({ type: "text", text: "[Attachment]" })
+        }
+      }
+      if (blocks.length === 0) {
+        blocks.push({ type: "text", text: "" })
+      }
+      return {
+        text: summarizeMcpContentBlocksText(blocks),
+        content: blocks,
+        isError: false,
+      }
+    }
+    default: {
+      const text = stringifyCompact(output)
+      return { text, content: [{ type: "text", text }], isError: false }
+    }
   }
 }
 
@@ -486,6 +666,17 @@ function findTrailingUserMessageRange(
   while (startIdx > 0 && nonSystem[startIdx - 1].role === "user") {
     startIdx--
   }
+  // If a real user message follows OpenCode's synthetic tool-result media
+  // carrier (e.g. steering right after a tool returned an image), skip the
+  // carrier so the tool's image isn't re-sent as a duplicate human turn.
+  if (
+    startIdx < endIdx &&
+    startIdx > 0 &&
+    nonSystem[startIdx - 1].role === "tool" &&
+    isSyntheticToolResultMediaMessage(nonSystem[startIdx])
+  ) {
+    startIdx++
+  }
   return { startIdx, endIdx }
 }
 
@@ -657,6 +848,9 @@ export function buildTextOnlyHandoffPromptBlocks(
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
     if (isLocalStatusMessage(msg as any)) continue
+    // OpenCode's synthetic tool-result media carrier only holds attachments
+    // for a dropped tool-result; don't replay its bare prefix as a user turn.
+    if (isSyntheticToolResultMediaMessage(msg)) continue
     const text = extractHistoryText(msg)
     if (!text) continue
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
