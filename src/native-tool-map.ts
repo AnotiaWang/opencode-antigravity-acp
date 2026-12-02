@@ -1,7 +1,6 @@
 interface FieldMapping {
   readonly aliases: readonly string[]
   readonly required?: boolean
-  readonly fromChunk?: boolean
   readonly number?: true
   readonly differenceFrom?: string
 }
@@ -11,7 +10,6 @@ interface ToolMapping {
   readonly kind?: string
   readonly kindRequiresField?: string
   readonly toolName: string
-  readonly firstChunk?: readonly string[]
   readonly fields: Readonly<Record<string, FieldMapping>>
 }
 
@@ -43,11 +41,8 @@ const toolMappings: readonly ToolMapping[] = [
   },
   {
     names: ["edit_file", "replace_file_content", "multi_replace_file_content"], kind: "edit", toolName: "edit",
-    firstChunk: ["ReplacementChunks", "chunks"],
     fields: {
       filePath: { aliases: ["TargetFile", "path"], required: true },
-      oldString: { aliases: ["TargetContent", "old_string", "Target"], fromChunk: true, required: true },
-      newString: { aliases: ["ReplacementContent", "new_string", "Replacement"], fromChunk: true, required: true },
     },
   },
   {
@@ -112,12 +107,9 @@ export function mapNativeTool(name: string, kind: string | undefined, rawInput: 
         || args.string(...row.fields[row.kindRequiresField].aliases) !== undefined))
   if (!mapping) return legacy
 
-  const chunks = mapping.firstChunk && args.array(...mapping.firstChunk)
-  const replacement = chunks?.length ? fields(chunks[0]) : args
   const input: Record<string, unknown> = {}
   for (const [key, spec] of Object.entries(mapping.fields)) {
-    const source = spec.fromChunk ? replacement : args
-    let value = spec.number ? source.number(...spec.aliases) : source.string(...spec.aliases)
+    let value = spec.number ? args.number(...spec.aliases) : args.string(...spec.aliases)
     if (spec.differenceFrom !== undefined) {
       const start = input[spec.differenceFrom]
       value = typeof value === "number" && typeof start === "number" && value > start
@@ -125,6 +117,32 @@ export function mapNativeTool(name: string, kind: string | undefined, rawInput: 
     }
     if (value !== undefined) input[key] = value
     else if (spec.required) return legacy
+  }
+
+  if (mapping.toolName === "edit") {
+    const chunks = args.array("Edits", "ReplacementChunks", "chunks")
+    const edits: { oldString: string; newString: string }[] = []
+    for (const chunk of chunks?.length ? chunks : [rawInput]) {
+      const replacement = fields(chunk)
+      const oldString = replacement.string("TargetContent", "old_string", "Target")
+      const newString = replacement.string("ReplacementContent", "new_string", "Replacement")
+      if (oldString === undefined || newString === undefined) return legacy
+      edits.push({ oldString, newString })
+    }
+    if (edits.length === 1) return { toolName: "edit", input: { ...input, ...edits[0] } }
+
+    // Native single-edit cards read oldString/newString; elide the gaps between
+    // snippets and retain the exact pairs for clients that can show them separately.
+    return {
+      toolName: "edit",
+      input: {
+        ...input,
+        path: input.filePath,
+        oldString: edits.map((edit) => edit.oldString).join("\n…\n"),
+        newString: edits.map((edit) => edit.newString).join("\n…\n"),
+        edits,
+      },
+    }
   }
 
   return { toolName: mapping.toolName, input }

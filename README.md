@@ -67,7 +67,7 @@ Enabled by default (`ANTIGRAVITY_ACP_STEER=0` or `options.steer: false` to disab
 
 ### Quota Display (`/agy-usage`)
 
-Inspect live subscription limits at **0 turns and 0 tokens** via `agy -p "/usage" --output-format json --print-timeout 15s` (single-flight deduplicated, 90s cache, zero background polling):
+Inspect live subscription limits at **0 turns and 0 tokens** via `agy usage --json` (agy 1.5.22+). Older versions fall back to `agy -p "/usage" --output-format json --print-timeout 15s`. Concurrent checks share one request, results are cached for 90s, and there is no background polling.
 
 - Run `/agy-usage` (or `/agy-usage refresh`) in OpenCode Desktop, TUI, or OpenChamber.
 - Open the Desktop **`ACP`** popover for lazy-loaded 5h & weekly remaining bars, reset countdowns, low-quota highlights (`<= 20%` warning, `<= 10%` critical), and your plan tier (from ACP metadata).
@@ -77,7 +77,9 @@ Inspect live subscription limits at **0 turns and 0 tokens** via `agy -p "/usage
 - **`ACP` pill & popover:** Pre-warms `agy acp` on model selection (`Standby` → `Starting...` → `Connected`), exposing approval/ACP/MCP controls, lazy quota bars, and model reload via OpenCode v2's `gui-experimental` API without affecting other providers.
 - **Dynamic models & thinking variants:** Discovers live models and per-model reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) from `agy acp` (6h cache; `/agy-reload` forces refresh).
 - **Native tool cards & prompts:** Maps known `agy` tools (`run_command`, `read_file`, `write_to_file`, `edit_file`, `grep_search`, `find_by_name`, `list_dir`, `read_url_content`, `search_web`, etc.) to native OpenCode cards (`bash`, `read`, `write`, `edit`, `grep`, `glob`, `list`, `webfetch`; disable with `ANTIGRAVITY_ACP_NATIVE_TOOLS=off`). Bridges `ask_question` and approvals to OpenCode's native UI.
+- **Multi-edit (agy 1.5.22+):** One edit card retains every replacement and the final patch. OpenChamber and Desktop approvals include all proposed changes under the existing `antigravity.edit` permission. OpenCode TUI's permission prompt does not render diffs for namespaced actions.
 - **Lifecycle & usage:** Tracks live token/context usage, runs auto-titling and outer compaction locally without burning ACP turns, auto-adds OpenCode worktrees via `--add-dir`, starts clean handoffs on forked sessions, and tears down child processes on session delete/reload.
+  The `agy` 1.5.22 headless workflow accounting fix does not extend to ACP: per-turn token usage can still exclude `run_workflow` workers.
 - **Per-pool circuit breaker:** Halts on attempt #1 for `429`/`RESOURCE_EXHAUSTED`/`403`/`PERMISSION_DENIED`, suppresses OpenCode retry loops, and trips a persisted 60s cooldown per quota pool (`claude-gpt`, `gemini`, `other`) — or `global` on `403`/`PERMISSION_DENIED` — keeping unaffected pools usable immediately.
 - **Optional preamble & tool diagnostics:** Put a first-prompt note in `~/.config/opencode/antigravity-acp-preamble.md` (substitutes `{{SESSION_ID}}` and `{{DIRECTORY}}`, delivered once per session across reloads; see [example](./examples/antigravity-acp-preamble.example.md)). Set `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` for redacted JSONL tool-shape logging.
 

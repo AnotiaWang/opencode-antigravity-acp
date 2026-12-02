@@ -6,7 +6,6 @@ import pluginDef, { ACP_NOTICE_METADATA_SOURCE } from "../src/index.js"
 import {
   AgyQuotaError,
   AgyQuotaService,
-  buildAgyUsageArgs,
   formatQuotaMarkdown,
   formatQuotaPercent,
   formatQuotaSummary,
@@ -519,11 +518,37 @@ describe("AgyQuotaService caching, single-flight, env hygiene, and error handlin
     expect(snapshot.planTier).toBe("Google AI Ultra")
     expect(calls).toHaveLength(1)
     expect(calls[0].binary).toBe("/custom/bin/agy")
-    expect(calls[0].args).toEqual(buildAgyUsageArgs(15))
-    expect(calls[0].args).toEqual(["-p", "/usage", "--output-format", "json", "--print-timeout", "15s"])
+    expect(calls[0].args).toEqual(["usage", "--json"])
+    expect(calls[0].timeoutMs).toBe(20_000)
     expect(calls[0].cwd).toBe("/tmp/work")
     expect(calls[0].env.GEMINI_API_KEY).toBeUndefined()
     expect(calls[0].env.GOOGLE_API_KEY).toBeUndefined()
+  })
+
+  test("falls back to print-mode usage when an older agy rejects the subcommand", async () => {
+    const calls: QuotaCommandRequest[] = []
+    const svc = new AgyQuotaService({
+      printTimeoutSeconds: 9,
+      runner: async (req) => {
+        calls.push(req)
+        if (req.args[0] === "usage") {
+          return {
+            stdout: "",
+            stderr: 'Error: unexpected argument "usage".\nPrompts are read only from -p/--print.',
+            exitCode: 2,
+          }
+        }
+        return { stdout: SAMPLE_LIVE_USAGE_JSON, stderr: "", exitCode: 0 }
+      },
+    })
+
+    const { snapshot } = await svc.getSnapshot()
+    expect(snapshot.groups).toHaveLength(2)
+    expect(calls.map((call) => call.args)).toEqual([
+      ["usage", "--json"],
+      ["-p", "/usage", "--output-format", "json", "--print-timeout", "9s"],
+    ])
+    expect(calls[1].timeoutMs).toBe(14_000)
   })
 
   test("enforces TTL cache, force bypass, dynamic planTier upgrade, and single-flight deduplication", async () => {
@@ -644,9 +669,13 @@ describe("AgyQuotaService caching, single-flight, env hygiene, and error handlin
     ]
 
     for (const c of cases) {
+      const calls: QuotaCommandRequest[] = []
       const svc = new AgyQuotaService({
         binaryPath: "/missing/agy",
-        runner: async () => c.result,
+        runner: async (req) => {
+          calls.push(req)
+          return c.result
+        },
       })
       let caught: unknown
       try {
@@ -657,6 +686,7 @@ describe("AgyQuotaService caching, single-flight, env hygiene, and error handlin
       expect(caught, c.name).toBeInstanceOf(AgyQuotaError)
       expect((caught as AgyQuotaError).code, c.name).toBe(c.expectedCode)
       expect((caught as AgyQuotaError).message, c.name).toMatch(c.matchMessage)
+      expect(calls.map((call) => call.args), c.name).toEqual([["usage", "--json"]])
     }
   })
 })

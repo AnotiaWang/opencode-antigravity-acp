@@ -35,6 +35,7 @@ import {
   type AgyMcpServerDescriptor,
 } from "./agy-mcp-discovery.js"
 import { readAgyUsageBaselineMaxIdx, readAgyUsageDelta } from "./agy-usage-db.js"
+import { acpEditDiffs } from "./acp-edit-diff.js"
 import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
 import {
   apiInstructionsSignature,
@@ -657,7 +658,16 @@ function acpToolsSignatureFor(s: BridgeSession): string {
   return `code:${snap.toolSignature}`
 }
 
-function extractToolContentText(update: AcpSessionUpdate): unknown {
+function extractToolContentText(update: AcpSessionUpdate, displayName: string): unknown {
+  if (displayName === "edit" && update.status === "completed") {
+    const patches = acpEditDiffs(update.content).map(({ patch }) => patch)
+    if (patches.length > 0 && patches.every(Boolean)) {
+      const output = update.rawOutput
+      const hasOutput = output != null && (typeof output !== "object" || Object.keys(output).length > 0)
+      const result = patches.join("\n")
+      return hasOutput ? `${result}\n${typeof output === "string" ? output : JSON.stringify(output)}` : result
+    }
+  }
   if (update.rawOutput !== undefined) return update.rawOutput
   if (Array.isArray(update.content)) {
     const texts: string[] = []
@@ -3417,6 +3427,15 @@ export class SessionBridgeManager {
     if (turn?.steered) {
       return { outcome: "cancelled" }
     }
+
+    const edits = acpEditDiffs(params.toolCall?.content)
+    const files = edits.flatMap(({ file, patch }) => patch ? [{ file, patch }] : [])
+    const preview = edits.map(({ file, patch, before, after }, index) => {
+      // Keep both sides visible if diff generation hit its time budget.
+      const text = patch ?? `${file}\nBefore:\n${before}\nAfter:\n${after}\n`
+      return edits.length === 1 ? text : `Change ${index + 1}: ${file}\n${text}`
+    }).join("\n")
+
     let cancelWait: (() => void) | undefined
     const cancelledPromise = new Promise<"cancelled">((resolve) => {
       cancelWait = () => resolve("cancelled")
@@ -3437,6 +3456,13 @@ export class SessionBridgeManager {
               tool: toolName,
               title,
               rawInput: params.toolCall?.rawInput,
+              ...(preview && {
+                ...(files.length === edits.length && { files }),
+                // The permission action stays namespaced. Generic approval
+                // cards in OpenChamber and OpenCode Desktop use these fields.
+                content: preview,
+                input: { diff: preview },
+              }),
             },
           }),
         ).then(
@@ -4029,7 +4055,7 @@ export class SessionBridgeManager {
       if (isTerminalToolStatus(status)) {
         turn.activeNativeTools.delete(callId)
         const isError = status !== "completed"
-        const resultPayload = extractToolContentText(update)
+        const resultPayload = extractToolContentText(update, displayName)
         this.emitPart(turn, {
           type: "tool-result",
           toolCallId: callId,

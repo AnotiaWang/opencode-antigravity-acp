@@ -64,17 +64,31 @@ for (const [name, kind, raw, toolName, input] of examples) {
   })
 }
 
-test("multi-edit displays only the first chunk when all required fields map", () => {
-  const raw = {
+test.each([
+  ["edit_file", { Path: "/repo/a", Edits: [{ Target: "a", Replacement: "b" }, { Target: "c", Replacement: "" }] }],
+  ["multi_replace_file_content", {
     TargetFile: "/repo/a",
     ReplacementChunks: [
       { TargetContent: "a", ReplacementContent: "b" },
-      { TargetContent: "c", ReplacementContent: "d" },
+      { TargetContent: "c", ReplacementContent: "" },
     ],
-  }
-  expect(mapNativeTool("multi_replace_file_content", "edit", raw)).toEqual({
-    toolName: "edit", input: { filePath: "/repo/a", oldString: "a", newString: "b" },
+  }],
+] as const)("%s preserves each replacement in a single edit card", (name, raw) => {
+  expect(mapNativeTool(name, "edit", raw)).toEqual({
+    toolName: "edit",
+    input: {
+      filePath: "/repo/a",
+      path: "/repo/a",
+      oldString: "a\n…\nc",
+      newString: "b\n…\n",
+      edits: [{ oldString: "a", newString: "b" }, { oldString: "c", newString: "" }],
+    },
   })
+})
+
+test("falls back to the original arguments if any edit cannot be mapped", () => {
+  const raw = { Path: "/repo/a", Edits: [{ Target: "a", Replacement: "b" }, { Target: "c" }] }
+  expect(mapNativeTool("edit_file", "edit", raw)).toEqual({ toolName: "acp_edit_file", input: raw })
 })
 
 test("complete required fields omit raw input even with extra or partial optional fields", () => {

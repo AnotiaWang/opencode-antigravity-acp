@@ -72,7 +72,7 @@ export function setQuotaRunnerForTests(runner: QuotaCommandRunner | undefined): 
   testQuotaRunnerOverride = runner
 }
 
-export function buildAgyUsageArgs(
+function buildLegacyAgyUsageArgs(
   printTimeoutSeconds: number = DEFAULT_QUOTA_PRINT_TIMEOUT_SECONDS,
 ): string[] {
   const secs =
@@ -233,7 +233,7 @@ function parseJsonObjectFromStdout(stdout: string): Record<string, unknown> {
     }
     throw new AgyQuotaError(
       "malformed_json",
-      `Failed to parse JSON output from "agy -p /usage": ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to parse JSON output from Antigravity quota check: ${err instanceof Error ? err.message : String(err)}`,
       { cause: err },
     )
   }
@@ -270,8 +270,7 @@ function extractPlanTierFromPayload(payload: Record<string, unknown>): string | 
 }
 
 /**
- * Parses raw JSON stdout from `agy -p "/usage" --output-format json` into a
- * normalized `AgyQuotaSnapshot`.
+ * Both `agy usage --json` and print-mode `/usage` return the same JSON envelope.
  */
 export function parseAgyUsageOutput(
   stdout: string,
@@ -444,7 +443,7 @@ export class AgyQuotaService {
     }
 
     // Single-flight deduplication: concurrent callers (including overlapping
-    // force refreshes) share the same active `agy -p /usage` invocation.
+    // force refreshes) share the same active quota check.
     if (this.inFlight) {
       const snapshot = await this.inFlight
       return {
@@ -472,19 +471,29 @@ export class AgyQuotaService {
   private async fetchLiveSnapshot(): Promise<AgyQuotaSnapshot> {
     const sourceEnv = this.env ?? process.env
     const binary = this.binaryPath ?? resolveAgyBinary(sourceEnv)
-    const args = buildAgyUsageArgs(this.printTimeoutSeconds)
-    const env = buildAgySpawnEnv(sourceEnv)
     const runner = this.runner ?? testQuotaRunnerOverride ?? defaultQuotaCommandRunner
+    const request = {
+      binary,
+      env: buildAgySpawnEnv(sourceEnv),
+      cwd: this.cwd,
+      timeoutMs: this.processTimeoutMs,
+    }
 
+    let args = ["usage", "--json"]
     let result: QuotaCommandResult
     try {
-      result = await runner({
-        binary,
-        args,
-        env,
-        cwd: this.cwd,
-        timeoutMs: this.processTimeoutMs,
-      })
+      result = await runner({ ...request, args })
+      // Pre-1.5.22 agy rejects `usage` as a positional argument before doing any work.
+      if (
+        result.exitCode !== null &&
+        result.exitCode !== 0 &&
+        /^(?:error:\s*)?(?:unexpected argument|unknown (?:command|subcommand))\s+["']?usage["']?(?=[\s.]|$)/im.test(
+          result.stderr,
+        )
+      ) {
+        args = buildLegacyAgyUsageArgs(this.printTimeoutSeconds)
+        result = await runner({ ...request, args })
+      }
     } catch (err) {
       if (err instanceof AgyQuotaError) throw err
       if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -494,7 +503,7 @@ export class AgyQuotaService {
       }
       throw new AgyQuotaError(
         "command_failed",
-        `Failed to run "${binary} -p /usage": ${err instanceof Error ? err.message : String(err)}`,
+        `Failed to run "${binary} ${args.join(" ")}": ${err instanceof Error ? err.message : String(err)}`,
         { cause: err },
       )
     }
@@ -503,14 +512,20 @@ export class AgyQuotaService {
       throw new AgyQuotaError("missing_binary", new AgyNotFoundError(binary).message)
     }
 
-    const combinedDiagnostics = [result.stderr, result.errorMessage, result.stdout]
+    // On non-zero exits execFile's error message includes the command line,
+    // whose `--print-timeout` flag would otherwise look like a timeout error.
+    const combinedDiagnostics = [
+      result.stderr,
+      result.stdout,
+      result.exitCode === null ? result.errorMessage : undefined,
+    ]
       .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
       .join("\n")
 
     if (result.timedOut) {
       throw new AgyQuotaError(
         "timeout",
-        `Antigravity quota check timed out after ${this.printTimeoutSeconds}s. Retry with /agy-usage refresh.`,
+        `Antigravity quota check timed out after ${this.processTimeoutMs / 1000}s. Retry with /agy-usage refresh.`,
       )
     }
 
@@ -553,7 +568,7 @@ export class AgyQuotaService {
         const codeTag = result.errorCode ? ` (${result.errorCode})` : ""
         throw new AgyQuotaError(
           "command_failed",
-          `Failed to run "${binary} -p /usage"${codeTag}${detail ? `: ${detail}` : "."}`,
+          `Failed to run "${binary} ${args.join(" ")}"${codeTag}${detail ? `: ${detail}` : "."}`,
         )
       }
       throw new AgyQuotaError(

@@ -14,6 +14,7 @@ import {
   resolveAcpAuthMethod,
   resolveAgyBinary,
   type AcpDiscoveredModel,
+  type AcpPermissionRequestParams,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
@@ -31,6 +32,7 @@ import {
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
+import { resolvePluginConfig } from "../src/config.js"
 import {
   ACP_NOTICE_METADATA_SOURCE,
   formatMcpStatusSummary,
@@ -232,9 +234,18 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
-  async function streamToolUpdates(updates: readonly AcpSessionUpdate[]) {
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: ({ onUpdate }) => ({
+  async function streamToolUpdates(
+    updates: readonly AcpSessionUpdate[],
+    options?: {
+      readonly requests: readonly AcpPermissionRequestParams[]
+      readonly assert: (input: unknown) => Effect.Effect<void>
+    },
+  ) {
+    const ctx = makeMockCtx()
+    if (options) ctx.permission.assert = options.assert
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      pluginConfig: resolvePluginConfig({ defaultMode: "default" }, {}),
+      createProc: ({ onUpdate, onPermissionRequest }) => ({
         isClosed: false,
         initialize: async () => ({}),
         authenticate: async () => ({}),
@@ -244,6 +255,12 @@ describe("SessionBridgeManager native ACP tool results", () => {
         notifyCancel: () => {},
         dispose: async () => {},
         prompt: async (sessionId: string) => {
+          for (const request of options?.requests ?? []) {
+            expect(await onPermissionRequest?.({ ...request, sessionId })).toEqual({
+              outcome: "selected",
+              optionId: "allow",
+            })
+          }
           for (const update of updates) onUpdate?.(sessionId, update)
           return { stopReason: "end_turn" }
         },
@@ -260,6 +277,68 @@ describe("SessionBridgeManager native ACP tool results", () => {
       await bridge.disposeAll()
     }
   }
+
+  test("forwards each edit approval diff and the resulting file patch", async () => {
+    const file = "/repo/fixture.txt"
+    const rawInput = {
+      Path: file,
+      Edits: [{ Target: "alpha-old", Replacement: "alpha-new" }, { Target: "omega-old", Replacement: "omega-new" }],
+    }
+    const toolCall = { toolCallId: "edit", name: "edit_file", kind: "edit", locations: [{ path: file }], rawInput }
+    const separator = "\n" + "unchanged\n".repeat(10)
+    const approvals: any[] = []
+    const options = [{ kind: "allow_once", optionId: "allow" }]
+    const parts = await streamToolUpdates([
+      { sessionUpdate: "tool_call", ...toolCall, status: "in_progress" },
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "edit",
+        status: "completed",
+        rawOutput: {},
+        content: [{
+          type: "diff",
+          path: file,
+          oldText: `alpha-old${separator}omega-old\n`,
+          newText: `alpha-new${separator}omega-new\n`,
+        }],
+      },
+    ], {
+      requests: [
+        { toolCall, options },
+        {
+          toolCall: {
+            ...toolCall,
+            content: [
+              { type: "diff", path: file, oldText: "alpha-old", newText: "alpha-new" },
+              { type: "diff", path: file, oldText: "omega-old", newText: "omega-new" },
+            ],
+          },
+          options,
+        },
+      ],
+      assert: (input) => Effect.sync(() => { approvals.push(input) }),
+    })
+
+    expect(approvals.map(({ action, resources }) => ({ action, resources }))).toEqual([
+      { action: "antigravity.edit", resources: [file] },
+      { action: "antigravity.edit", resources: [file] },
+    ])
+    expect(approvals[0].metadata).toEqual({ tool: "edit_file", title: "edit_file", rawInput })
+    const metadata = approvals[1].metadata
+    expect(metadata.files.map(({ file }: { file: string }) => file)).toEqual([file, file])
+    expect(metadata.files[0].patch).toContain("+alpha-new")
+    expect(metadata.files[1].patch).toContain("+omega-new")
+    expect(metadata.content).toContain("+alpha-new")
+    expect(metadata.content).toContain("+omega-new")
+    expect(metadata.input.diff).toBe(metadata.content)
+
+    expect(parts.find((part) => part.type === "tool-result")).toMatchObject({
+      toolName: "edit", isError: false,
+    })
+    const patch = parts.find((part) => part.type === "tool-result")?.result
+    expect(patch).toContain("-alpha-old\n+alpha-new")
+    expect(patch).toContain("-omega-old\n+omega-new")
+  })
 
   test("keeps the announced tool name on terminal updates with an omitted or changed name", async () => {
     const parts = await streamToolUpdates([
