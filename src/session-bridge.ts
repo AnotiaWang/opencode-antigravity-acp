@@ -34,6 +34,11 @@ import {
   type AgyMcpDuplicateMatch,
   type AgyMcpServerDescriptor,
 } from "./agy-mcp-discovery.js"
+import {
+  AgySubagentProgressWatcher,
+  formatSubagentProgressLine,
+  getAgyTranscriptEndOffset,
+} from "./agy-subagent-transcript.js"
 import { readAgyUsageBaselineMaxIdx, readAgyUsageDelta } from "./agy-usage-db.js"
 import { acpEditDiffs } from "./acp-edit-diff.js"
 import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
@@ -216,6 +221,10 @@ interface ActiveTurn {
   openReasoningId?: string
   partSeq: number
   readonly activeNativeTools: Map<string, string>
+  nativeSubagentRoles?: Map<string, string>
+  parentTranscriptOffset?: number
+  subagentWatcher?: AgySubagentProgressWatcher
+  subagentProgressAfter?: number
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
   readonly relayedUpdateIds: Set<string>
@@ -566,6 +575,11 @@ function sanitizeMcpToolName(name: string, used: Set<string>): string {
   return candidate
 }
 
+export const CODE_MODE_SUBAGENT_GUIDANCE = [
+  "# Subagent Delegation",
+  "When delegating general tasks to a subagent, prefer OpenCode's `mcp_oc_subagent` tool over native `invoke_subagent` so the host UI streams live child-session progress, tool calls, and cancellation. Reserve native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: \"branch\"`, or `send_message` coordination).",
+].join("\n")
+
 export function enrichMcpToolDescription(
   toolName: string,
   rawDescription: string,
@@ -573,7 +587,7 @@ export function enrichMcpToolDescription(
 ): string {
   const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
   if (toolName === "subagent") {
-    return `${base}\n\nOpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
+    return `${base}\n\nPrefer this OpenCode subagent tool over native \`invoke_subagent\` for general delegation so the host displays live child-session progress and tool activity; reserve \`invoke_subagent\` for Antigravity-specific capabilities (\`research\`, \`image-generator\`, \`workspace: "branch"\`, or \`send_message\`). OpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
   }
   if (toolName === "execute") {
     const suffix = options?.codeModeFallbackSummary
@@ -1128,6 +1142,9 @@ export class SessionBridgeManager {
     const parts: string[] = []
     const catalog = s.contextSnapshot?.effectiveCodeModeCatalog
     if (catalog) parts.push(catalog)
+    if (s.contextSnapshot?.mcpDescriptors.some((d) => d.name === "subagent")) {
+      parts.push(CODE_MODE_SUBAGENT_GUIDANCE)
+    }
     const apiText = renderApiInstructionsAppend(
       apiInstructions ?? s.contextSnapshot?.initialApiInstructions,
     )
@@ -3349,11 +3366,15 @@ export class SessionBridgeManager {
     s.pendingFreshHandoff = undefined
     if (s.activeTurn) {
       const turn = s.activeTurn
+      turn.aborted = true
+      turn.finished = true
       turn.pendingSteerCancel = false
       if (turn.flushTimer) {
         clearTimeout(turn.flushTimer)
         turn.flushTimer = undefined
       }
+      turn.subagentWatcher?.dispose()
+      turn.subagentWatcher = undefined
       this.cancelPendingPermissions(turn)
       this.finishControllerWithError(
         turn,
@@ -3734,6 +3755,12 @@ export class SessionBridgeManager {
   }
 
   private detachController(turn: ActiveTurn): ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined {
+    if (turn.finished || turn.aborted || turn.steered) {
+      turn.subagentWatcher?.dispose()
+      turn.subagentWatcher = undefined
+    } else {
+      turn.subagentWatcher?.pause()
+    }
     const ctrl = turn.controller
     turn.controller = undefined
     const cleanup = turn.controllerCleanup
@@ -3768,6 +3795,7 @@ export class SessionBridgeManager {
         }
         controller.enqueue({ type: "stream-start", warnings: [] })
         onStart(controller)
+        this.watchSubagents(s, turn)
       },
       cancel: () => {
         if (turn.controller === stepController) {
@@ -3809,6 +3837,8 @@ export class SessionBridgeManager {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+    turn.subagentWatcher?.dispose()
+    turn.subagentWatcher = undefined
     const ctrl = this.detachController(turn)
     if (!ctrl) {
       turn.bufferedParts.push({ type: "error", error })
@@ -3860,31 +3890,15 @@ export class SessionBridgeManager {
     const turn = s.activeTurn
     if (!turn || turn.abortedOnApiError || turn.steered) return
 
+    // Give streaming parent output priority; a progress part closes its text block.
+    if (turn.subagentWatcher && (kind === "agent_thought_chunk" || kind === "agent_message_chunk")) {
+      turn.subagentProgressAfter = Date.now() + 5_000
+    }
+
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
-      if (turn.openTextId) {
-        const tid = turn.openTextId
-        turn.openTextId = undefined
-        this.emitPart(turn, {
-          type: "text-end",
-          id: tid,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      if (!turn.openReasoningId) {
-        turn.openReasoningId = `r_${++turn.partSeq}`
-        this.emitPart(turn, {
-          type: "reasoning-start",
-          id: turn.openReasoningId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-        })
-      }
-      this.emitPart(turn, {
-        type: "reasoning-delta",
-        id: turn.openReasoningId,
-        delta: text,
-      })
+      this.emitReasoningChunk(turn, text)
       return
     }
 
@@ -4026,6 +4040,13 @@ export class SessionBridgeManager {
             : input,
         )
         ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
+        if (displayName === "acp_invoke_subagent" && rawInput && typeof rawInput === "object") {
+          const role = (rawInput as { readonly Role?: unknown; readonly role?: unknown }).Role ??
+            (rawInput as { readonly role?: unknown }).role
+          if (typeof role === "string" && role.trim()) {
+            ;(turn.nativeSubagentRoles ??= new Map()).set(callId, role.trim())
+          }
+        }
         this.emitPart(turn, {
           type: "tool-input-start",
           id: callId,
@@ -4064,6 +4085,11 @@ export class SessionBridgeManager {
           isError,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
+        if (!isError && displayName === "acp_invoke_subagent") {
+          const roleHint = turn.nativeSubagentRoles?.get(callId)
+          turn.nativeSubagentRoles?.delete(callId)
+          this.noteSubagentLaunch(s, turn, roleHint)
+        }
 
         // If a deferred steer-cancel was armed while tools were in flight,
         // trigger it now before flushing any newly queued MCP tool calls.
@@ -4077,6 +4103,70 @@ export class SessionBridgeManager {
         }
       }
     }
+  }
+
+  private emitReasoningChunk(turn: ActiveTurn, text: string): void {
+    if (turn.openTextId) {
+      const tid = turn.openTextId
+      turn.openTextId = undefined
+      this.emitPart(turn, {
+        type: "text-end",
+        id: tid,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    if (!turn.openReasoningId) {
+      turn.openReasoningId = `r_${++turn.partSeq}`
+      this.emitPart(turn, {
+        type: "reasoning-start",
+        id: turn.openReasoningId,
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    this.emitPart(turn, {
+      type: "reasoning-delta",
+      id: turn.openReasoningId,
+      delta: text,
+    })
+  }
+
+  private noteSubagentLaunch(s: BridgeSession, turn: ActiveTurn, roleHint?: string): void {
+    const parentId = turn.acpSessionId
+    if (!parentId || turn.aborted || turn.finished || turn.steered) return
+    if (!turn.subagentWatcher) {
+      turn.subagentWatcher = new AgySubagentProgressWatcher(parentId, {
+        initialParentOffset: turn.parentTranscriptOffset ?? 0,
+        canEmit: () =>
+          Boolean(
+            turn.controller &&
+              s.activeTurn === turn &&
+              !turn.aborted &&
+              !turn.finished &&
+              !turn.steered &&
+              Date.now() >= (turn.subagentProgressAfter ?? 0),
+          ),
+        onProgress: (event) => {
+          if (
+            !turn.controller ||
+            s.activeTurn !== turn ||
+            turn.aborted ||
+            turn.finished ||
+            turn.steered
+          ) {
+            return
+          }
+          // Reasoning parts are streamed by all hosts and omitted from text handoffs.
+          this.emitReasoningChunk(turn, formatSubagentProgressLine(event))
+        },
+      })
+    }
+    turn.subagentWatcher.noteLaunch(roleHint)
+    this.watchSubagents(s, turn)
+  }
+
+  private watchSubagents(_s: BridgeSession, turn: ActiveTurn): void {
+    if (!turn.subagentWatcher || !turn.controller) return
+    turn.subagentWatcher.resume()
   }
 
   /** Closes agy's ask_question call; the OpenCode question part shows the answer. */
@@ -4807,6 +4897,8 @@ export class SessionBridgeManager {
               } catch {}
             }
             if (s.activeTurn === existingTurn) {
+              existingTurn.subagentWatcher?.dispose()
+              existingTurn.subagentWatcher = undefined
               s.activeTurn = undefined
             }
             bridge.notifyChanged(sessionID)
@@ -5093,6 +5185,11 @@ export class SessionBridgeManager {
             turn.usageDbBaselineMaxIdx = bridge.readUsageDbBaselineFn(acpSessionId)
           } catch {
             turn.usageDbBaselineMaxIdx = undefined
+          }
+          try {
+            turn.parentTranscriptOffset = getAgyTranscriptEndOffset(acpSessionId)
+          } catch {
+            turn.parentTranscriptOffset = 0
           }
           const dispatchPrompt = (blocks: readonly AcpContentBlock[]) => {
             turn.promptSettled = false
