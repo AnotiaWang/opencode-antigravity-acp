@@ -36,6 +36,12 @@ import {
 } from "./agy-mcp-discovery.js"
 import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
 import {
+  apiInstructionsSignature,
+  buildApiInstructionsDelta,
+  normalizeApiInstructionEntries,
+  renderApiInstructionsAppend,
+} from "./host-instructions.js"
+import {
   normalizeExtraDirs,
   parseAcpMode,
   parseMcpPassthroughMode,
@@ -152,6 +158,8 @@ export interface SessionContextSnapshot {
   readonly rawCodeModeCatalog?: string
   readonly effectiveCodeModeCatalog?: string
   readonly codeModeFallbackSummary?: string
+  readonly initialApiInstructions?: ReadonlyMap<string, string>
+  readonly apiInstructionsSignature: string
   readonly tools: Record<string, { readonly description: string; readonly input: any }>
   readonly mcpSafeToOriginal: Map<string, string>
   readonly mcpDescriptors: McpToolDescriptor[]
@@ -294,6 +302,16 @@ interface BridgeSession {
   acpToolsSignature?: string
   /** Cached `supportsSystemPromptAppend()` capability of the active/starting `agy` proc. */
   systemPromptAppendSupported?: boolean
+  /** Latest `api/*` instruction entries already delivered to `acpSessionId` (`systemPrompt.append` + deltas). */
+  deliveredApiInstructions?: Map<string, string>
+  /** True when `deliveredApiInstructions` was populated from live `session.instructions.entry.list`. */
+  deliveredApiFromLiveList?: boolean
+  /** Monotonic version bumped whenever `session.instructions.updated` touches any `api/*` key. */
+  apiInstructionsVersion: number
+  /** Highest `apiInstructionsVersion` whose state has been applied to `acpSessionId`. */
+  deliveredApiInstructionsVersion: number
+  /** True once the current `acpSessionId` has dispatched at least one real `proc.prompt` (or was resumed). */
+  acpSessionHasDispatchedPrompt?: boolean
 }
 
 interface WarmSpare {
@@ -936,6 +954,8 @@ export class SessionBridgeManager {
         codeModeEnabled: true,
         lastError: null,
         startGeneration: 0,
+        apiInstructionsVersion: 0,
+        deliveredApiInstructionsVersion: 0,
       }
       this.sessions.set(sessionID, s)
     }
@@ -963,10 +983,84 @@ export class SessionBridgeManager {
     return supportsAcpSystemPromptAppend((proc as any).agentCapabilities)
   }
 
-  private systemPromptAppendForSession(s: BridgeSession, proc: AcpProcess): string | undefined {
+  /**
+   * Marks `api/*` session instructions dirty for a session when OpenCode emits
+   * `session.instructions.updated` touching at least one `api/*` key.
+   */
+  markApiInstructionsDirty(sessionID: string): void {
+    const s = this.sessions.get(sessionID)
+    if (!s) return
+    s.apiInstructionsVersion++
+  }
+
+  private isApiInstructionsDirty(s: BridgeSession): boolean {
+    return s.apiInstructionsVersion > s.deliveredApiInstructionsVersion
+  }
+
+  private async fetchLiveApiInstructions(
+    s: BridgeSession,
+  ): Promise<ReadonlyMap<string, string> | undefined> {
+    const listFn = (this.ctx.session as any)?.instructions?.entry?.list
+    if (typeof listFn !== "function") return undefined
+    try {
+      const res = await Effect.runPromise(listFn({ sessionID: s.sessionID as any }))
+      const rawEntries = Array.isArray(res)
+        ? res
+        : Array.isArray((res as any)?.data)
+          ? (res as any).data
+          : undefined
+      if (!rawEntries) return undefined
+      return normalizeApiInstructionEntries(rawEntries)
+    } catch {
+      return undefined
+    }
+  }
+
+  private async resolveCurrentApiInstructions(
+    s: BridgeSession,
+  ): Promise<{ readonly entries: ReadonlyMap<string, string>; readonly fromLiveList: boolean }> {
+    if (!s.codeModeEnabled) return { entries: new Map(), fromLiveList: false }
+    const live = await this.fetchLiveApiInstructions(s)
+    if (live !== undefined) return { entries: live, fromLiveList: true }
+    return {
+      entries: s.contextSnapshot?.initialApiInstructions ?? new Map(),
+      fromLiveList: false,
+    }
+  }
+
+  /**
+   * Pre-warmed 0-turn ACP sessions are created before Turn 1's `context` hook
+   * delivers `api/*` entries (or before an `entry.put` lands prior to Turn 1).
+   * Refreshing a 0-turn session in-place ensures Turn 1 receives the full
+   * `api/*` block via `_meta.antigravity.systemPrompt.append` without ever
+   * tearing down an active multi-turn session.
+   */
+  private needsWarmZeroTurnApiRefresh(s: BridgeSession): boolean {
+    if (!s.codeModeEnabled) return false
+    if (s.acpSessionHasDispatchedPrompt) return false
+    if (!this.procSupportsSystemPromptAppend(s.proc)) return false
+    if (this.isApiInstructionsDirty(s)) return true
+    if (s.deliveredApiFromLiveList) return false
+    const snapApi = s.contextSnapshot?.initialApiInstructions
+    if (!snapApi || snapApi.size === 0) return false
+    return apiInstructionsSignature(snapApi) !== apiInstructionsSignature(s.deliveredApiInstructions)
+  }
+
+  private systemPromptAppendForSession(
+    s: BridgeSession,
+    proc: AcpProcess,
+    apiInstructions?: ReadonlyMap<string, string>,
+  ): string | undefined {
     if (!s.codeModeEnabled) return undefined
     if (!this.procSupportsSystemPromptAppend(proc)) return undefined
-    return s.contextSnapshot?.effectiveCodeModeCatalog || undefined
+    const parts: string[] = []
+    const catalog = s.contextSnapshot?.effectiveCodeModeCatalog
+    if (catalog) parts.push(catalog)
+    const apiText = renderApiInstructionsAppend(
+      apiInstructions ?? s.contextSnapshot?.initialApiInstructions,
+    )
+    if (apiText) parts.push(apiText)
+    return parts.length > 0 ? parts.join("\n\n") : undefined
   }
 
   updateContextSnapshot(
@@ -976,6 +1070,7 @@ export class SessionBridgeManager {
       readonly agent: string
       readonly tools: Record<string, { readonly description: string; readonly input: any }>
       readonly codeModeCatalog?: string
+      readonly apiInstructions?: ReadonlyMap<string, string>
     },
   ): void {
     const s = this.getOrCreateSession(sessionID)
@@ -1001,6 +1096,11 @@ export class SessionBridgeManager {
     )
     const rawCodeModeCatalog =
       s.codeModeEnabled && input.codeModeCatalog?.trim() ? input.codeModeCatalog.trim() : undefined
+    const initialApiInstructions =
+      s.codeModeEnabled && input.apiInstructions && input.apiInstructions.size > 0
+        ? new Map(input.apiInstructions)
+        : undefined
+    const apiSig = apiInstructionsSignature(initialApiInstructions)
     const useFallbackSummary = s.systemPromptAppendSupported === false
     const dedupFilterSignature = `${s.codeModeEnabled ? "code" : "pure"}:${signature}:${useFallbackSummary ? "fb" : "sp"}`
     const prev = s.contextSnapshot
@@ -1010,7 +1110,8 @@ export class SessionBridgeManager {
       prev.agent === input.agent &&
       prev.toolSignature === toolSignature &&
       prev.dedupFilterSignature === dedupFilterSignature &&
-      prev.rawCodeModeCatalog === rawCodeModeCatalog
+      prev.rawCodeModeCatalog === rawCodeModeCatalog &&
+      prev.apiInstructionsSignature === apiSig
     ) {
       return
     }
@@ -1038,6 +1139,8 @@ export class SessionBridgeManager {
       ...(rawCodeModeCatalog ? { rawCodeModeCatalog } : {}),
       ...(effectiveCodeModeCatalog ? { effectiveCodeModeCatalog } : {}),
       ...(codeModeFallbackSummary ? { codeModeFallbackSummary } : {}),
+      ...(initialApiInstructions ? { initialApiInstructions } : {}),
+      apiInstructionsSignature: apiSig,
       tools: input.tools,
       mcpDescriptors,
       mcpSafeToOriginal,
@@ -1320,6 +1423,10 @@ export class SessionBridgeManager {
       !s.codeModeEnabled,
       codeModeFallbackSummary,
     )
+    const initialApiInstructions =
+      s.codeModeEnabled && snap.initialApiInstructions && snap.initialApiInstructions.size > 0
+        ? snap.initialApiInstructions
+        : undefined
     const nextSnap: SessionContextSnapshot = {
       systemText: snap.systemText,
       agent: snap.agent,
@@ -1328,6 +1435,8 @@ export class SessionBridgeManager {
       ...(snap.rawCodeModeCatalog ? { rawCodeModeCatalog: snap.rawCodeModeCatalog } : {}),
       ...(effectiveCodeModeCatalog ? { effectiveCodeModeCatalog } : {}),
       ...(codeModeFallbackSummary ? { codeModeFallbackSummary } : {}),
+      ...(initialApiInstructions ? { initialApiInstructions } : {}),
+      apiInstructionsSignature: apiInstructionsSignature(initialApiInstructions),
       tools: snap.tools,
       mcpDescriptors,
       mcpSafeToOriginal,
@@ -1863,6 +1972,10 @@ export class SessionBridgeManager {
         this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
+        s.deliveredApiInstructions = undefined
+        s.deliveredApiFromLiveList = undefined
+        s.deliveredApiInstructionsVersion = 0
+        s.acpSessionHasDispatchedPrompt = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastError = null
@@ -1963,6 +2076,10 @@ export class SessionBridgeManager {
         this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
+        s.deliveredApiInstructions = undefined
+        s.deliveredApiFromLiveList = undefined
+        s.deliveredApiInstructionsVersion = 0
+        s.acpSessionHasDispatchedPrompt = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastError = null
@@ -2429,6 +2546,9 @@ export class SessionBridgeManager {
     readonly mcpServers: AcpMcpServer[]
     readonly systemPromptAppend: string | undefined
     readonly appliedSignature: string
+    readonly appliedApiInstructions: ReadonlyMap<string, string> | undefined
+    readonly appliedApiFromLiveList: boolean
+    readonly observedApiVersion: number
   }> {
     s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
     const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
@@ -2456,9 +2576,23 @@ export class SessionBridgeManager {
       relayUrl,
       resolvedMcps,
     )
-    const systemPromptAppend = this.systemPromptAppendForSession(s, proc)
+    const observedApiVersion = s.apiInstructionsVersion
+    const resolvedApi =
+      s.codeModeEnabled && s.systemPromptAppendSupported
+        ? await this.resolveCurrentApiInstructions(s)
+        : undefined
+    const appliedApiInstructions = resolvedApi?.entries
+    const appliedApiFromLiveList = resolvedApi?.fromLiveList ?? false
+    const systemPromptAppend = this.systemPromptAppendForSession(s, proc, appliedApiInstructions)
     const appliedSignature = this.acpToolsSignatureForSession(s)
-    return { mcpServers, systemPromptAppend, appliedSignature }
+    return {
+      mcpServers,
+      systemPromptAppend,
+      appliedSignature,
+      appliedApiInstructions,
+      appliedApiFromLiveList,
+      observedApiVersion,
+    }
   }
 
   private async ensureAcpSession(
@@ -2498,8 +2632,9 @@ export class SessionBridgeManager {
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
         if (
-          s.acpToolsSignature !== undefined &&
-          s.acpToolsSignature !== this.acpToolsSignatureForSession(s)
+          (s.acpToolsSignature !== undefined &&
+            s.acpToolsSignature !== this.acpToolsSignatureForSession(s)) ||
+          this.needsWarmZeroTurnApiRefresh(s)
         ) {
           const proc = s.proc
           const staleId = s.acpSessionId
@@ -2552,6 +2687,12 @@ export class SessionBridgeManager {
             this.sessionLease.tryAcquire(s.acpSessionId, s.sessionID)
             s.pendingPreambleSessionId = s.acpSessionId
             s.acpToolsSignature = appliedSignature
+            s.deliveredApiInstructions = launch.appliedApiInstructions
+              ? new Map(launch.appliedApiInstructions)
+              : undefined
+            s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
+            s.deliveredApiInstructionsVersion = launch.observedApiVersion
+            s.acpSessionHasDispatchedPrompt = false
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
@@ -2572,6 +2713,10 @@ export class SessionBridgeManager {
             s.acpSessionId = undefined
             this.releaseSessionLease(prevId ?? staleId, s)
             s.acpToolsSignature = undefined
+            s.deliveredApiInstructions = undefined
+            s.deliveredApiFromLiveList = undefined
+            s.deliveredApiInstructionsVersion = 0
+            s.acpSessionHasDispatchedPrompt = undefined
             s.lastModelId = undefined
             s.lastModeApplied = undefined
           }
@@ -2829,6 +2974,12 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId =
           freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         s.acpToolsSignature = appliedSignature
+        s.deliveredApiInstructions = launch.appliedApiInstructions
+          ? new Map(launch.appliedApiInstructions)
+          : undefined
+        s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
+        s.deliveredApiInstructionsVersion = launch.observedApiVersion
+        s.acpSessionHasDispatchedPrompt = !freshSession
         s.lastError = leaseConflictWarning ?? null
         if (leaseConflictWarning) {
           s.pendingFreshHandoff = true
@@ -2880,6 +3031,10 @@ export class SessionBridgeManager {
           s.acpSessionId = undefined
           s.acpToolsSignature = undefined
           s.systemPromptAppendSupported = undefined
+          s.deliveredApiInstructions = undefined
+          s.deliveredApiFromLiveList = undefined
+          s.deliveredApiInstructionsVersion = 0
+          s.acpSessionHasDispatchedPrompt = undefined
         } else if (!s.proc) {
           s.systemPromptAppendSupported = undefined
         }
@@ -2947,6 +3102,10 @@ export class SessionBridgeManager {
     this.releaseSessionLease(exitedAcpSid, s)
     s.acpToolsSignature = undefined
     s.systemPromptAppendSupported = undefined
+    s.deliveredApiInstructions = undefined
+    s.deliveredApiFromLiveList = undefined
+    s.deliveredApiInstructionsVersion = 0
+    s.acpSessionHasDispatchedPrompt = undefined
     s.lastModelId = undefined
     s.lastModeApplied = undefined
     s.settlingPrompt = undefined
@@ -4221,6 +4380,24 @@ export class SessionBridgeManager {
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
             : buildThinAcpPromptBlocks(options.prompt)
 
+        let apiDeltaText: string | undefined
+        let nextDeliveredApi: Map<string, string> | undefined
+        let nextDeliveredApiVersion: number | undefined
+        if (
+          s.codeModeEnabled &&
+          bridge.procSupportsSystemPromptAppend(proc) &&
+          bridge.isApiInstructionsDirty(s)
+        ) {
+          const observedVersion = s.apiInstructionsVersion
+          const liveApi = await bridge.fetchLiveApiInstructions(s)
+          if (liveApi !== undefined) {
+            apiDeltaText = buildApiInstructionsDelta(s.deliveredApiInstructions, liveApi)
+            nextDeliveredApi = new Map(liveApi)
+          }
+          nextDeliveredApiVersion = observedVersion
+          options.abortSignal?.throwIfAborted()
+        }
+
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
@@ -4239,12 +4416,23 @@ export class SessionBridgeManager {
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           if (options.abortSignal?.aborted) return
           s.pendingFreshHandoff = undefined
+          if (apiDeltaText) {
+            promptBlocks.unshift({ type: "text", text: apiDeltaText })
+          }
+          if (nextDeliveredApi !== undefined) {
+            s.deliveredApiInstructions = nextDeliveredApi
+            s.deliveredApiFromLiveList = true
+          }
+          if (nextDeliveredApiVersion !== undefined) {
+            s.deliveredApiInstructionsVersion = nextDeliveredApiVersion
+          }
           if (s.pendingPreambleSessionId === acpSessionId) {
             s.pendingPreambleSessionId = undefined
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
             void bridge.runPreambleDeliveredSet(s.sessionID, acpSessionId)
           }
+          s.acpSessionHasDispatchedPrompt = true
           const dispatchPrompt = (blocks: readonly AcpContentBlock[]) => {
             turn.promptSettled = false
             const pending = proc.prompt(acpSessionId, blocks)

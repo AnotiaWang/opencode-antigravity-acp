@@ -3,6 +3,10 @@ import { Effect, Stream } from "effect"
 import { discoverAcpModels, type AcpDiscoveredModel } from "./acp-client.js"
 import { extractCoreCodeModeCatalog } from "./codemode-catalog.js"
 import {
+  extractApiInstructionsFromSystem,
+  hasApiInstructionDelta,
+} from "./host-instructions.js"
+import {
   parseAcpMode,
   parseMcpPassthroughMode,
   resolveModelLimits,
@@ -266,10 +270,10 @@ export default Plugin.define({
       )
 
       // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
-      // catalog (and ONLY `core/codemode` when Code Mode is active with `execute`)
-      // before clearing outer system instructions. `input.tools` is preserved in
-      // Code Mode so `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure
-      // ACP opt-out (schemas are never injected either way).
+      // catalog (and in Code Mode: ONLY `core/codemode` + host `api/*` session
+      // instructions) before clearing outer system instructions. `input.tools`
+      // is preserved in Code Mode so `mcp_oc_*` round-trips are permitted,
+      // cleared (`{}`) in Pure ACP opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
           stripAcpNoticeMessages(input.messages)
@@ -280,11 +284,15 @@ export default Plugin.define({
               codeModeEnabled && "execute" in input.tools
                 ? extractCoreCodeModeCatalog(input.system as readonly unknown[])
                 : undefined
+            const apiInstructions = codeModeEnabled
+              ? extractApiInstructionsFromSystem(input.system as readonly unknown[])
+              : undefined
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
               tools: input.tools,
               ...(codeModeCatalog ? { codeModeCatalog } : {}),
+              ...(apiInstructions && apiInstructions.size > 0 ? { apiInstructions } : {}),
             })
             input.system = []
             // Only clear OpenCode's request tool allowlist in Pure ACP mode;
@@ -756,12 +764,19 @@ export default Plugin.define({
               "session.deleted",
               "session.inbox.enqueued",
               "session.inbox.delivery.changed",
+              "session.instructions.updated",
             ],
           })
           .pipe(
             Stream.runForEach((evt: any) => {
               const sid = evt?.data?.sessionID
               if (typeof sid !== "string" || sid.length === 0) {
+                return Effect.void
+              }
+              if (evt.type === "session.instructions.updated") {
+                if (hasApiInstructionDelta(evt?.data?.delta) && bridge.hasSession(sid)) {
+                  bridge.markApiInstructionsDirty(sid)
+                }
                 return Effect.void
               }
               if (evt.type === "session.deleted") {

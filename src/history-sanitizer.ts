@@ -464,24 +464,8 @@ export function buildAcpPromptBlocks(
     })
   }
 
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
+  if (currentUserMsg) {
+    appendUserMessageBlocks(currentUserMsg, blocks)
   }
 
   if (blocks.length === 0) {
@@ -490,42 +474,65 @@ export function buildAcpPromptBlocks(
   return blocks
 }
 
+function findTrailingUserMessageRange(
+  nonSystem: readonly LanguageModelV3Prompt[number][],
+): { readonly startIdx: number; readonly endIdx: number } | undefined {
+  let endIdx = nonSystem.length - 1
+  while (endIdx >= 0 && nonSystem[endIdx].role !== "user") {
+    endIdx--
+  }
+  if (endIdx < 0) return undefined
+  let startIdx = endIdx
+  while (startIdx > 0 && nonSystem[startIdx - 1].role === "user") {
+    startIdx--
+  }
+  return { startIdx, endIdx }
+}
+
+function appendUserMessageBlocks(
+  msg: LanguageModelV3Prompt[number],
+  blocks: AcpContentBlock[],
+): void {
+  if (msg.role !== "user") return
+  for (const part of msg.content) {
+    if (part.type === "text") {
+      if (part.text.length > 0) {
+        blocks.push({ type: "text", text: part.text })
+      }
+    } else if (part.type === "file") {
+      const b64 = fileDataToBase64(part.data)
+      if (part.mediaType.startsWith("image/") && b64) {
+        blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
+      } else {
+        blocks.push({
+          type: "text",
+          text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
+        })
+      }
+    }
+  }
+}
+
 /**
  * Thin-client prompt builder (ToS-compliant).
- * Sends ONLY the raw latest human prompt to `agy acp` with zero injected
- * OpenCode system prompt, zero `<workspace_tools_bridge>` preamble, and zero
- * OpenCode tool/skill serialization. Antigravity owns its own session history
- * via `session/new` / `session/resume` — never replay non-ACP turns.
+ * Sends ONLY the raw latest human turn (including all consecutive trailing
+ * `role: "user"` messages since the last assistant/tool message, such as
+ * OpenChamber multi-quote synthetic messages, activated skills, or queued
+ * follow-ups) to `agy acp` with zero injected OpenCode system prompt, zero
+ * `<workspace_tools_bridge>` preamble, and zero OpenCode tool/skill
+ * serialization. Antigravity owns its own session history via
+ * `session/new` / `session/resume` — never replay non-ACP turns.
  */
 export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
   }
-  // Latest human user message is the only turn trigger.
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
+  const range = findTrailingUserMessageRange(nonSystem)
   const blocks: AcpContentBlock[] = []
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
+  if (range) {
+    for (let i = range.startIdx; i <= range.endIdx; i++) {
+      appendUserMessageBlocks(nonSystem[i], blocks)
     }
   }
   if (blocks.length === 0) {
@@ -641,12 +648,8 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
   }
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+  const range = findTrailingUserMessageRange(nonSystem)
+  const priorMsgs = range && range.startIdx > 0 ? nonSystem.slice(0, range.startIdx) : []
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
@@ -687,23 +690,9 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
+  if (range) {
+    for (let i = range.startIdx; i <= range.endIdx; i++) {
+      appendUserMessageBlocks(nonSystem[i], blocks)
     }
   }
 
