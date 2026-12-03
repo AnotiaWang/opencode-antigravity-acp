@@ -1,6 +1,7 @@
 import http from "node:http"
 import crypto from "node:crypto"
 import { stripUnsafeInternalLines } from "./history-sanitizer.js"
+import { PLUGIN_VERSION } from "./version.js"
 
 export interface McpToolDescriptor {
   readonly name: string
@@ -712,7 +713,7 @@ export class McpRelayServer {
           serverInfo: {
             name: "opencode-relay",
             title: "OpenCode Code Mode & Tool Relay",
-            version: "0.5.0",
+            version: PLUGIN_VERSION,
           },
           instructions:
             "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` inside `execute` to discover available Code Mode tools), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`).",

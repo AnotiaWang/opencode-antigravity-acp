@@ -37,3 +37,28 @@ jobs:
           fi
       - run: npm install -g npm@latest
       - run: npm publish --provenance --access public
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          FLAGS=()
+          if [[ "$TAG" == *-* ]]; then
+            FLAGS+=(--prerelease)
+          else
+            FLAGS+=(--latest)
+          fi
+
+          if bun scripts/extract-release-notes.mjs "$TAG" > "$NOTES_FILE"; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TAG" --notes-file "$NOTES_FILE" "${FLAGS[@]}"
+            else
+              gh release create "$TAG" --title "$TAG" --notes-file "$NOTES_FILE" "${FLAGS[@]}"
+            fi
+          else
+            echo "::warning::No matching section for ${TAG} found in CHANGELOG.md; falling back to --generate-notes."
+            if ! gh release view "$TAG" >/dev/null 2>&1; then
+              gh release create "$TAG" --title "$TAG" --generate-notes "${FLAGS[@]}"
+            fi
+          fi

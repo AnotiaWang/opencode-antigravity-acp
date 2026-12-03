@@ -47,10 +47,11 @@ Pull requests **must** preserve these core invariants:
 
 ## Releasing
 
-Releases publish to npm automatically — no tokens, no 2FA prompts:
+Releases publish to npm and create a GitHub Release automatically — no tokens, no 2FA prompts:
 
-1. Bump the version in `package.json`, `src/acp-client.ts` (`clientInfo.version`), and `src/mcp-relay.ts` (`serverInfo.version`) so all three match.
-2. Commit, then tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z` (the tag must equal `package.json` `version`, or CI fails loudly).
-3. The `publish` workflow runs `typecheck` + `test` + `build`, then `npm publish --provenance` via OIDC trusted publishing.
+1. Bump `"version"` in `package.json` (`src/acp-client.ts` and `src/mcp-relay.ts` read it automatically via `src/version.ts`).
+2. Add a bilingual (Chinese + English) `## vX.Y.Z - YYYY-MM-DD` section to `CHANGELOG.md` (and update the `agy CLI` badge in `README.md` / `README.zh-CN.md` if the tested `agy` version changed).
+3. Commit, then tag and push: `git tag vX.Y.Z && git push origin main vX.Y.Z` (the tag must equal `package.json` `version`, or CI fails loudly).
+4. The `publish` workflow runs `typecheck` + `test` + `build`, publishes to npm via OIDC trusted publishing (`npm publish --provenance`), and automatically extracts the `## vX.Y.Z` section from `CHANGELOG.md` to create the GitHub Release (falling back to `--generate-notes` with a warning if the section is missing).
 
 One-time setup (repo owner only): on npmjs.com, open the package Settings → Trusted Publisher and add this GitHub repository. After that, publishing needs no stored secrets.

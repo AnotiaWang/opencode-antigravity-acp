@@ -2,7 +2,10 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.22-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+**English** | [简体中文](./README.zh-CN.md)
 
 Use your **Antigravity subscription models** in **OpenCode v2** (Desktop, TUI, and OpenChamber) via Google's official local `agy acp` stdio protocol — ToS-compliant, zero OAuth scraping, seamless cross-model switching, MCP deduplication, mid-turn `steer`, and live quota display.
 
@@ -159,6 +162,7 @@ To map another `agy` tool to a native OpenCode card, add an entry to `toolMappin
 
 ## Contributing, Security & License
 
+- [CHANGELOG.md](./CHANGELOG.md) — bilingual release history
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — development workflow and safety invariants
 - [SECURITY.md](./SECURITY.md) — security model and vulnerability reporting
 - [MIT License](./LICENSE) © system1970

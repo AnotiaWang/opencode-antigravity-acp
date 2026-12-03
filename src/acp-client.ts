@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
+import { PLUGIN_VERSION } from "./version.js"
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -943,7 +944,7 @@ export class AcpProcess {
         // Form elicitation makes agy send `ask_question` as `elicitation/create`,
         // which supports multiple questions, multi-select and typed answers.
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "acp-bridge", version: "0.5.0" },
+        clientInfo: { name: "acp-bridge", version: PLUGIN_VERSION },
       },
       15_000,
     )
