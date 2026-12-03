@@ -11,6 +11,7 @@ import {
   resolveAgyTranscriptPath,
   sanitizeSubagentRole,
 } from "../src/agy-subagent-transcript.js"
+import { McpRelayServer } from "../src/mcp-relay.js"
 import {
   CODE_MODE_SUBAGENT_GUIDANCE,
   enrichMcpToolDescription,
@@ -370,9 +371,41 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
   })
 
   test("Code Mode steers delegation toward OpenCode subagent via systemPromptAppend and tool description, while Pure ACP stays clean", async () => {
-    const subagentDesc = enrichMcpToolDescription("subagent", "Launch a subagent")
+    const subagentDesc = enrichMcpToolDescription(
+      "subagent",
+      "Launch a subagent.\n\nAvailable subagents:\n- general: General-purpose agent.",
+    )
     expect(subagentDesc).toContain("invoke_subagent")
     expect(subagentDesc).toContain("workspace: \"branch\"")
+    expect(subagentDesc).toContain("Available subagents:")
+    expect(subagentDesc).not.toContain('"explore"')
+    expect(subagentDesc).not.toContain('"build"')
+    expect(subagentDesc).not.toContain('"plan"')
+
+    // Verify McpRelayServer initialize instructions never hardcode denied/primary agents
+    const relay = new McpRelayServer({
+      getTools: () => [],
+      callTool: async () => ({ content: [], isError: false }),
+    })
+    await relay.start()
+    try {
+      const initRes = await fetch(relay.urlForSession("s1"), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...Object.fromEntries(relay.authHeaders().map((h) => [h.name, h.value])),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+      })
+      const initJson = (await initRes.json()) as { result?: { instructions?: string } }
+      const instructions = initJson.result?.instructions ?? ""
+      expect(instructions).toContain("Available subagents:")
+      expect(instructions).not.toContain("`explore`")
+      expect(instructions).not.toContain("`build`")
+      expect(instructions).not.toContain("`plan`")
+    } finally {
+      await relay.stop()
+    }
 
     const newSessionCalls: any[] = []
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-subagent-pref", undefined, {

@@ -356,18 +356,25 @@ export function readAgyUsageBaselineMaxIdx(
   }
 }
 
+export interface AgyUsageDeltaWithCursor {
+  readonly usage: NonNullable<AcpPromptResult["usage"]>
+  readonly maxIdx: number
+}
+
 /**
  * Sums token usage from `gen_metadata` rows written after `baselineMaxIdx`
- * (`WHERE idx > baselineMaxIdx`) for an interrupted or usage-less ACP turn.
+ * (`WHERE idx > baselineMaxIdx`) and returns the highest decoded `idx` so
+ * callers can advance an incremental cursor across intermediate tool-call
+ * steps without double-counting.
  *
  * Returns `undefined` on any read/decode failure or when no new steps with
  * usage data were recorded (caller records 0 usage).
  */
-export function readAgyUsageDelta(
+export function readAgyUsageDeltaWithCursor(
   acpSessionId: string,
   baselineMaxIdx: number | undefined,
   options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
-): AcpPromptResult["usage"] | undefined {
+): AgyUsageDeltaWithCursor | undefined {
   if (
     typeof baselineMaxIdx !== "number" ||
     !Number.isInteger(baselineMaxIdx) ||
@@ -393,11 +400,15 @@ export function readAgyUsageDelta(
     let cachedReadTokens = 0
     let thoughtTokens = 0
     let decodedRows = 0
+    let maxIdx = baselineMaxIdx
 
     for (const row of rows) {
       const parsed = decodeAgyGenMetadataUsage(row?.data)
       if (!parsed) continue
       decodedRows++
+      if (typeof row?.idx === "number" && Number.isInteger(row.idx) && row.idx > maxIdx) {
+        maxIdx = row.idx
+      }
       inputTokens += parsed.inputTokens
       outputTokens += parsed.outputTokens
       cachedReadTokens += parsed.cachedReadTokens
@@ -409,12 +420,15 @@ export function readAgyUsageDelta(
     if (totalTokens === 0 && thoughtTokens === 0) return undefined
 
     return {
-      inputTokens,
-      outputTokens,
-      cachedReadTokens,
-      cachedWriteTokens: 0,
-      thoughtTokens,
-      totalTokens,
+      usage: {
+        inputTokens,
+        outputTokens,
+        cachedReadTokens,
+        cachedWriteTokens: 0,
+        thoughtTokens,
+        totalTokens,
+      },
+      maxIdx,
     }
   } catch {
     return undefined
@@ -423,4 +437,19 @@ export function readAgyUsageDelta(
       db.close()
     } catch {}
   }
+}
+
+/**
+ * Sums token usage from `gen_metadata` rows written after `baselineMaxIdx`
+ * (`WHERE idx > baselineMaxIdx`) for an interrupted or usage-less ACP turn.
+ *
+ * Returns `undefined` on any read/decode failure or when no new steps with
+ * usage data were recorded (caller records 0 usage).
+ */
+export function readAgyUsageDelta(
+  acpSessionId: string,
+  baselineMaxIdx: number | undefined,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): AcpPromptResult["usage"] | undefined {
+  return readAgyUsageDeltaWithCursor(acpSessionId, baselineMaxIdx, options)?.usage
 }

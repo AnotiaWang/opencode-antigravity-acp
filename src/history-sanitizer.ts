@@ -683,11 +683,33 @@ function findTrailingUserMessageRange(
 function appendUserMessageBlocks(
   msg: LanguageModelV3Prompt[number],
   blocks: AcpContentBlock[],
+  options?: {
+    readonly stripCompactionCheckpoint?: boolean
+    readonly hasSubsequentUserMessage?: boolean
+  },
 ): void {
   if (msg.role !== "user") return
-  for (const part of msg.content) {
+  const parts = msg.content
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
     if (part.type === "text") {
-      if (part.text.length > 0) {
+      if (part.text.length === 0) continue
+      if (options?.stripCompactionCheckpoint) {
+        let hasLaterContent = Boolean(options.hasSubsequentUserMessage)
+        if (!hasLaterContent) {
+          for (let j = i + 1; j < parts.length; j++) {
+            const later = parts[j]
+            if (later.type === "text" && later.text.trim().length > 0) {
+              hasLaterContent = true
+              break
+            }
+          }
+        }
+        const stripped = stripLiveSessionCheckpointText(part.text, hasLaterContent)
+        if (stripped && stripped.length > 0) {
+          blocks.push({ type: "text", text: stripped })
+        }
+      } else {
         blocks.push({ type: "text", text: part.text })
       }
     } else if (part.type === "file") {
@@ -713,8 +735,18 @@ function appendUserMessageBlocks(
  * `<workspace_tools_bridge>` preamble, and zero OpenCode tool/skill
  * serialization. Antigravity owns its own session history via
  * `session/new` / `session/resume` — never replay non-ACP turns.
+ *
+ * When `stripCompactionCheckpoint` is true (an already-live native `agy`
+ * session receiving a turn right after outer OpenCode compaction), any
+ * `<conversation-checkpoint>` summary wrapper is stripped so the live native
+ * trajectory is never polluted with duplicate checkpoint text, while newly
+ * arrived user/synthetic content inside `<recent-context>` or after the
+ * checkpoint tag is preserved verbatim.
  */
-export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
+export function buildThinAcpPromptBlocks(
+  prompt: LanguageModelV3Prompt,
+  options?: { readonly stripCompactionCheckpoint?: boolean },
+): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -723,7 +755,25 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
   const blocks: AcpContentBlock[] = []
   if (range) {
     for (let i = range.startIdx; i <= range.endIdx; i++) {
-      appendUserMessageBlocks(nonSystem[i], blocks)
+      let hasSubsequentUserMessage = false
+      if (options?.stripCompactionCheckpoint) {
+        for (let k = i + 1; k <= range.endIdx; k++) {
+          const nextMsg = nonSystem[k]
+          if (
+            nextMsg?.role === "user" &&
+            nextMsg.content.some(
+              (p) => p.type === "text" && p.text.trim().length > 0,
+            )
+          ) {
+            hasSubsequentUserMessage = true
+            break
+          }
+        }
+      }
+      appendUserMessageBlocks(nonSystem[i], blocks, {
+        stripCompactionCheckpoint: options?.stripCompactionCheckpoint,
+        hasSubsequentUserMessage,
+      })
     }
   }
   if (blocks.length === 0) {
@@ -1018,13 +1068,237 @@ const LOCAL_COMPACTION_HEADER =
 const LOCAL_COMPACTION_EMPTY_HEADER =
   "Antigravity ACP maintains its own native conversation context."
 
+const CHECKPOINT_OPEN = "<conversation-checkpoint>"
+const CHECKPOINT_CLOSE = "</conversation-checkpoint>"
+const SUMMARY_OPEN = "<summary>"
+const SUMMARY_CLOSE = "</summary>"
+const RECENT_CONTEXT_OPEN = "<recent-context>"
+const RECENT_CONTEXT_CLOSE = "</recent-context>"
+const CHECKPOINT_INTRO_RE =
+  /^The following is a summary and serialized record of earlier conversation\.[^\n]*\n*/i
+
+interface ParsedOpenCodeCheckpoint {
+  readonly leading: string
+  readonly summary: string
+  readonly recentContext: string
+  readonly trailing: string
+}
+
+interface RecentContextEntry {
+  readonly role: "user" | "assistant" | "synthetic" | "system"
+  readonly text: string
+}
+
+function findTagSpan(
+  text: string,
+  openTag: string,
+  closeTag: string,
+  fromIndex = 0,
+): { start: number; innerStart: number; innerEnd: number; end: number } | undefined {
+  const start = text.indexOf(openTag, fromIndex)
+  if (start === -1) return undefined
+  let depth = 1
+  let cursor = start + openTag.length
+  while (cursor < text.length) {
+    const nextOpen = text.indexOf(openTag, cursor)
+    const nextClose = text.indexOf(closeTag, cursor)
+    if (nextClose === -1) break
+    if (nextOpen !== -1 && nextOpen < nextClose) {
+      depth++
+      cursor = nextOpen + openTag.length
+    } else {
+      depth--
+      if (depth === 0) {
+        return {
+          start,
+          innerStart: start + openTag.length,
+          innerEnd: nextClose,
+          end: nextClose + closeTag.length,
+        }
+      }
+      cursor = nextClose + closeTag.length
+    }
+  }
+  // Fallback for legacy truncated checkpoints whose nested inner openTag lost
+  // its matching closeTag: span from the outermost openTag to the last closeTag.
+  const lastClose = text.lastIndexOf(closeTag)
+  if (lastClose !== -1 && lastClose >= start + openTag.length) {
+    return {
+      start,
+      innerStart: start + openTag.length,
+      innerEnd: lastClose,
+      end: lastClose + closeTag.length,
+    }
+  }
+  return undefined
+}
+
+function parseOpenCodeCheckpoint(raw: string): ParsedOpenCodeCheckpoint | undefined {
+  const span = findTagSpan(raw, CHECKPOINT_OPEN, CHECKPOINT_CLOSE)
+  if (!span) return undefined
+
+  const leading = raw.slice(0, span.start).trim()
+  const trailing = raw.slice(span.end).trim()
+  const body = raw.slice(span.innerStart, span.innerEnd)
+
+  // Locate `<recent-context>...</recent-context>` from the end so any nested
+  // legacy `<summary>` with truncated tags never swallows it.
+  let recentContext = ""
+  let summarySearchArea = body
+  const recentOpen = body.lastIndexOf(RECENT_CONTEXT_OPEN)
+  if (recentOpen !== -1) {
+    const recentClose = body.indexOf(RECENT_CONTEXT_CLOSE, recentOpen + RECENT_CONTEXT_OPEN.length)
+    if (recentClose !== -1) {
+      recentContext = body.slice(recentOpen + RECENT_CONTEXT_OPEN.length, recentClose).trim()
+      summarySearchArea = body.slice(0, recentOpen)
+    }
+  }
+
+  let summary = ""
+  const summarySpan = findTagSpan(summarySearchArea, SUMMARY_OPEN, SUMMARY_CLOSE)
+  if (summarySpan) {
+    summary = summarySearchArea.slice(summarySpan.innerStart, summarySpan.innerEnd).trim()
+  } else {
+    const summaryOpen = summarySearchArea.indexOf(SUMMARY_OPEN)
+    if (summaryOpen !== -1) {
+      summary = summarySearchArea.slice(summaryOpen + SUMMARY_OPEN.length).trim()
+    }
+  }
+
+  return { leading, summary, recentContext, trailing }
+}
+
+function parseRecentContextEntries(raw: string): RecentContextEntry[] {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n")
+  const entries: Array<{ role: RecentContextEntry["role"]; lines: string[] }> = []
+  const headerRe = /^\[(User|Assistant|Synthetic context|System)\]: ?(.*)$/
+  for (const line of lines) {
+    const match = headerRe.exec(line)
+    if (match) {
+      const tag = match[1]
+      const role: RecentContextEntry["role"] =
+        tag === "User"
+          ? "user"
+          : tag === "Assistant"
+            ? "assistant"
+            : tag === "Synthetic context"
+              ? "synthetic"
+              : "system"
+      entries.push({ role, lines: [match[2]] })
+    } else if (entries.length > 0) {
+      entries[entries.length - 1].lines.push(line)
+    }
+  }
+  return entries
+    .map((e) => ({ role: e.role, text: e.lines.join("\n").trim() }))
+    .filter((e) => e.text.length > 0)
+}
+
+/**
+ * Strips OpenCode v2's `<conversation-checkpoint>` wrapper before sending a
+ * prompt to an already-live native `agy` session, keeping only newly arrived
+ * user/synthetic content (outside the tag or trailing inside `<recent-context>`).
+ */
+function stripLiveSessionCheckpointText(
+  raw: string,
+  hasSubsequentUserContent: boolean,
+): string | undefined {
+  const cp = parseOpenCodeCheckpoint(raw)
+  if (!cp) return raw
+
+  const out: string[] = []
+  if (cp.leading) out.push(cp.leading)
+  if (cp.trailing) out.push(cp.trailing)
+
+  if (out.length === 0 && !hasSubsequentUserContent && cp.recentContext) {
+    const entries = parseRecentContextEntries(cp.recentContext)
+    if (entries.length > 0) {
+      const trailingNonAssistant: string[] = []
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].role === "assistant") break
+        trailingNonAssistant.unshift(entries[i].text)
+      }
+      if (trailingNonAssistant.length > 0) {
+        out.push(trailingNonAssistant.join("\n\n"))
+      }
+    } else {
+      out.push(cp.recentContext)
+    }
+  }
+
+  const joined = out.join("\n\n").trim()
+  return joined.length > 0 ? joined : undefined
+}
+
+function formatRecentContextForCheckpoint(raw: string): string[] {
+  const entries = parseRecentContextEntries(raw)
+  if (entries.length === 0) {
+    const trimmed = raw.trim()
+    return trimmed ? [trimmed] : []
+  }
+  return entries.map((e) => {
+    const label = e.role === "assistant" ? "[Assistant]" : "[User]"
+    return `${label}\n${truncateText(e.text, 4000)}`
+  })
+}
+
 function stripLocalCompactionBoilerplate(raw: string): string {
   let out = raw.trim()
-  while (out.startsWith(LOCAL_COMPACTION_HEADER)) {
-    out = out.slice(LOCAL_COMPACTION_HEADER.length).trim()
+  // Iteratively peel duplicated local headers and any nested/truncated
+  // `<conversation-checkpoint>` wrappers produced by OpenCode v2 or earlier versions.
+  for (let depth = 0; depth < 8; depth++) {
+    const before = out
+    while (out.startsWith(LOCAL_COMPACTION_HEADER)) {
+      out = out.slice(LOCAL_COMPACTION_HEADER.length).trim()
+    }
+    if (out === LOCAL_COMPACTION_EMPTY_HEADER) return ""
+
+    const withoutUserPrefix = out.startsWith("[User]\n") ? out.slice("[User]\n".length).trim() : out
+    const cp = parseOpenCodeCheckpoint(withoutUserPrefix)
+    if (cp) {
+      const parts: string[] = []
+      if (cp.leading) parts.push(cp.leading)
+      if (cp.summary) parts.push(cp.summary)
+      if (cp.recentContext) {
+        parts.push(...formatRecentContextForCheckpoint(cp.recentContext))
+      }
+      if (cp.trailing) parts.push(`[User]\n${cp.trailing}`)
+      out = parts.join("\n\n").trim()
+      continue
+    }
+
+    // Handle an unclosed legacy truncated `<conversation-checkpoint>` at the top
+    // of an earlier summary so its inner turns still unwrap cleanly.
+    if (withoutUserPrefix.startsWith(CHECKPOINT_OPEN)) {
+      let inner = withoutUserPrefix.slice(CHECKPOINT_OPEN.length).trim()
+      inner = inner.replace(CHECKPOINT_INTRO_RE, "").trim()
+      if (inner.startsWith(SUMMARY_OPEN)) {
+        inner = inner.slice(SUMMARY_OPEN.length).trim()
+      }
+      out = inner
+      continue
+    }
+
+    if (out === before) break
   }
-  if (out === LOCAL_COMPACTION_EMPTY_HEADER) return ""
   return out
+}
+
+function truncateTextKeepTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text
+  const omittedApprox = text.length - maxChars
+  const marker = `... [truncated ${omittedApprox} earlier chars]\n`
+  if (maxChars <= marker.length + 20) {
+    return text.slice(text.length - Math.max(0, maxChars))
+  }
+  const tailBudget = maxChars - marker.length
+  let tail = text.slice(text.length - tailBudget)
+  const nlIdx = tail.indexOf("\n")
+  if (nlIdx > 0 && nlIdx < 200 && nlIdx < tail.length - 100) {
+    tail = tail.slice(nlIdx + 1)
+  }
+  const actualOmitted = text.length - tail.length
+  return `... [truncated ${actualOmitted} earlier chars]\n${tail}`
 }
 
 /**
@@ -1032,16 +1306,16 @@ function stripLocalCompactionBoilerplate(raw: string): string {
  * `compaction` hook so outer compaction never injects a synthetic summary turn
  * into the live `agy acp` conversation.
  *
- * Also preserves prior `compaction` parts (stripping duplicated headers) and
- * uses a generous default budget (24,000 chars) so repeated auto-compactions
- * triggered by high cumulative multi-step `cacheRead` tokens never wipe out
- * earlier conversation context needed for later handoffs.
+ * Also preserves prior checkpoints (both legacy `part.type === "compaction"`
+ * and OpenCode v2's `<conversation-checkpoint>` user text wrapper) without
+ * nesting or losing recent turns, and uses a generous default budget (24,000
+ * chars) that trims oldest earlier text first (`truncateTextKeepTail`).
  */
 export function buildLocalCompactionSummary(
   messages: readonly any[],
   maxChars = 24_000,
 ): string {
-  const turns: string[] = []
+  const turns: Array<{ readonly text: string; readonly isPriorCheckpoint: boolean }> = []
   for (const msg of messages) {
     if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue
     if (!Array.isArray(msg.content)) continue
@@ -1056,7 +1330,24 @@ export function buildLocalCompactionSummary(
         if (stripped) priorCheckpointChunks.push(stripped)
       } else if (part.type === "text" && typeof part.text === "string") {
         const trimmed = part.text.trim()
-        if (trimmed) textChunks.push(trimmed)
+        if (!trimmed) continue
+        const cp = parseOpenCodeCheckpoint(trimmed)
+        if (cp) {
+          if (cp.leading) textChunks.push(cp.leading)
+          const unwrappedSummary = cp.summary ? stripLocalCompactionBoilerplate(cp.summary) : ""
+          if (unwrappedSummary) priorCheckpointChunks.push(unwrappedSummary)
+          if (cp.recentContext) {
+            const recentFormatted = formatRecentContextForCheckpoint(cp.recentContext)
+            for (const entry of recentFormatted) {
+              const tailSoFar = priorCheckpointChunks[priorCheckpointChunks.length - 1]
+              if (tailSoFar && tailSoFar.endsWith(entry)) continue
+              priorCheckpointChunks.push(entry)
+            }
+          }
+          if (cp.trailing) textChunks.push(cp.trailing)
+        } else {
+          textChunks.push(trimmed)
+        }
       }
     }
 
@@ -1066,7 +1357,7 @@ export function buildLocalCompactionSummary(
         ? stripUnsafeInternalLines(priorText)
         : priorText
       if (cleanedPrior) {
-        turns.push(cleanedPrior)
+        turns.push({ text: cleanedPrior, isPriorCheckpoint: true })
       }
     }
 
@@ -1077,7 +1368,7 @@ export function buildLocalCompactionSummary(
     if (!cleaned) continue
 
     const label = msg.role === "user" ? "[User]" : "[Assistant]"
-    turns.push(`${label}\n${truncateText(cleaned, 4000)}`)
+    turns.push({ text: `${label}\n${truncateText(cleaned, 4000)}`, isPriorCheckpoint: false })
   }
 
   const header = LOCAL_COMPACTION_HEADER
@@ -1091,19 +1382,20 @@ export function buildLocalCompactionSummary(
   for (let i = turns.length - 1; i >= 0; i--) {
     const entry = turns[i]
     const sep = kept.length > 0 ? 2 : 0
-    if (used + sep + entry.length > budget) {
+    if (used + sep + entry.text.length > budget) {
+      const trimFn = entry.isPriorCheckpoint ? truncateTextKeepTail : truncateText
       if (kept.length === 0) {
-        kept.unshift(truncateText(entry, budget))
+        kept.unshift(trimFn(entry.text, budget))
       } else {
         const remaining = budget - used - sep
         if (remaining >= 200) {
-          kept.unshift(truncateText(entry, remaining))
+          kept.unshift(trimFn(entry.text, remaining))
         }
       }
       break
     }
-    kept.unshift(entry)
-    used += sep + entry.length
+    kept.unshift(entry.text)
+    used += sep + entry.text.length
   }
 
   return `${header}\n\n${kept.join("\n\n")}`

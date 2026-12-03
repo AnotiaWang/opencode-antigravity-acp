@@ -8,8 +8,12 @@ import {
   decodeAgyGenMetadataUsage,
   readAgyUsageBaselineMaxIdx,
   readAgyUsageDelta,
+  readAgyUsageDeltaWithCursor,
 } from "../src/agy-usage-db.js"
-import { buildLocalCompactionSummary } from "../src/history-sanitizer.js"
+import {
+  buildLocalCompactionSummary,
+  buildThinAcpPromptBlocks,
+} from "../src/history-sanitizer.js"
 import {
   SessionBridgeManager,
   buildUsage,
@@ -714,5 +718,605 @@ describe("buildLocalCompactionSummary() repeated-compaction preservation", () =>
     expect(summary.length).toBeGreaterThan(10_000)
     expect(summary).toContain("Turn 1 DETAIL_BLOCK_")
     expect(summary).toContain("Reply 2 DETAIL_BLOCK_")
+  })
+
+  test("unwraps OpenCode v2 <conversation-checkpoint> user wrappers without nesting or losing recent turns", () => {
+    const first = buildLocalCompactionSummary([
+      { role: "user", content: [{ type: "text", text: "EARLY_GOAL: build vision pipeline" }] },
+      { role: "assistant", content: [{ type: "text", text: "EARLY_WORK: " + "a".repeat(3_200) }] },
+      { role: "user", content: [{ type: "text", text: "RECENT_GOAL: deploy cloud function 7cc59b4" }] },
+      { role: "assistant", content: [{ type: "text", text: "RECENT_WORK: deployed and verified 7cc59b4" }] },
+    ])
+
+    // OpenCode v2 feeds the previous compaction summary inside a role="user"
+    // text part wrapped in <conversation-checkpoint>...<summary>...</summary>.
+    const v2CheckpointMsg = [
+      "<conversation-checkpoint>",
+      "The following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.",
+      "",
+      "<summary>",
+      first,
+      "</summary>",
+      "",
+      "<recent-context>",
+      "[Assistant]: Finalized production migration 20261202000300.",
+      "</recent-context>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+
+    const second = buildLocalCompactionSummary([
+      { role: "user", content: [{ type: "text", text: v2CheckpointMsg }] },
+      { role: "user", content: [{ type: "text", text: "NEW_BUG: userHint was ignored in photo rerun" }] },
+      { role: "assistant", content: [{ type: "text", text: "Investigating userHint forwarding in index.ts." }] },
+    ])
+
+    expect(second).not.toContain("<conversation-checkpoint>")
+    expect(second).not.toContain("<summary>")
+    expect(second).toContain("RECENT_GOAL: deploy cloud function 7cc59b4")
+    expect(second).toContain("RECENT_WORK: deployed and verified 7cc59b4")
+    expect(second).toContain("Finalized production migration 20261202000300.")
+    expect(second).toContain("NEW_BUG: userHint was ignored in photo rerun")
+    expect(second).toContain("Investigating userHint forwarding in index.ts.")
+    const headerMatches = second.match(/Local checkpoint of recent turns:/g) ?? []
+    expect(headerMatches).toHaveLength(1)
+  })
+
+  test("trims oldest earlier turns first (keeps tail) when prior checkpoint exceeds budget and unwraps legacy truncated nesting", () => {
+    const oldestTurn = "OLDEST_STALE_WAVE1_" + "x".repeat(3_500)
+    const middleTurn = "MIDDLE_TURN_" + "y".repeat(3_500)
+    const newestPriorTurn = "NEWEST_PRIOR_TURN_CRITICAL_CONTEXT"
+
+    const bigPrior = [
+      "Antigravity ACP maintains its own native conversation context. Local checkpoint of recent turns:",
+      "",
+      "[User]",
+      oldestTurn,
+      "",
+      "[Assistant]",
+      middleTurn,
+      "",
+      "[Assistant]",
+      newestPriorTurn,
+    ].join("\n")
+
+    const v2Wrapped = `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${bigPrior}\n</summary>\n</conversation-checkpoint>`
+    const compact = buildLocalCompactionSummary(
+      [
+        { role: "user", content: [{ type: "text", text: v2Wrapped }] },
+        { role: "user", content: [{ type: "text", text: "LATEST_USER_TURN" }] },
+      ],
+      4_000,
+    )
+
+    expect(compact).toContain("NEWEST_PRIOR_TURN_CRITICAL_CONTEXT")
+    expect(compact).toContain("LATEST_USER_TURN")
+    expect(compact).not.toContain("OLDEST_STALE_WAVE1_")
+    expect(compact).toContain("earlier chars]")
+
+    // Legacy double-nested checkpoint where the inner tag was truncated mid-way (no inner </conversation-checkpoint>)
+    const legacyMangled = [
+      "<conversation-checkpoint>",
+      "The following is a summary and serialized record of earlier conversation.",
+      "",
+      "<summary>",
+      "Antigravity ACP maintains its own native conversation context. Local checkpoint of recent turns:",
+      "",
+      "[User]",
+      "<conversation-checkpoint>",
+      "The following is a summary and serialized record of earlier conversation.",
+      "",
+      "<summary>",
+      "Antigravity ACP maintains its own native conversation context. Local checkpoint of recent turns:",
+      "",
+      "[Assistant]",
+      "LEGACY_INNER_TEXT",
+      "... [truncated 20916 chars]",
+      "",
+      "[User]",
+      "LEGACY_RECENT_USER",
+      "</summary>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+
+    const healed = buildLocalCompactionSummary([
+      { role: "user", content: [{ type: "text", text: legacyMangled }] },
+      { role: "user", content: [{ type: "text", text: "POST_HEAL_USER" }] },
+    ])
+    expect(healed).not.toContain("<conversation-checkpoint>")
+    expect(healed).toContain("LEGACY_INNER_TEXT")
+    expect(healed).toContain("LEGACY_RECENT_USER")
+    expect(healed).toContain("POST_HEAL_USER")
+  })
+})
+
+describe("Live-session <conversation-checkpoint> stripping & incremental relay step usage", () => {
+  test("buildThinAcpPromptBlocks strips <conversation-checkpoint> only when stripCompactionCheckpoint is true", () => {
+    const checkpointWithSynthetic = [
+      "<conversation-checkpoint>",
+      "The following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.",
+      "",
+      "<summary>",
+      "Antigravity ACP maintains its own native conversation context. Local checkpoint of recent turns:",
+      "",
+      "[Assistant]",
+      "OLD_SUMMARY_STUFF",
+      "</summary>",
+      "",
+      "<recent-context>",
+      "[Assistant]: Already in native agy trajectory.",
+      "",
+      "[Synthetic context]: <openchamber-session sessionID=\"ses_child\" state=\"completed\">Child finished commit 01926d9</openchamber-session>",
+      "</recent-context>",
+      "</conversation-checkpoint>",
+    ].join("\n")
+
+    const promptSynthetic = [
+      { role: "user" as const, content: [{ type: "text" as const, text: checkpointWithSynthetic }] },
+    ]
+
+    // Default (fresh ACP session): keeps full checkpoint for handoff
+    const freshBlocks = buildThinAcpPromptBlocks(promptSynthetic)
+    expect(freshBlocks).toHaveLength(1)
+    expect((freshBlocks[0] as any).text).toContain("OLD_SUMMARY_STUFF")
+
+    // Live ACP session: strips summary and kept assistant turn, forwards only new synthetic event
+    const liveBlocks = buildThinAcpPromptBlocks(promptSynthetic, { stripCompactionCheckpoint: true })
+    expect(liveBlocks).toEqual([
+      {
+        type: "text",
+        text: '<openchamber-session sessionID="ses_child" state="completed">Child finished commit 01926d9</openchamber-session>',
+      },
+    ])
+
+    // Live ACP session with trailing user text after </conversation-checkpoint> + image attachment
+    const tinyJpegB64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS"
+    const checkpointWithTrailing = [
+      "<conversation-checkpoint>",
+      "<summary>OLD_SUMMARY</summary>",
+      "<recent-context>[Assistant]: Prev reply</recent-context>",
+      "</conversation-checkpoint>[Screenshot.jpg]这真的有参考我的指示吗",
+    ].join("\n")
+    const liveTrailingBlocks = buildThinAcpPromptBlocks(
+      [
+        {
+          role: "user" as const,
+          content: [
+            { type: "text" as const, text: checkpointWithTrailing },
+            { type: "file" as const, data: tinyJpegB64, mediaType: "image/jpeg", filename: "shot.jpg" },
+          ],
+        },
+      ],
+      { stripCompactionCheckpoint: true },
+    )
+    expect(liveTrailingBlocks).toEqual([
+      { type: "text", text: "[Screenshot.jpg]这真的有参考我的指示吗" },
+      { type: "image", data: tinyJpegB64, mimeType: "image/jpeg" },
+    ])
+  })
+
+  test("SessionBridgeManager keeps checkpoint on fresh ACP session and strips it on live resumed/active ACP session", async () => {
+    const sentPrompts: any[][] = []
+    const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-checkpoint-strip", undefined, {
+      readPreamble: () => undefined,
+      readUsageDbBaseline: () => -1,
+      readUsageDbDelta: () => undefined,
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => undefined,
+          newSession: async () => ({ sessionId: "acp-cp-1" }),
+          resumeSession: async () => ({ sessionId: "acp-cp-1" }),
+          setModel: async () => ({}),
+          setMode: async () => ({}),
+          closeSession: async () => ({}),
+          notifyCancel: () => {},
+          cancel: async () => true,
+          prompt: async (_sid: string, blocks: any[]) => {
+            sentPrompts.push(blocks)
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      // Turn 1 (fresh ACP session): checkpoint MUST be preserved
+      const turn1Checkpoint =
+        "<conversation-checkpoint>\n<summary>FRESH_NEEDED_CONTEXT</summary>\n<recent-context>\n[User]: First question\n</recent-context>\n</conversation-checkpoint>"
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: turn1Checkpoint }] }],
+            headers: { "x-opencode-session-id": "ses-cp-live" },
+          } as any)
+        ).stream,
+      )
+      expect(sentPrompts[0]?.[0]?.text).toContain("FRESH_NEEDED_CONTEXT")
+
+      // Turn 2 (already-live ACP session after outer auto-compaction): checkpoint MUST be stripped
+      const turn2Checkpoint =
+        "<conversation-checkpoint>\n<summary>DUPLICATE_STALE_SUMMARY</summary>\n<recent-context>\n[Assistant]: Reply 1\n\n[User]: Follow-up instruction\n</recent-context>\n</conversation-checkpoint>"
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: turn2Checkpoint }] }],
+            headers: { "x-opencode-session-id": "ses-cp-live" },
+          } as any)
+        ).stream,
+      )
+      expect(sentPrompts[1]).toEqual([{ type: "text", text: "Follow-up instruction" }])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("splits incremental gen_metadata usage across intermediate relay tool-calls steps while preserving exact turn billing total", async () => {
+    const dir = makeTempDir("agy-relay-split-usage-")
+    const acpSid = "44444444-5555-6666-7777-888888888888"
+    const dbPath = join(dir, `${acpSid}.db`)
+    const db = new Database(dbPath)
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+    const insert = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)")
+
+    let relayUrl = ""
+    let relayToken = ""
+    let resolvePrompt!: (v: any) => void
+
+    const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-relay-split", undefined, {
+      readPreamble: () => undefined,
+      readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
+      readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
+      readUsageDbDeltaWithCursor: (sid, baseline) =>
+        readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => undefined,
+          newSession: async (params: any) => {
+            const oc = (params.mcpServers ?? []).find((s: any) => s.name === "oc")
+            relayUrl = oc?.url ?? ""
+            const authHeader = (oc?.headers ?? []).find(
+              (h: any) => String(h.name).toLowerCase() === "authorization",
+            )
+            relayToken = String(authHeader?.value ?? "").replace(/^Bearer\s+/i, "")
+            return { sessionId: acpSid }
+          },
+          resumeSession: async () => ({ sessionId: acpSid }),
+          setModel: async () => ({}),
+          setMode: async () => ({}),
+          closeSession: async () => ({}),
+          notifyCancel: () => {},
+          cancel: async () => true,
+          prompt: () =>
+            new Promise((resolve) => {
+              resolvePrompt = resolve
+              // Step 0 completes and calls MCP relay tool #1
+              insert.run(
+                0,
+                encodeGenMetadataBlob({
+                  inputTokens: 40_000,
+                  outputTokens: 500,
+                  cachedReadTokens: 0,
+                  thoughtTokens: 300,
+                }),
+              )
+              void fetch(relayUrl, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  authorization: `Bearer ${relayToken}`,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: { name: "execute", arguments: { code: "return 1" } },
+                }),
+              }).then(async () => {
+                // Step 1 completes and calls MCP relay tool #2
+                insert.run(
+                  1,
+                  encodeGenMetadataBlob({
+                    inputTokens: 5_000,
+                    outputTokens: 300,
+                    cachedReadTokens: 40_000,
+                    thoughtTokens: 100,
+                  }),
+                )
+                await fetch(relayUrl, {
+                  method: "POST",
+                  headers: {
+                    "content-type": "application/json",
+                    authorization: `Bearer ${relayToken}`,
+                  },
+                  body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 2,
+                    method: "tools/call",
+                    params: { name: "execute", arguments: { code: "return 2" } },
+                  }),
+                })
+                // Step 2 produces final answer; agy acp returns cumulative sum of idx 0..2
+                insert.run(
+                  2,
+                  encodeGenMetadataBlob({
+                    inputTokens: 3_000,
+                    outputTokens: 400,
+                    cachedReadTokens: 45_000,
+                    thoughtTokens: 150,
+                  }),
+                )
+                resolvePrompt({
+                  stopReason: "end_turn",
+                  usage: {
+                    inputTokens: 48_000,
+                    outputTokens: 1_200,
+                    cachedReadTokens: 85_000,
+                    cachedWriteTokens: 0,
+                    thoughtTokens: 550,
+                    totalTokens: 134_200,
+                  },
+                })
+              })
+            }),
+          dispose: async () => {},
+        }) as any,
+    })
+
+    try {
+      const sid = "ses-relay-split-usage"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+
+      // Step 1 -> finish=tool-calls (call #1)
+      const step1Parts = await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "run steps" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const tc1 = step1Parts.find((p) => p.type === "tool-call")
+      const fin1 = step1Parts.find((p) => p.type === "finish")
+      expect(fin1?.finishReason?.unified).toBe("tool-calls")
+      expect(fin1?.usage.inputTokens.noCache).toBe(40_000)
+      expect(fin1?.usage.inputTokens.cacheRead).toBe(0)
+      expect(fin1?.usage.outputTokens.total).toBe(500)
+      expect(fin1?.usage.outputTokens.reasoning).toBe(300)
+
+      // Step 2 -> tool result #1 -> finish=tool-calls (call #2)
+      const step2Parts = await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "run steps" }] },
+              {
+                role: "tool",
+                content: [
+                  {
+                    type: "tool-result",
+                    toolCallId: tc1.toolCallId,
+                    toolName: "execute",
+                    output: { type: "text", value: "1" },
+                  },
+                ],
+              },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const tc2 = step2Parts.find((p) => p.type === "tool-call")
+      const fin2 = step2Parts.find((p) => p.type === "finish")
+      expect(fin2?.finishReason?.unified).toBe("tool-calls")
+      expect(fin2?.usage.inputTokens.noCache).toBe(5_000)
+      expect(fin2?.usage.inputTokens.cacheRead).toBe(40_000)
+      expect(fin2?.usage.outputTokens.total).toBe(300)
+      expect(fin2?.usage.outputTokens.reasoning).toBe(100)
+
+      // Step 3 -> tool result #2 -> finish=stop (ONLY tail step 2, NOT cumulative 3-step sum!)
+      const step3Parts = await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "run steps" }] },
+              {
+                role: "tool",
+                content: [
+                  {
+                    type: "tool-result",
+                    toolCallId: tc2.toolCallId,
+                    toolName: "execute",
+                    output: { type: "text", value: "2" },
+                  },
+                ],
+              },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const fin3 = step3Parts.find((p) => p.type === "finish")
+      expect(fin3?.finishReason?.unified).toBe("stop")
+      expect(fin3?.usage.inputTokens.noCache).toBe(3_000)
+      expect(fin3?.usage.inputTokens.cacheRead).toBe(45_000)
+      expect(fin3?.usage.inputTokens.total).toBe(48_000)
+      expect(fin3?.usage.outputTokens.total).toBe(400)
+      expect(fin3?.usage.outputTokens.reasoning).toBe(150)
+
+      // Exact ccusage billing sum invariant across all 3 OpenCode messages
+      const sumNoCache =
+        (fin1?.usage.inputTokens.noCache ?? 0) +
+        (fin2?.usage.inputTokens.noCache ?? 0) +
+        (fin3?.usage.inputTokens.noCache ?? 0)
+      const sumCacheRead =
+        (fin1?.usage.inputTokens.cacheRead ?? 0) +
+        (fin2?.usage.inputTokens.cacheRead ?? 0) +
+        (fin3?.usage.inputTokens.cacheRead ?? 0)
+      const sumOut =
+        (fin1?.usage.outputTokens.total ?? 0) +
+        (fin2?.usage.outputTokens.total ?? 0) +
+        (fin3?.usage.outputTokens.total ?? 0)
+      const sumReasoning =
+        (fin1?.usage.outputTokens.reasoning ?? 0) +
+        (fin2?.usage.outputTokens.reasoning ?? 0) +
+        (fin3?.usage.outputTokens.reasoning ?? 0)
+      expect(sumNoCache).toBe(48_000)
+      expect(sumCacheRead).toBe(85_000)
+      expect(sumOut).toBe(1_200)
+      expect(sumReasoning).toBe(550)
+    } finally {
+      await bridge.disposeAll()
+      db.close()
+    }
+  })
+
+  test("interrupted turn after intermediate relay step advances cursor and never double-counts emitted usage", async () => {
+    const dir = makeTempDir("agy-relay-steer-cursor-")
+    const acpSid = "55555555-6666-7777-8888-999999999999"
+    const dbPath = join(dir, `${acpSid}.db`)
+    const db = new Database(dbPath)
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+    const insert = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)")
+
+    let relayUrl = ""
+    let relayToken = ""
+    let resolvePrompt!: (v: any) => void
+
+    const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-relay-steer-cursor", undefined, {
+      readPreamble: () => undefined,
+      readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
+      readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
+      readUsageDbDeltaWithCursor: (sid, baseline) =>
+        readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => undefined,
+          newSession: async (params: any) => {
+            const oc = (params.mcpServers ?? []).find((s: any) => s.name === "oc")
+            relayUrl = oc?.url ?? ""
+            const authHeader = (oc?.headers ?? []).find(
+              (h: any) => String(h.name).toLowerCase() === "authorization",
+            )
+            relayToken = String(authHeader?.value ?? "").replace(/^Bearer\s+/i, "")
+            return { sessionId: acpSid }
+          },
+          resumeSession: async () => ({ sessionId: acpSid }),
+          setModel: async () => ({}),
+          setMode: async () => ({}),
+          closeSession: async () => ({}),
+          notifyCancel: () => {},
+          cancel: async () => {
+            resolvePrompt({ stopReason: "cancelled" })
+            return true
+          },
+          prompt: () =>
+            new Promise((resolve) => {
+              resolvePrompt = resolve
+              insert.run(
+                0,
+                encodeGenMetadataBlob({
+                  inputTokens: 20_000,
+                  outputTokens: 200,
+                  cachedReadTokens: 0,
+                  thoughtTokens: 50,
+                }),
+              )
+              void fetch(relayUrl, {
+                method: "POST",
+                headers: {
+                  "content-type": "application/json",
+                  authorization: `Bearer ${relayToken}`,
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: { name: "execute", arguments: { code: "return 1" } },
+                }),
+              }).then(() => {
+                // Step 1 writes before steer interrupts the turn
+                insert.run(
+                  1,
+                  encodeGenMetadataBlob({
+                    inputTokens: 2_500,
+                    outputTokens: 120,
+                    cachedReadTokens: 20_000,
+                    thoughtTokens: 40,
+                  }),
+                )
+              })
+            }),
+          dispose: async () => {},
+        }) as any,
+    })
+
+    try {
+      const sid = "ses-relay-steer-cursor"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+
+      const step1Parts = await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const tc1 = step1Parts.find((p) => p.type === "tool-call")
+      const fin1 = step1Parts.find((p) => p.type === "finish")
+      expect(fin1?.usage.inputTokens.noCache).toBe(20_000)
+
+      const step2Promise = readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "go" }] },
+              {
+                role: "tool",
+                content: [
+                  {
+                    type: "tool-result",
+                    toolCallId: tc1.toolCallId,
+                    toolName: "execute",
+                    output: { type: "text", value: "1" },
+                  },
+                ],
+              },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      await new Promise((r) => setTimeout(r, 20))
+      await bridge.handleSteer(sid)
+      const step2Parts = await step2Promise
+      const fin2 = step2Parts.find((p) => p.type === "finish")
+
+      expect(fin2?.finishReason?.raw).toBe("steered")
+      // Only idx=1 (never double-counting idx=0)
+      expect(fin2?.usage.inputTokens.noCache).toBe(2_500)
+      expect(fin2?.usage.inputTokens.cacheRead).toBe(20_000)
+      expect(fin2?.usage.outputTokens.total).toBe(120)
+      expect(fin2?.usage.outputTokens.reasoning).toBe(40)
+    } finally {
+      await bridge.disposeAll()
+      db.close()
+    }
   })
 })

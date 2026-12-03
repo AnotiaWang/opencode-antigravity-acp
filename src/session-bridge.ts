@@ -39,7 +39,12 @@ import {
   formatSubagentProgressLine,
   getAgyTranscriptEndOffset,
 } from "./agy-subagent-transcript.js"
-import { readAgyUsageBaselineMaxIdx, readAgyUsageDelta } from "./agy-usage-db.js"
+import {
+  readAgyUsageBaselineMaxIdx,
+  readAgyUsageDelta,
+  readAgyUsageDeltaWithCursor,
+  type AgyUsageDeltaWithCursor,
+} from "./agy-usage-db.js"
 import { acpEditDiffs } from "./acp-edit-diff.js"
 import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
 import {
@@ -260,6 +265,10 @@ interface ActiveTurn {
   acpSessionId?: string
   /** `MAX(idx)` in `agy`'s `gen_metadata` table captured right before this turn's first prompt. */
   usageDbBaselineMaxIdx?: number
+  /** Advancing `MAX(idx)` cursor updated as intermediate relay `tool-calls` steps emit usage. */
+  usageDbCursorMaxIdx?: number
+  /** Cumulative usage already emitted on intermediate `tool-calls` finish parts of this turn. */
+  emittedIntermediateUsage?: AcpPromptResult["usage"]
   /** True when the most recent `session/prompt` response on this turn carried numeric usage. */
   lastPromptHadUsage?: boolean
 }
@@ -469,6 +478,40 @@ function mergePromptUsage(
   }
 }
 
+/**
+ * Subtracts usage already emitted on intermediate `finish=tool-calls` steps
+ * from a turn's total `session/prompt` usage so:
+ * - the sum across all OpenCode messages in the turn equals exact turn billing,
+ * - and the final `finish=stop` message only carries the remaining tail step(s)
+ *   rather than inflating OpenCode's context-window check with earlier steps.
+ */
+function subtractPromptUsage(
+  total: NonNullable<AcpPromptResult["usage"]>,
+  emitted: NonNullable<AcpPromptResult["usage"]>,
+): AcpPromptResult["usage"] {
+  const normTotal = buildUsage(total)
+  const normEmitted = buildUsage(emitted)
+  const sub = (a: number | undefined, b: number | undefined): number =>
+    Math.max(0, (a ?? 0) - (b ?? 0))
+  const inputTokens = sub(normTotal.inputTokens.noCache, normEmitted.inputTokens.noCache)
+  const cachedReadTokens = sub(normTotal.inputTokens.cacheRead, normEmitted.inputTokens.cacheRead)
+  const cachedWriteTokens = sub(normTotal.inputTokens.cacheWrite, normEmitted.inputTokens.cacheWrite)
+  const outputTokens = sub(normTotal.outputTokens.total, normEmitted.outputTokens.total)
+  const thoughtTokens = Math.min(
+    outputTokens,
+    sub(normTotal.outputTokens.reasoning, normEmitted.outputTokens.reasoning),
+  )
+  const totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    thoughtTokens,
+    totalTokens,
+  }
+}
+
 function hasPromptUsageMetrics(raw?: AcpPromptResult["usage"]): boolean {
   if (!raw || typeof raw !== "object") return false
   const r = raw as Record<string, unknown>
@@ -587,7 +630,7 @@ export function enrichMcpToolDescription(
 ): string {
   const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
   if (toolName === "subagent") {
-    return `${base}\n\nPrefer this OpenCode subagent tool over native \`invoke_subagent\` for general delegation so the host displays live child-session progress and tool activity; reserve \`invoke_subagent\` for Antigravity-specific capabilities (\`research\`, \`image-generator\`, \`workspace: "branch"\`, or \`send_message\`). OpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
+    return `${base}\n\nPrefer this OpenCode subagent tool over native \`invoke_subagent\` for general delegation so the host displays live child-session progress and tool activity; reserve \`invoke_subagent\` for Antigravity-specific capabilities (\`research\`, \`image-generator\`, \`workspace: "branch"\`, or \`send_message\`). Always pick \`agent\` strictly from the \`Available subagents:\` list in this tool description (other agent names may be denied by host permissions). Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
   }
   if (toolName === "execute") {
     const suffix = options?.codeModeFallbackSummary
@@ -727,6 +770,10 @@ export class SessionBridgeManager {
     acpSessionId: string,
     baselineMaxIdx: number | undefined,
   ) => AcpPromptResult["usage"] | undefined
+  private readonly readUsageDbDeltaWithCursorFn?: (
+    acpSessionId: string,
+    baselineMaxIdx: number | undefined,
+  ) => AgyUsageDeltaWithCursor | undefined
   private readonly pluginConfig: ResolvedPluginConfig
   private readonly discoverAgyMcpsFn: (cwd: string) => readonly AgyMcpServerDescriptor[]
   private readonly relayedToolDrainTimeoutMs: number
@@ -761,6 +808,11 @@ export class SessionBridgeManager {
         acpSessionId: string,
         baselineMaxIdx: number | undefined,
       ) => AcpPromptResult["usage"] | undefined
+      /** Injectable cursor-advancing `gen_metadata` reader for intermediate relay steps. */
+      readonly readUsageDbDeltaWithCursor?: (
+        acpSessionId: string,
+        baselineMaxIdx: number | undefined,
+      ) => AgyUsageDeltaWithCursor | undefined
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -772,6 +824,11 @@ export class SessionBridgeManager {
       options?.readUsageDbBaseline ?? ((sid) => readAgyUsageBaselineMaxIdx(sid))
     this.readUsageDbDeltaFn =
       options?.readUsageDbDelta ?? ((sid, baseline) => readAgyUsageDelta(sid, baseline))
+    this.readUsageDbDeltaWithCursorFn =
+      options?.readUsageDbDeltaWithCursor ??
+      (options?.readUsageDbDelta
+        ? undefined
+        : (sid, baseline) => readAgyUsageDeltaWithCursor(sid, baseline))
     this.pluginConfig =
       options?.pluginConfig ?? resolvePluginConfig((ctx as any)?.options as Record<string, unknown> | undefined)
     this.discoverAgyMcpsFn =
@@ -3745,7 +3802,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason,
-      usage: buildUsage(),
+      usage: this.consumeIntermediateStepUsage(s, turn),
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
     const ctrl = this.detachController(turn)
@@ -4208,15 +4265,44 @@ export class SessionBridgeManager {
     turn.activeNativeTools.clear()
   }
 
+  /**
+   * Emits incremental `gen_metadata` token usage on intermediate `finish=tool-calls`
+   * relay steps so:
+   * - session billing totals (`ccusage`) stay 100% exact across all steps, and
+   * - the final `finish=stop` message only carries the remaining tail step(s)
+   *   instead of dumping the entire multi-step sum onto OpenCode's last-message
+   *   context-window / auto-compaction check.
+   */
+  private consumeIntermediateStepUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
+    if (!this.readUsageDbDeltaWithCursorFn) return buildUsage()
+    const acpSid = turn.acpSessionId ?? s.acpSessionId
+    const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
+    if (!acpSid || cursor === undefined) return buildUsage()
+    let delta: AgyUsageDeltaWithCursor | undefined
+    try {
+      delta = this.readUsageDbDeltaWithCursorFn(acpSid, cursor)
+    } catch {
+      delta = undefined
+    }
+    if (!delta || !hasPromptUsageMetrics(delta.usage)) return buildUsage()
+    turn.usageDbCursorMaxIdx = delta.maxIdx
+    turn.emittedIntermediateUsage = mergePromptUsage(turn.emittedIntermediateUsage, delta.usage)
+    return buildUsage(delta.usage)
+  }
+
   private resolveTurnUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
     if (turn.lastPromptHadUsage && hasPromptUsageMetrics(turn.promptResult?.usage)) {
-      return buildUsage(turn.promptResult?.usage)
+      const raw = turn.emittedIntermediateUsage
+        ? subtractPromptUsage(turn.promptResult!.usage!, turn.emittedIntermediateUsage)
+        : turn.promptResult?.usage
+      return buildUsage(raw)
     }
     const acpSid = turn.acpSessionId ?? s.acpSessionId
-    if (acpSid && turn.usageDbBaselineMaxIdx !== undefined) {
+    const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
+    if (acpSid && cursor !== undefined) {
       let dbDelta: AcpPromptResult["usage"] | undefined
       try {
-        dbDelta = this.readUsageDbDeltaFn(acpSid, turn.usageDbBaselineMaxIdx)
+        dbDelta = this.readUsageDbDeltaFn(acpSid, cursor)
       } catch {
         dbDelta = undefined
       }
@@ -4224,7 +4310,7 @@ export class SessionBridgeManager {
         return buildUsage(dbDelta)
       }
     }
-    if (hasPromptUsageMetrics(turn.promptResult?.usage)) {
+    if (!turn.emittedIntermediateUsage && hasPromptUsageMetrics(turn.promptResult?.usage)) {
       return buildUsage(turn.promptResult?.usage)
     }
     return buildUsage()
@@ -5122,10 +5208,12 @@ export class SessionBridgeManager {
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
         options.abortSignal?.throwIfAborted()
-        const promptBlocks =
-          needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
-            : buildThinAcpPromptBlocks(options.prompt)
+        const useHandoff = needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+        const stripCompactionCheckpoint =
+          !useHandoff && !hadFreshStart && s.acpSessionHasDispatchedPrompt === true
+        const promptBlocks = useHandoff
+          ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
+          : buildThinAcpPromptBlocks(options.prompt, { stripCompactionCheckpoint })
 
         let apiDeltaText: string | undefined
         let nextDeliveredApi: Map<string, string> | undefined
@@ -5183,8 +5271,10 @@ export class SessionBridgeManager {
           s.acpSessionHasDispatchedPrompt = true
           try {
             turn.usageDbBaselineMaxIdx = bridge.readUsageDbBaselineFn(acpSessionId)
+            turn.usageDbCursorMaxIdx = turn.usageDbBaselineMaxIdx
           } catch {
             turn.usageDbBaselineMaxIdx = undefined
+            turn.usageDbCursorMaxIdx = undefined
           }
           try {
             turn.parentTranscriptOffset = getAgyTranscriptEndOffset(acpSessionId)

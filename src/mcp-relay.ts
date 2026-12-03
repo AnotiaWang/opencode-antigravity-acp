@@ -716,7 +716,7 @@ export class McpRelayServer {
             version: PLUGIN_VERSION,
           },
           instructions:
-            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` inside `execute` to discover available Code Mode tools), and `subagent` to launch OpenCode subagents (agents: `explore`, `general`, `build`, `plan`; optional `model` as `<provider>/<modelID>`).",
+            "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` inside `execute` to discover available Code Mode tools), and `subagent` to launch OpenCode subagents (use only an `agent` listed under `Available subagents:` in the `subagent` tool description; optional `model` as `<provider>/<modelID>`).",
         }
       } else if (method === "tools/list") {
         const tools = this.handlers.getTools(sessionID).map((t) => ({
