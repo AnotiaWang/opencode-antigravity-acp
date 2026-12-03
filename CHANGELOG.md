@@ -5,6 +5,46 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.2 - 2026-12-03
+
+### 更新内容
+
+- **修复全局事件订阅静默死亡**：单个会话事件处理器同步抛错或异步拒绝时，不再导致整条订阅永久终止（此前会表现为其他会话 Esc 无法取消、删除会话不回收子进程，且无任何日志）。现在逐事件捕获失败并输出带会话 ID 的警告，插件卸载时的 fiber 中断仍正常传播。
+- **修复压缩检查点重放旧指令与吞掉新输入**：识别 `<recent-context>` 中的 `[Assistant tool call]:` / `[Tool result]:` / `[Tool error]:` 等标签并作为历史分界，存活 `agy` 会话不再被灌入旧 `[User]` 指令与工具日志；收紧 `<conversation-checkpoint>` 结构识别并顺序定位 `<recent-context>`，普通正文里的标签示例不再被误删，新用户文本含 `<recent-context>` 字面量时也不再被整条丢弃；纯图片跟进同样视为后续用户输入。
+- **修复 `setCodeMode` 后历史静默丢失**：切换 Code Mode 后即使紧接着发生预热，下一轮也会正确携带历史 handoff。
+- **权限边界收紧**：只有当前会话真正挂载并注册的 `oc` 中转工具才跳过审批与重复工具卡；命名为 `oc_*` 的直连/原生 MCP 工具在 ask/plan 等模式下恢复走 `permission.assert` 并正常显示工具卡片。
+- **会话生命周期竞态修复**：`ensureAcpSession` 原地刷新纳入 `startLock` 并在每个 `await` 后校验失效，杜绝并发刷新产生孤儿会话、以及 reset 后写回旧存储；刷新期租约冲突改走隔离会话并保留 handoff；`deleteSession` 尊重前台 `foregroundCount`；`api/*` 指令瞬态拉取失败不再错误推进版本号导致增量永久丢失。
+- **回合取消与迟到调用**：中断不再误清等待 `cancel` 期间接管的新回合；终态回合上迟到的 MCP 调用与 `ask_question` 立即结清而非悬挂；权限取消会中断底层 `permission.assert`；旧进程迟到的全局错误不再误删替代进程的持久化记录。
+- **Token 记账补齐**：仅当整轮所有 `session/prompt` 均返回正数用量才走 RPC 汇总，任一次缺量或全零则按 SQLite 游标补账（修复 404 自动续跑丢账），整轮总量仍与 `ccusage` 严格一致；SQLite `immutable` 回退仅限指定错误且不再绕开 `SQLITE_BUSY`；初建空库无表时 baseline 返回 `-1`。
+- **进程与协议健壮性**：忽略 `agy` stdout 中的非对象 JSON 帧（此前一行 `null` 会使整个 OpenCode 宿主进程退出）；`stdin` 写失败后主动回收子进程，`dispose()` 等待真实退出，避免 Node 下孤儿进程；Windows `.cmd` / `.bat` 经 `cmd.exe` 启动并在停止时终止进程树；同批多文件 diff 共用约 100ms 计算预算。
+- **MCP 中继加固**：仅代理 `http:` / `https:` 目标；两个 POST 入口请求体限制 16 MiB；错误响应回显原始 JSON-RPC id（含 `0`）；Bearer 改为常量时间比较；读取请求体前即安装断连取消监听。
+- **Desktop GUI 修复**：消除熔断期间 `warmSession` 无退避紧循环（每次熔断约 60 秒的 RPC 风暴）；启动失败保留轮询退避；冷却到期即使不开弹窗也会恢复状态显示；多工作区轮询透传原目录；弹窗保存/错误状态按会话访问隔离；`reset` / `reload` 失败显示错误提示。
+- **配置语义修正**：显式关闭 turbo（`ANTIGRAVITY_ACP_TURBO=0` 或 `turbo: false`）时不再被 `defaultMode: "turbo"` 绕过；空白 `defaultMode` 回落到 `auto`；`mcpPassthroughMode: false` 映射为 `off`；环境变量 MCP 简写优先于配置项；本地 MCP 的空字符串 CLI 参数不再被过滤导致参数错位。
+- **其他**：额度查询子进程超时后升级为 `SIGKILL`，避免单例永久锁死；GUI 与 Markdown 额度文案共用纯格式化模块；调试日志补齐 AWS 凭据、Basic/Token、URL userinfo 脱敏并覆盖对象键名；跨进程租约竞争耗尽改为 fail-closed、陈旧锁删除前复核；MCP 发现支持工作区 `enabled: true` 重新启用与菱形继承；模型变体归属最长匹配 base ID；原生子代理完成通知不再被同批日志覆盖。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（408 项 / 30 文件）、`vite build` 全部通过。Desktop 弹窗联动与 Windows 批处理启动仅有自动化与构建验证，未做实机验收。
+
+---
+
+### What's Changed
+
+- **Fix Silent Death of the Global Event Subscription**: A single session event handler throwing synchronously or rejecting asynchronously no longer terminates the whole subscription (previously this silently broke Esc cancellation and child-process cleanup for other sessions, with no logs). Failures are now isolated per event and logged with the session ID, while fiber interruption on plugin unload still propagates.
+- **Fix Compaction Checkpoint Replaying Old Instructions and Swallowing New Input**: Recognizes `[Assistant tool call]:` / `[Tool result]:` / `[Tool error]:` entries in `<recent-context>` as history boundaries so live `agy` sessions no longer receive stale `[User]` instructions plus tool logs; tightens `<conversation-checkpoint>` structural detection and locates `<recent-context>` sequentially, so inline tag examples survive and new user text containing a literal `<recent-context>` is no longer dropped; image-only follow-ups count as subsequent user input.
+- **Fix Silent History Loss After `setCodeMode`**: The next turn carries the history handoff even when a warm-up happens right after switching Code Mode.
+- **Tightened Permission Boundaries**: Only genuinely mounted and registered `oc` relay tools skip approval and duplicate tool cards; direct/native MCP servers named `oc_*` go through `permission.assert` again and render normal tool cards in ask/plan modes.
+- **Session Lifecycle Race Fixes**: In-place `ensureAcpSession` refresh now runs under `startLock` with staleness checks after every `await`, eliminating orphan sessions from concurrent refreshes and stale storage writes after a reset; refresh-time lease conflicts fall back to an isolated session with handoff; `deleteSession` respects foreground `foregroundCount`; transient `api/*` instruction fetch failures no longer advance the delivered version and permanently drop deltas.
+- **Turn Cancellation and Late Calls**: Interrupts no longer wipe a new turn that took over while awaiting `cancel`; late MCP calls and `ask_question` on finished turns settle immediately instead of hanging; permission cancellation interrupts the underlying `permission.assert`; late global errors from a replaced process no longer delete its successor's persisted record.
+- **Token Accounting Backfill**: RPC usage aggregation is used only when every `session/prompt` in the turn returned positive usage, otherwise usage is backfilled from the SQLite cursor (fixing lost usage on automatic 404 continuation), while per-turn totals still match `ccusage` exactly; SQLite `immutable` fallback is restricted to specific errors and no longer bypasses `SQLITE_BUSY`; a fresh database without the table now yields baseline `-1`.
+- **Process and Protocol Robustness**: Non-object JSON frames on `agy` stdout are ignored (a single `null` line previously crashed the entire OpenCode host process); child processes are reclaimed after `stdin` write failures and `dispose()` waits for actual exit, avoiding orphan processes under Node; Windows `.cmd` / `.bat` binaries launch via `cmd.exe` with process-tree termination; multi-file diffs in one batch share a ~100ms compute budget.
+- **MCP Relay Hardening**: Only `http:` / `https:` proxy targets are accepted; both POST entries cap request bodies at 16 MiB; error responses echo the original JSON-RPC id (including `0`); Bearer comparison is constant-time; disconnect cancellation is installed before reading the request body.
+- **Desktop GUI Fixes**: Eliminates the unthrottled `warmSession` retry loop during circuit breaker cooldowns (roughly 60 seconds of RPC storms per trip); starting failures keep their polling backoff; cooldown pills recover when they expire even with the popover closed; multi-workspace polling preserves the originating directory; popover saving/error state is isolated per session visit; `reset` / `reload` failures surface an error toast.
+- **Config Semantics Fixes**: Explicitly disabling turbo (`ANTIGRAVITY_ACP_TURBO=0` or `turbo: false`) is no longer overridden by `defaultMode: "turbo"`; blank `defaultMode` falls back to `auto`; `mcpPassthroughMode: false` maps to `off`; MCP environment shorthand takes precedence over options; empty-string CLI arguments of local MCP servers are preserved instead of shifting argument positions.
+- **More**: Quota subprocesses escalate to `SIGKILL` after timeout so the single-flight lock cannot wedge; GUI and Markdown quota text share a pure formatting module; debug logs redact AWS credentials, Basic/Token auth and URL userinfo, including object keys; cross-process lease contention now fails closed and stale locks are re-verified before deletion; MCP discovery supports workspace `enabled: true` re-enabling and diamond inheritance; model variants attach to the longest matching base ID; native subagent completion notices are no longer overwritten by same-batch log lines.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (408 tests / 30 files) and `vite build` all pass. Desktop popover interactions and Windows batch launching are covered by automation and build checks only, without on-device acceptance.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.1...v0.5.2
+
 ## v0.5.1 - 2026-12-03
 
 ### 更新内容
