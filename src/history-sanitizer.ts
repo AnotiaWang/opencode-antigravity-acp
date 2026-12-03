@@ -26,13 +26,6 @@ export const TRANSIENT_NOT_FOUND_404_PATTERN =
 export const TRAJECTORY_DESYNC_ERROR_PATTERN =
   /agent executor error:.*expected (?:pending )?tool step at index \d+/i
 
-const ALLOWED_INSTRUCTION_KEYS = new Set([
-  "core/instructions",
-  "core/skill-guidance",
-  "core/mcp-guidance",
-  "core/codemode",
-])
-
 function truncateText(text: string, maxLen = 6000): string {
   if (text.length <= maxLen) return text
   return `${text.slice(0, maxLen)}\n... [truncated ${text.length - maxLen} chars]`
@@ -699,7 +692,7 @@ function appendUserMessageBlocks(
         if (!hasLaterContent) {
           for (let j = i + 1; j < parts.length; j++) {
             const later = parts[j]
-            if (later.type === "text" && later.text.trim().length > 0) {
+            if (later.type === "file" || (later.type === "text" && later.text.trim().length > 0)) {
               hasLaterContent = true
               break
             }
@@ -762,7 +755,7 @@ export function buildThinAcpPromptBlocks(
           if (
             nextMsg?.role === "user" &&
             nextMsg.content.some(
-              (p) => p.type === "text" && p.text.trim().length > 0,
+              (p) => p.type === "file" || (p.type === "text" && p.text.trim().length > 0),
             )
           ) {
             hasSubsequentUserMessage = true
@@ -959,71 +952,6 @@ export function stripUnsafeInternalLines(text: string): string {
 }
 
 /**
- * Strips OpenCode's internal `opencode` Code Mode namespace (`session_move`, worktrees, etc.)
- * without modifying or obfuscating strings.
- */
-export function stripInternalOpencodeNamespace(codemodeText: string): string {
-  const lines = codemodeText.split(/\r?\n/)
-  const kept: string[] = []
-  let skippingNamespace = false
-
-  for (const line of lines) {
-    if (skippingNamespace) {
-      if (line.startsWith("  ") || line.startsWith("\t")) {
-        continue
-      }
-      skippingNamespace = false
-    }
-
-    if (/^- opencode(?:\b|[(:])/.test(line)) {
-      skippingNamespace = true
-      continue
-    }
-
-    if (UNSAFE_INTERNAL_SIGNATURE.test(line)) {
-      continue
-    }
-
-    kept.push(line)
-  }
-
-  return kept
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-}
-
-/**
- * Extracts only user-owned workspace context (`AGENTS.md`, skills, MCP guidance, and
- * non-internal Code Mode tool namespaces) from OpenCode's `system` parts.
- */
-export function extractSafeAcpContext(systemParts: ReadonlyArray<any>): string {
-  const sections: string[] = []
-
-  for (const part of systemParts) {
-    const entries = part?.metadata?.experimental?.instructions
-    if (!Array.isArray(entries)) continue
-
-    for (const entry of entries) {
-      const key = typeof entry?.key === "string" ? entry.key : ""
-      if (!ALLOWED_INSTRUCTION_KEYS.has(key)) continue
-      const rawText = typeof entry?.text === "string" ? entry.text : ""
-      if (!rawText.trim()) continue
-
-      const sectionText =
-        key === "core/codemode" ? stripInternalOpencodeNamespace(rawText) : rawText.trim()
-      if (sectionText) {
-        sections.push(sectionText)
-      }
-    }
-  }
-
-  if (sections.length === 0) return ""
-
-  return stripUnsafeInternalLines(sections.join("\n\n"))
-}
-
-/**
  * Detects an OpenCode synthetic auto-resume prompt following a halted API error turn so the
  * bridge does not automatically replay an erroring request on server restart.
  */
@@ -1078,7 +1006,6 @@ const CHECKPOINT_INTRO_RE =
   /^The following is a summary and serialized record of earlier conversation\.[^\n]*\n*/i
 
 interface ParsedOpenCodeCheckpoint {
-  readonly leading: string
   readonly summary: string
   readonly recentContext: string
   readonly trailing: string
@@ -1093,12 +1020,11 @@ function findTagSpan(
   text: string,
   openTag: string,
   closeTag: string,
-  fromIndex = 0,
-): { start: number; innerStart: number; innerEnd: number; end: number } | undefined {
-  const start = text.indexOf(openTag, fromIndex)
-  if (start === -1) return undefined
+  allowTruncatedNested: boolean,
+): { innerStart: number; innerEnd: number; end: number } | undefined {
+  if (!text.startsWith(openTag)) return undefined
   let depth = 1
-  let cursor = start + openTag.length
+  let cursor = openTag.length
   while (cursor < text.length) {
     const nextOpen = text.indexOf(openTag, cursor)
     const nextClose = text.indexOf(closeTag, cursor)
@@ -1110,8 +1036,7 @@ function findTagSpan(
       depth--
       if (depth === 0) {
         return {
-          start,
-          innerStart: start + openTag.length,
+          innerStart: openTag.length,
           innerEnd: nextClose,
           end: nextClose + closeTag.length,
         }
@@ -1119,13 +1044,13 @@ function findTagSpan(
       cursor = nextClose + closeTag.length
     }
   }
-  // Fallback for legacy truncated checkpoints whose nested inner openTag lost
-  // its matching closeTag: span from the outermost openTag to the last closeTag.
+  // Local compaction can recover legacy nesting whose inner tag was truncated.
+  // Live stripping requires a complete wrapper before removing user text.
+  if (!allowTruncatedNested) return undefined
   const lastClose = text.lastIndexOf(closeTag)
-  if (lastClose !== -1 && lastClose >= start + openTag.length) {
+  if (lastClose >= openTag.length) {
     return {
-      start,
-      innerStart: start + openTag.length,
+      innerStart: openTag.length,
       innerEnd: lastClose,
       end: lastClose + closeTag.length,
     }
@@ -1133,45 +1058,43 @@ function findTagSpan(
   return undefined
 }
 
-function parseOpenCodeCheckpoint(raw: string): ParsedOpenCodeCheckpoint | undefined {
-  const span = findTagSpan(raw, CHECKPOINT_OPEN, CHECKPOINT_CLOSE)
+function parseOpenCodeCheckpoint(
+  raw: string,
+  allowTruncatedNested = false,
+): ParsedOpenCodeCheckpoint | undefined {
+  const text = raw.trimStart()
+  const span = findTagSpan(text, CHECKPOINT_OPEN, CHECKPOINT_CLOSE, allowTruncatedNested)
   if (!span) return undefined
 
-  const leading = raw.slice(0, span.start).trim()
-  const trailing = raw.slice(span.end).trim()
-  const body = raw.slice(span.innerStart, span.innerEnd)
+  const trailing = text.slice(span.end).trim()
+  const body = text.slice(span.innerStart, span.innerEnd)
+    .trimStart()
+    .replace(CHECKPOINT_INTRO_RE, "")
+    .trimStart()
+  const summarySpan = findTagSpan(body, SUMMARY_OPEN, SUMMARY_CLOSE, allowTruncatedNested)
+  if (!summarySpan) return undefined
+  const summary = body.slice(summarySpan.innerStart, summarySpan.innerEnd).trim()
 
-  // Locate `<recent-context>...</recent-context>` from the end so any nested
-  // legacy `<summary>` with truncated tags never swallows it.
+  // The serialized recent block follows the summary. A literal opening tag
+  // inside recent entries or the optional lists after it is just text.
   let recentContext = ""
-  let summarySearchArea = body
-  const recentOpen = body.lastIndexOf(RECENT_CONTEXT_OPEN)
-  if (recentOpen !== -1) {
-    const recentClose = body.indexOf(RECENT_CONTEXT_CLOSE, recentOpen + RECENT_CONTEXT_OPEN.length)
-    if (recentClose !== -1) {
-      recentContext = body.slice(recentOpen + RECENT_CONTEXT_OPEN.length, recentClose).trim()
-      summarySearchArea = body.slice(0, recentOpen)
-    }
+  const afterSummary = body.slice(summarySpan.end).trimStart()
+  if (afterSummary.startsWith(RECENT_CONTEXT_OPEN)) {
+    const recentStart = RECENT_CONTEXT_OPEN.length
+    const recentClose = afterSummary.indexOf(RECENT_CONTEXT_CLOSE, recentStart)
+    if (recentClose === -1) return undefined
+    recentContext = afterSummary.slice(recentStart, recentClose).trim()
   }
 
-  let summary = ""
-  const summarySpan = findTagSpan(summarySearchArea, SUMMARY_OPEN, SUMMARY_CLOSE)
-  if (summarySpan) {
-    summary = summarySearchArea.slice(summarySpan.innerStart, summarySpan.innerEnd).trim()
-  } else {
-    const summaryOpen = summarySearchArea.indexOf(SUMMARY_OPEN)
-    if (summaryOpen !== -1) {
-      summary = summarySearchArea.slice(summaryOpen + SUMMARY_OPEN.length).trim()
-    }
-  }
-
-  return { leading, summary, recentContext, trailing }
+  return { summary, recentContext, trailing }
 }
 
 function parseRecentContextEntries(raw: string): RecentContextEntry[] {
   const lines = raw.replace(/\r\n/g, "\n").split("\n")
   const entries: Array<{ role: RecentContextEntry["role"]; lines: string[] }> = []
-  const headerRe = /^\[(User|Assistant|Synthetic context|System)\]: ?(.*)$/
+  const headerRe =
+    /^\[(User|Assistant|Assistant tool call|Tool result|Tool error|Synthetic context|System|Shell)\]: ?(.*)$/
+  const skillHeaderRe = /^\[Skill activated: .+\]$/
   for (const line of lines) {
     const match = headerRe.exec(line)
     if (match) {
@@ -1179,19 +1102,22 @@ function parseRecentContextEntries(raw: string): RecentContextEntry[] {
       const role: RecentContextEntry["role"] =
         tag === "User"
           ? "user"
-          : tag === "Assistant"
-            ? "assistant"
-            : tag === "Synthetic context"
-              ? "synthetic"
-              : "system"
-      entries.push({ role, lines: [match[2]] })
+          : tag === "Synthetic context"
+            ? "synthetic"
+            : tag === "System"
+              ? "system"
+              : "assistant"
+      const text = role === "assistant" && tag !== "Assistant" ? line : match[2]
+      entries.push({ role, lines: [text] })
+    } else if (skillHeaderRe.test(line)) {
+      entries.push({ role: "synthetic", lines: [line] })
     } else if (entries.length > 0) {
+      // Attachment markers are shared by user messages and tool results.
+      // Leave them attached to the entry that owns them.
       entries[entries.length - 1].lines.push(line)
     }
   }
-  return entries
-    .map((e) => ({ role: e.role, text: e.lines.join("\n").trim() }))
-    .filter((e) => e.text.length > 0)
+  return entries.map((e) => ({ role: e.role, text: e.lines.join("\n").trim() }))
 }
 
 /**
@@ -1206,32 +1132,23 @@ function stripLiveSessionCheckpointText(
   const cp = parseOpenCodeCheckpoint(raw)
   if (!cp) return raw
 
-  const out: string[] = []
-  if (cp.leading) out.push(cp.leading)
-  if (cp.trailing) out.push(cp.trailing)
+  if (cp.trailing) return cp.trailing
+  if (hasSubsequentUserContent || !cp.recentContext) return undefined
 
-  if (out.length === 0 && !hasSubsequentUserContent && cp.recentContext) {
-    const entries = parseRecentContextEntries(cp.recentContext)
-    if (entries.length > 0) {
-      const trailingNonAssistant: string[] = []
-      for (let i = entries.length - 1; i >= 0; i--) {
-        if (entries[i].role === "assistant") break
-        trailingNonAssistant.unshift(entries[i].text)
-      }
-      if (trailingNonAssistant.length > 0) {
-        out.push(trailingNonAssistant.join("\n\n"))
-      }
-    } else {
-      out.push(cp.recentContext)
+  const entries = parseRecentContextEntries(cp.recentContext)
+  const trailingUserContent: string[] = []
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    if (entry.role === "assistant") break
+    if ((entry.role === "user" || entry.role === "synthetic") && entry.text) {
+      trailingUserContent.unshift(entry.text)
     }
   }
-
-  const joined = out.join("\n\n").trim()
-  return joined.length > 0 ? joined : undefined
+  return trailingUserContent.length > 0 ? trailingUserContent.join("\n\n") : undefined
 }
 
 function formatRecentContextForCheckpoint(raw: string): string[] {
-  const entries = parseRecentContextEntries(raw)
+  const entries = parseRecentContextEntries(raw).filter((entry) => entry.text.length > 0)
   if (entries.length === 0) {
     const trimmed = raw.trim()
     return trimmed ? [trimmed] : []
@@ -1254,10 +1171,9 @@ function stripLocalCompactionBoilerplate(raw: string): string {
     if (out === LOCAL_COMPACTION_EMPTY_HEADER) return ""
 
     const withoutUserPrefix = out.startsWith("[User]\n") ? out.slice("[User]\n".length).trim() : out
-    const cp = parseOpenCodeCheckpoint(withoutUserPrefix)
+    const cp = parseOpenCodeCheckpoint(withoutUserPrefix, true)
     if (cp) {
       const parts: string[] = []
-      if (cp.leading) parts.push(cp.leading)
       if (cp.summary) parts.push(cp.summary)
       if (cp.recentContext) {
         parts.push(...formatRecentContextForCheckpoint(cp.recentContext))
@@ -1331,9 +1247,8 @@ export function buildLocalCompactionSummary(
       } else if (part.type === "text" && typeof part.text === "string") {
         const trimmed = part.text.trim()
         if (!trimmed) continue
-        const cp = parseOpenCodeCheckpoint(trimmed)
+        const cp = parseOpenCodeCheckpoint(trimmed, true)
         if (cp) {
-          if (cp.leading) textChunks.push(cp.leading)
           const unwrappedSummary = cp.summary ? stripLocalCompactionBoilerplate(cp.summary) : ""
           if (unwrappedSummary) priorCheckpointChunks.push(unwrappedSummary)
           if (cp.recentContext) {
@@ -1413,7 +1328,8 @@ export function isNonRetryableAcpError(error: unknown): boolean {
     parts.push(error)
   } else if (error instanceof Error) {
     parts.push(error.name, error.message)
-  } else if (typeof error === "object") {
+  }
+  if (typeof error === "object") {
     const obj = error as Record<string, unknown>
     for (const key of ["name", "message", "code", "type", "reason"]) {
       if (typeof obj[key] === "string") parts.push(obj[key] as string)

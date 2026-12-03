@@ -387,7 +387,8 @@ export function resolvePluginConfig(
     parseBoolFlag(env.ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS)
   const optTurbo =
     parseBoolFlag(options?.turbo) ?? parseBoolFlag(options?.dangerouslySkipPermissions)
-  const turbo = envTurbo ?? optTurbo ?? false
+  const turboFlag = envTurbo ?? optTurbo
+  const turbo = turboFlag ?? false
 
   const envSandbox = parseBoolFlag(env.ANTIGRAVITY_ACP_SANDBOX)
   const optSandbox = parseBoolFlag(options?.sandbox)
@@ -414,14 +415,20 @@ export function resolvePluginConfig(
   const passthroughMcpServers = uniqueStrings([...optShorthand.servers, ...envShorthand.servers])
 
   const envMcpMode = parseMcpPassthroughMode(env.ANTIGRAVITY_ACP_MCP_MODE)
+  const rawMcpMode = options?.mcpPassthroughMode
+  const rawMcpModeAlias = options?.mcpMode
   const optMcpMode =
-    parseMcpPassthroughMode(options?.mcpPassthroughMode) ??
-    parseMcpPassthroughMode(options?.mcpMode)
+    parseMcpPassthroughMode(rawMcpMode === false ? "off" : rawMcpMode) ??
+    parseMcpPassthroughMode(rawMcpModeAlias === false ? "off" : rawMcpModeAlias)
   const mcpPassthroughMode: AcpMcpPassthroughMode =
-    envMcpMode ?? optMcpMode ?? envShorthand.mode ?? optShorthand.mode ?? "manual"
+    envMcpMode ?? envShorthand.mode ?? optMcpMode ?? optShorthand.mode ?? "manual"
 
-  const optDefaultMode = parseAcpMode(options?.defaultMode)
-  const defaultMode: AcpMode = turbo ? "turbo" : (optDefaultMode ?? "auto")
+  const rawDefaultMode = options?.defaultMode
+  const optDefaultMode =
+    typeof rawDefaultMode === "string" ? parseAcpMode(rawDefaultMode.trim() || undefined) : undefined
+  let defaultMode: AcpMode = optDefaultMode ?? "auto"
+  if (turbo) defaultMode = "turbo"
+  else if (turboFlag === false && defaultMode === "turbo") defaultMode = "auto"
 
   const envContextLimit = parseTokenLimit(env.ANTIGRAVITY_ACP_CONTEXT_LIMIT)
   const optContextLimit =
@@ -509,11 +516,9 @@ export function toAcpMcpServer(
   }
 
   if (config.type === "local") {
-    const cmd = Array.isArray(config.command)
-      ? config.command.filter((part): part is string => typeof part === "string" && part.length > 0)
-      : []
-    if (cmd.length === 0) return undefined
-    const [command, ...args] = cmd
+    const [command, ...parts] = Array.isArray(config.command) ? config.command : []
+    if (typeof command !== "string" || command.length === 0) return undefined
+    const args = parts.filter((part): part is string => typeof part === "string")
     const env = config.environment
       ? Object.entries(config.environment).map(([k, v]) => ({ name: k, value: String(v) }))
       : []

@@ -106,12 +106,12 @@ function hasNonEmptyWalFile(dbPath: string): boolean {
 /**
  * Opens an `agy` conversation SQLite DB strictly read-only.
  *
- * - First attempts normal read-only open (works while `agy` holds the live
- *   WAL + `-shm`, reading uncommitted WAL frames in real time).
+ * - First attempts normal read-only open (reads committed rows still in the
+ *   live WAL).
  * - If SQLite refuses read-only open on a cleanly closed WAL database that no
- *   longer has a `-shm` file (`SQLITE_CANTOPEN`), falls back to
- *   `?mode=ro&immutable=1` ONLY when there is no non-empty `-wal` file (so we
- *   never ignore uncheckpointed WAL data or create files in `agy`'s directory).
+ *   longer has a `-shm` file (`SQLITE_CANTOPEN` or `SQLITE_READONLY`), falls
+ *   back to `?mode=ro&immutable=1` ONLY when there is no non-empty `-wal` file
+ *   (so we never ignore uncheckpointed WAL data or create files in `agy`'s directory).
  */
 function openAgyDbReadonly(dbPath: string): ReadonlySqliteDatabase | undefined {
   const open = loadSqliteDriver()
@@ -124,11 +124,18 @@ function openAgyDbReadonly(dbPath: string): ReadonlySqliteDatabase | undefined {
     // SQLITE_CANTOPEN on closed WAL DBs until first statement preparation).
     db.prepare("SELECT 1").get()
     return db
-  } catch {
+  } catch (err) {
     try {
       db?.close()
     } catch {}
     db = undefined
+    const message = err instanceof Error ? err.message : ""
+    if (
+      message !== "unable to open database file" &&
+      message !== "attempt to write a readonly database"
+    ) {
+      return undefined
+    }
   }
 
   if (hasNonEmptyWalFile(dbPath)) {
@@ -323,7 +330,7 @@ function resolveConversationDbPath(
  * Captures the current `MAX(idx)` in `gen_metadata` before a turn starts.
  *
  * - Returns `-1` when the conversation DB does not exist yet (brand-new session
- *   before its first persisted step) or when `gen_metadata` is empty.
+ *   before its first persisted step) or when `gen_metadata` is absent or empty.
  * - Returns the numeric `MAX(idx)` when the existing DB is read cleanly.
  * - Returns `undefined` when an existing DB cannot be opened/queried so the
  *   caller will NOT risk double-counting earlier turns on interrupt.
@@ -347,7 +354,8 @@ export function readAgyUsageBaselineMaxIdx(
       return maxIdx
     }
     return undefined
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.message === "no such table: gen_metadata") return -1
     return undefined
   } finally {
     try {

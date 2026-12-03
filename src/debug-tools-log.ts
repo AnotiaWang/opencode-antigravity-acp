@@ -11,24 +11,35 @@ export function resetDebugToolsLogState(): void {
   warnedDebugLog = false
 }
 
+const URL_USERINFO_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^/?#@\s"'<>\\]+@/gi
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
 const BEARER_RE = /Bearer\s+\S+/gi
+const AUTH_HEADER_RE = /(\bAuthorization:[ \t]*)(?:Basic|Token)[ \t]+[^\s"',;<>]+/gi
+const AUTH_VALUE_RE = /^[ \t]*(?:Basic|Token)[ \t]+\S+/i
 const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{16,}/g
 const GH_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{20,}/g
 const AIZA_TOKEN_RE = /\bAIza[0-9A-Za-z_-]{20,}/g
 const YA29_TOKEN_RE = /\bya29\.[0-9A-Za-z_-]+/g
+const AWS_ACCESS_KEY_RE = /\bAKIA[A-Z0-9]{16}\b/g
+// Require the whole token, plus padding or the 40-character AWS secret form.
+const BASE64_TOKEN_RE =
+  /(?<![\w./+\\-])(?=[A-Za-z0-9+/]*[+/])(?:[A-Za-z0-9+/]{32,}={1,2}|[A-Za-z0-9+/]{40})(?![\w./+\\=-])/g
 const BARE_TOKEN_RE = /[A-Za-z0-9_-]{32,}/g
 
 function redactString(value: string): string {
   const home = homedir()
   const result = home && home !== "/" ? value.replaceAll(home, "~") : value
   return result
+    .replace(AUTH_HEADER_RE, "$1<redacted>")
+    .replace(URL_USERINFO_RE, "$1<redacted>@")
     .replace(EMAIL_RE, "<email>")
     .replace(BEARER_RE, "<redacted>")
+    .replace(BASE64_TOKEN_RE, "<redacted>")
     .replace(SK_TOKEN_RE, "<redacted>")
     .replace(GH_TOKEN_RE, "<redacted>")
     .replace(AIZA_TOKEN_RE, "<redacted>")
     .replace(YA29_TOKEN_RE, "<redacted>")
+    .replace(AWS_ACCESS_KEY_RE, "<redacted>")
     .replace(BARE_TOKEN_RE, "<redacted>")
 }
 
@@ -37,11 +48,14 @@ export function redactDebugValue(value: unknown): unknown {
   if (typeof value === "string") return redactString(value)
   if (Array.isArray(value)) return value.map((item) => redactDebugValue(item))
   if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) {
-      out[key] = redactDebugValue(item)
-    }
-    return out
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => {
+        const rawValue = typeof item === "string" && key.toLowerCase() === "authorization"
+          ? item.replace(AUTH_VALUE_RE, "<redacted>")
+          : item
+        return [redactString(key), redactDebugValue(rawValue)]
+      }),
+    )
   }
   return value
 }

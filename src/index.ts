@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/effect"
-import { Effect, Stream } from "effect"
+import { Cause, Effect, Stream } from "effect"
 import { discoverAcpModels, type AcpDiscoveredModel } from "./acp-client.js"
 import { extractCoreCodeModeCatalog } from "./codemode-catalog.js"
 import {
@@ -794,6 +794,82 @@ export default Plugin.define({
         }
       }
 
+      const handleEvent = (evt: any) => {
+        const sid = evt?.data?.sessionID
+        if (typeof sid !== "string" || sid.length === 0) {
+          return Effect.void
+        }
+        if (evt.type === "session.instructions.updated") {
+          if (hasApiInstructionDelta(evt?.data?.delta) && bridge.hasSession(sid)) {
+            bridge.markApiInstructionsDirty(sid)
+          }
+          return Effect.void
+        }
+        if (evt.type === "session.revert.committed") {
+          return Effect.promise(() => bridge.handleSessionRevert(sid))
+        }
+        if (evt.type === "session.moved") {
+          const nextDir = evt?.data?.location?.directory
+          return Effect.promise(() =>
+            bridge.handleSessionMoved(
+              sid,
+              typeof nextDir === "string" ? nextDir : undefined,
+            ),
+          )
+        }
+        if (evt.type === "session.archived") {
+          if (!bridge.hasSession(sid)) return Effect.void
+          return Effect.promise(() => bridge.handleSessionArchived(sid))
+        }
+        if (evt.type === "session.deleted") {
+          nonUserInboxIds.delete(sid)
+          if (!bridge.hasSession(sid)) return Effect.void
+          return Effect.promise(() => bridge.deleteSession(sid))
+        }
+        if (evt.type === "session.inbox.enqueued") {
+          const item = evt?.data?.item
+          recordInboxItemType(sid, evt?.data?.inboxID, item?.type)
+          if (
+            !bridge.isSteerEnabled() ||
+            !bridge.hasSession(sid) ||
+            item?.type !== "user" ||
+            item?.delivery !== "steer"
+          ) {
+            return Effect.void
+          }
+          return Effect.promise(() => bridge.handleSteer(sid))
+        }
+        if (evt.type === "session.inbox.delivery.changed") {
+          const inboxID = evt?.data?.inboxID
+          const delivery = evt?.data?.delivery
+          const isKnownNonUser =
+            typeof inboxID === "string" && (nonUserInboxIds.get(sid)?.has(inboxID) ?? false)
+          const explicitType = evt?.data?.item?.type
+          const isNonUser =
+            isKnownNonUser || (typeof explicitType === "string" && explicitType !== "user")
+          if (
+            !bridge.isSteerEnabled() ||
+            !bridge.hasSession(sid) ||
+            delivery !== "steer" ||
+            isNonUser
+          ) {
+            return Effect.void
+          }
+          return Effect.promise(() => bridge.handleSteer(sid))
+        }
+        if (!bridge.hasSession(sid)) {
+          return Effect.void
+        }
+        return Effect.promise(() =>
+          bridge.handleInterrupt(
+            sid,
+            evt.type === "session.execution.interrupted"
+              ? "Interrupted by user"
+              : "Session execution failed",
+          ),
+        )
+      }
+
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
@@ -810,81 +886,20 @@ export default Plugin.define({
             ],
           })
           .pipe(
-            Stream.runForEach((evt: any) => {
-              const sid = evt?.data?.sessionID
-              if (typeof sid !== "string" || sid.length === 0) {
-                return Effect.void
-              }
-              if (evt.type === "session.instructions.updated") {
-                if (hasApiInstructionDelta(evt?.data?.delta) && bridge.hasSession(sid)) {
-                  bridge.markApiInstructionsDirty(sid)
-                }
-                return Effect.void
-              }
-              if (evt.type === "session.revert.committed") {
-                return Effect.promise(() => bridge.handleSessionRevert(sid))
-              }
-              if (evt.type === "session.moved") {
-                const nextDir = evt?.data?.location?.directory
-                return Effect.promise(() =>
-                  bridge.handleSessionMoved(
-                    sid,
-                    typeof nextDir === "string" ? nextDir : undefined,
-                  ),
-                )
-              }
-              if (evt.type === "session.archived") {
-                if (!bridge.hasSession(sid)) return Effect.void
-                return Effect.promise(() => bridge.handleSessionArchived(sid))
-              }
-              if (evt.type === "session.deleted") {
-                nonUserInboxIds.delete(sid)
-                if (!bridge.hasSession(sid)) return Effect.void
-                return Effect.promise(() => bridge.deleteSession(sid))
-              }
-              if (evt.type === "session.inbox.enqueued") {
-                const item = evt?.data?.item
-                recordInboxItemType(sid, evt?.data?.inboxID, item?.type)
-                if (
-                  !bridge.isSteerEnabled() ||
-                  !bridge.hasSession(sid) ||
-                  item?.type !== "user" ||
-                  item?.delivery !== "steer"
-                ) {
-                  return Effect.void
-                }
-                return Effect.promise(() => bridge.handleSteer(sid))
-              }
-              if (evt.type === "session.inbox.delivery.changed") {
-                const inboxID = evt?.data?.inboxID
-                const delivery = evt?.data?.delivery
-                const isKnownNonUser =
-                  typeof inboxID === "string" && (nonUserInboxIds.get(sid)?.has(inboxID) ?? false)
-                const explicitType = evt?.data?.item?.type
-                const isNonUser =
-                  isKnownNonUser || (typeof explicitType === "string" && explicitType !== "user")
-                if (
-                  !bridge.isSteerEnabled() ||
-                  !bridge.hasSession(sid) ||
-                  delivery !== "steer" ||
-                  isNonUser
-                ) {
-                  return Effect.void
-                }
-                return Effect.promise(() => bridge.handleSteer(sid))
-              }
-              if (!bridge.hasSession(sid)) {
-                return Effect.void
-              }
-              return Effect.promise(() =>
-                bridge.handleInterrupt(
-                  sid,
-                  evt.type === "session.execution.interrupted"
-                    ? "Interrupted by user"
-                    : "Session execution failed",
-                ),
-              )
-            }),
+            Stream.runForEach((evt) =>
+              Effect.suspend(() => handleEvent(evt)).pipe(
+                Effect.catchCause((cause) => {
+                  if (Cause.hasInterrupts(cause)) return Effect.failCause(cause)
+                  return Effect.sync(() => {
+                    console.warn(
+                      "[opencode-antigravity-acp] session event handler failed",
+                      { type: evt?.type, sessionID: evt?.data?.sessionID },
+                      Cause.pretty(cause),
+                    )
+                  })
+                }),
+              ),
+            ),
             Effect.catch(() => Effect.void),
           ),
       )

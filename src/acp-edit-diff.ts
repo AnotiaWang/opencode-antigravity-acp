@@ -15,6 +15,7 @@ interface AcpEditDiff {
 export function acpEditDiffs(content: unknown): AcpEditDiff[] {
   if (!Array.isArray(content)) return []
   const diffs: AcpEditDiff[] = []
+  const deadline = Date.now() + 100
   for (const item of content) {
     if (!item || typeof item !== "object") continue
     const { type, path, oldText, newText } = item as Record<string, unknown>
@@ -26,11 +27,10 @@ export function acpEditDiffs(content: unknown): AcpEditDiff[] {
       typeof newText !== "string"
     ) continue
 
-    // Bound diff computation when a completion contains a large file.
-    const patch = createPatch(path, oldText ?? "", newText, undefined, undefined, {
-      context: 3,
-      timeout: 100,
-    })
+    const remaining = deadline - Date.now()
+    const patch = remaining > 0
+      ? createPatch(path, oldText ?? "", newText, undefined, undefined, { context: 3, timeout: remaining })
+      : undefined
     diffs.push({ file: path, before: oldText ?? "", after: newText, patch })
   }
   return diffs

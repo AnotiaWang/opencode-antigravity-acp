@@ -23,7 +23,6 @@ import {
   UNSAFE_INTERNAL_SIGNATURE,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
-  extractSafeAcpContext,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
@@ -237,12 +236,13 @@ describe("SessionBridgeManager native ACP tool results", () => {
   async function streamToolUpdates(
     updates: readonly AcpSessionUpdate[],
     options?: {
-      readonly requests: readonly AcpPermissionRequestParams[]
-      readonly assert: (input: unknown) => Effect.Effect<void>
+      readonly requests?: readonly AcpPermissionRequestParams[]
+      readonly assert?: (input: unknown) => Effect.Effect<void>
+      readonly tools?: Parameters<SessionBridgeManager["updateContextSnapshot"]>[1]["tools"]
     },
   ) {
     const ctx = makeMockCtx()
-    if (options) ctx.permission.assert = options.assert
+    if (options?.assert) ctx.permission.assert = options.assert
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       pluginConfig: resolvePluginConfig({ defaultMode: "default" }, {}),
       createProc: ({ onUpdate, onPermissionRequest }) => ({
@@ -267,6 +267,9 @@ describe("SessionBridgeManager native ACP tool results", () => {
       } as any),
     })
     try {
+      if (options?.tools) {
+        bridge.updateContextSnapshot("ses-native-tools", { systemText: "", agent: "build", tools: options.tools })
+      }
       const lm = bridge.createLanguageModel("gemini-4-neon")
       const { stream } = await lm.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Check the tool result" }] }],
@@ -368,7 +371,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     const parts = await streamToolUpdates([
       { sessionUpdate: "tool_call", toolCallId: "relay", name: "mcp_oc_execute", kind: "execute" },
       { sessionUpdate: "tool_call_update", toolCallId: "relay", name: "run_command", status: "completed" },
-    ])
+    ], { tools: { execute: { description: "Run code", input: { type: "object" } } } })
     expect(parts.filter((p) => ["tool-input-start", "tool-call", "tool-result"].includes(p.type))).toEqual([])
   })
 
@@ -700,33 +703,6 @@ describe("Model catalog & family visibility", () => {
 
 describe("History sanitizer & cross-model context handoff", () => {
   test("extractSafeAcpContext strips opencode internal signatures and keeps safe context", () => {
-    const safeCtx = extractSafeAcpContext([
-      {
-        metadata: {
-          experimental: {
-            instructions: [
-              { key: "core/instructions", text: "Repo AGENTS.md rule" },
-              { key: "internal/opencode-system", text: "SHOULD BE DROPPED tools.opencode.session_move" },
-              {
-                key: "core/codemode",
-                text: [
-                  "- opencode: Internal controls",
-                  "  opencode.session_move({ id })",
-                  "  await tools.opencode.session_move()",
-                  "- external_ns: Safe workspace tool",
-                  "  external_ns.open({ url })",
-                ].join("\n"),
-              },
-            ],
-          },
-        },
-      },
-    ])
-    expect(safeCtx).toContain("Repo AGENTS.md rule")
-    expect(safeCtx).toContain("external_ns")
-    expect(UNSAFE_INTERNAL_SIGNATURE.test(safeCtx)).toBe(false)
-    expect(safeCtx).not.toContain("SHOULD BE DROPPED")
-
     expect(stripUnsafeInternalLines("keep\ntools.opencode.session_move()\nsession_move\nok")).toBe(
       "keep\nok",
     )

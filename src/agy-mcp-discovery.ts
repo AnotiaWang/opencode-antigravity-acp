@@ -455,7 +455,9 @@ function readMcpConfigEntries(
             args: prev.raw.args,
             url: prev.raw.url,
             serverUrl: prev.raw.serverUrl,
-            disabled: rec.disabled !== undefined ? rec.disabled : prev.raw.disabled,
+            disabled: rec.disabled !== undefined
+              ? rec.disabled
+              : rec.enabled === true ? false : prev.raw.disabled,
             enabled: rec.enabled !== undefined ? rec.enabled : prev.raw.enabled,
           }
         : {
@@ -520,7 +522,7 @@ function scanPluginsJson(
   overrides: ReadonlyMap<string, boolean>,
   watched: Set<string>,
   merged: Map<string, MergedEntry>,
-  visited: Set<string>,
+  activePaths: Set<string>,
   depth: number,
   inheritedIncludeGroups?: readonly (readonly string[])[],
   inheritedExclude?: readonly string[],
@@ -528,8 +530,11 @@ function scanPluginsJson(
   if (depth > MAX_PLUGINS_JSON_DEPTH) return
   const resolvedJsonPath = path.resolve(pluginsJsonPath)
   watched.add(resolvedJsonPath)
-  if (visited.has(resolvedJsonPath)) return
-  visited.add(resolvedJsonPath)
+  let canonicalPath = resolvedJsonPath
+  try {
+    canonicalPath = fs.realpathSync(resolvedJsonPath)
+  } catch {}
+  if (activePaths.has(canonicalPath)) return
 
   const parsed = safeReadJson(resolvedJsonPath)
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
@@ -546,43 +551,48 @@ function scanPluginsJson(
     return out.length > 0 ? out : undefined
   }
 
-  if (Array.isArray(doc.inherits)) {
-    for (const item of doc.inherits) {
-      if (!item || typeof item !== "object") continue
-      const rec = item as Record<string, unknown>
-      if (typeof rec.path !== "string" || !rec.path.trim()) continue
-      const childPath = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot)
-      scanPluginsJson(
-        childPath,
-        homeDir,
-        path.dirname(childPath),
-        fallbackRepoRoot,
-        overrides,
-        watched,
-        merged,
-        visited,
-        depth + 1,
-        combineInclude(parseStringArrayField(rec.include_only)),
-        combineExclude(parseStringArrayField(rec.exclude)),
-      )
+  activePaths.add(canonicalPath)
+  try {
+    if (Array.isArray(doc.inherits)) {
+      for (const item of doc.inherits) {
+        if (!item || typeof item !== "object") continue
+        const rec = item as Record<string, unknown>
+        if (typeof rec.path !== "string" || !rec.path.trim()) continue
+        const childPath = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot)
+        scanPluginsJson(
+          childPath,
+          homeDir,
+          path.dirname(childPath),
+          fallbackRepoRoot,
+          overrides,
+          watched,
+          merged,
+          activePaths,
+          depth + 1,
+          combineInclude(parseStringArrayField(rec.include_only)),
+          combineExclude(parseStringArrayField(rec.exclude)),
+        )
+      }
     }
-  }
 
-  if (Array.isArray(doc.entries)) {
-    for (const item of doc.entries) {
-      if (!item || typeof item !== "object") continue
-      const rec = item as Record<string, unknown>
-      if (typeof rec.path !== "string" || !rec.path.trim()) continue
-      const entryDir = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot)
-      scanPluginsDirectory(
-        entryDir,
-        overrides,
-        watched,
-        merged,
-        combineInclude(parseStringArrayField(rec.include_only)),
-        combineExclude(parseStringArrayField(rec.exclude)),
-      )
+    if (Array.isArray(doc.entries)) {
+      for (const item of doc.entries) {
+        if (!item || typeof item !== "object") continue
+        const rec = item as Record<string, unknown>
+        if (typeof rec.path !== "string" || !rec.path.trim()) continue
+        const entryDir = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot)
+        scanPluginsDirectory(
+          entryDir,
+          overrides,
+          watched,
+          merged,
+          combineInclude(parseStringArrayField(rec.include_only)),
+          combineExclude(parseStringArrayField(rec.exclude)),
+        )
+      }
     }
+  } finally {
+    activePaths.delete(canonicalPath)
   }
 }
 

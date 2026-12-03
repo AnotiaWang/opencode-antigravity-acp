@@ -547,6 +547,7 @@ export class AgySubagentProgressWatcher {
               tools: [],
               done: true,
             }
+            break
           }
           continue
         }

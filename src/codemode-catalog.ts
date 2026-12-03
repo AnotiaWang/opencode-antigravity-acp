@@ -241,8 +241,10 @@ export function filterCodeModeCatalog(
       i++
       while (i < lines.length) {
         const candidate = lines[i]
-        if (MARKDOWN_HEADING_RE.test(candidate)) break
-        if (parseNamespaceHeader(candidate, inToolsSection, hasToolsHeading)) break
+        if (scan.depth === 0 && !scan.inBlockComment) {
+          if (MARKDOWN_HEADING_RE.test(candidate)) break
+          if (parseNamespaceHeader(candidate, inToolsSection, hasToolsHeading)) break
+        }
         if (candidate.trim() === "") {
           if (scan.depth === 0 && !scan.inBlockComment) break
           children.push(candidate)

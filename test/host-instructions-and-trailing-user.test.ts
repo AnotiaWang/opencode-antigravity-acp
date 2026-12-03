@@ -172,11 +172,11 @@ describe("host-instructions helpers (api/* extraction, rendering, and diffing)",
               { key: "core/codemode-agents", text: "agent() and llm() guidance" },
               {
                 key: "api/openchamber.lead",
-                text: renderApiInstructionBlock("openchamber.lead", LEAD_VALUE),
+                text: `<context key="openchamber.lead">\n${LEAD_VALUE}\n</context>`,
               },
               {
                 key: "api/openchamber.checkout",
-                text: `${renderApiInstructionBlock("openchamber.checkout", CHECKOUT_V1)}\nDo not call tools.opencode.session_move here.`,
+                text: `<context key="openchamber.checkout">\n${CHECKOUT_V1}\n</context>\nDo not call tools.opencode.session_move here.`,
               },
             ],
           },
@@ -187,7 +187,7 @@ describe("host-instructions helpers (api/* extraction, rendering, and diffing)",
     const extracted = extractApiInstructionsFromSystem(system)
     expect([...extracted.keys()]).toEqual(["openchamber.checkout", "openchamber.lead"])
     expect(extracted.get("openchamber.lead")).toBe(
-      renderApiInstructionBlock("openchamber.lead", LEAD_VALUE),
+      `<context key="openchamber.lead">\n${LEAD_VALUE}\n</context>`,
     )
     expect(extracted.get("openchamber.checkout")).not.toContain("tools.opencode.")
     expect(extracted.get("openchamber.checkout")).toContain("on branch `main`")

@@ -2,6 +2,12 @@ import { stripUnsafeInternalLines, UNSAFE_INTERNAL_SIGNATURE } from "./history-s
 
 export const API_INSTRUCTION_KEY_PREFIX = "api/"
 
+const API_INSTRUCTION_CLOSE = "\n</context>"
+
+function apiInstructionOpening(key: string): string {
+  return `<context key="${key}">\n`
+}
+
 function sanitizeApiInstructionText(text: string): string {
   const trimmed = text.trim()
   if (!trimmed) return ""
@@ -29,8 +35,11 @@ export function formatApiInstructionValue(value: unknown): string {
  * `session.instructions.entry.list` compare identically with zero false diffs.
  */
 export function renderApiInstructionBlock(key: string, value: unknown): string {
-  const rendered = `<context key="${key}">\n${formatApiInstructionValue(value)}\n</context>`
-  return sanitizeApiInstructionText(rendered)
+  if (UNSAFE_INTERNAL_SIGNATURE.test(key)) return ""
+  const text = formatApiInstructionValue(value)
+  if (!text?.trim()) return ""
+  const body = UNSAFE_INTERNAL_SIGNATURE.test(text) ? sanitizeApiInstructionText(text) : text
+  return body ? `${apiInstructionOpening(key)}${body}${API_INSTRUCTION_CLOSE}` : ""
 }
 
 /**
@@ -56,9 +65,13 @@ export function extractApiInstructionsFromSystem(
       const rec = entry as { readonly key?: unknown; readonly text?: unknown }
       if (typeof rec.key !== "string" || !rec.key.startsWith(API_INSTRUCTION_KEY_PREFIX)) continue
       const logicalKey = rec.key.slice(API_INSTRUCTION_KEY_PREFIX.length).trim()
-      if (!logicalKey) continue
+      if (!logicalKey || UNSAFE_INTERNAL_SIGNATURE.test(logicalKey)) continue
       if (typeof rec.text !== "string") continue
-      const sanitized = sanitizeApiInstructionText(rec.text)
+      const text = rec.text.trim()
+      const opening = apiInstructionOpening(logicalKey)
+      const sanitized = text.startsWith(opening) && text.endsWith(API_INSTRUCTION_CLOSE)
+        ? renderApiInstructionBlock(logicalKey, text.slice(opening.length, -API_INSTRUCTION_CLOSE.length))
+        : sanitizeApiInstructionText(text)
       if (!sanitized) continue
       entries.set(logicalKey, sanitized)
     }

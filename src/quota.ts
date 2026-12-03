@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process"
 import { AgyNotFoundError, buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
+import { formatQuotaPercent, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
 import type { AgyQuotaBucket, AgyQuotaGroup, AgyQuotaSnapshot } from "./rpc.js"
 
+export { formatQuotaPercent, formatResetCountdown, formatWindowLabel }
 export type { AgyQuotaBucket, AgyQuotaGroup, AgyQuotaSnapshot }
 
 export const DEFAULT_QUOTA_TTL_MS = 90_000
@@ -99,6 +101,7 @@ export function defaultQuotaCommandRunner(request: QuotaCommandRequest): Promise
           cwd: request.cwd,
           env: request.env as NodeJS.ProcessEnv,
           timeout: request.timeoutMs,
+          killSignal: "SIGKILL",
           maxBuffer: 4 * 1024 * 1024,
           windowsHide: true,
         },
@@ -599,44 +602,10 @@ export class AgyQuotaService {
   }
 }
 
-export function formatWindowLabel(window: string): string {
-  const lower = window.trim().toLowerCase()
-  if (lower === "5h") return "5h"
-  if (lower === "weekly" || lower === "7d" || lower === "1w") return "Weekly"
-  if (lower === "daily" || lower === "1d" || lower === "24h") return "Daily"
-  return window.trim() || "Limit"
-}
-
-export function formatQuotaPercent(percent: number): string {
-  const clamped = Math.min(100, Math.max(0, percent))
-  const rounded = Math.round(clamped * 10) / 10
-  return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`
-}
-
 export function renderQuotaBar(remainingFraction: number, width: number = 10): string {
   const clamped = Math.min(1, Math.max(0, Number.isFinite(remainingFraction) ? remainingFraction : 0))
   const filled = Math.round(clamped * width)
   return "█".repeat(filled) + "░".repeat(Math.max(0, width - filled))
-}
-
-export function formatResetCountdown(resetAt: string | null, nowMs: number = Date.now()): string | null {
-  if (!resetAt) return null
-  const target = Date.parse(resetAt)
-  if (!Number.isFinite(target) || target <= 0) return null
-  const diffMs = target - nowMs
-  if (diffMs <= 0) return "soon"
-  const totalMinutes = Math.floor(diffMs / 60_000)
-  if (totalMinutes < 1) return "in <1m"
-  const days = Math.floor(totalMinutes / (60 * 24))
-  const hours = Math.floor((totalMinutes % (60 * 24)) / 60)
-  const minutes = totalMinutes % 60
-  if (days > 0) {
-    return hours > 0 ? `in ${days}d ${hours}h` : `in ${days}d`
-  }
-  if (hours > 0) {
-    return minutes > 0 ? `in ${hours}h ${minutes}m` : `in ${hours}h`
-  }
-  return `in ${minutes}m`
 }
 
 function formatCompactGroupName(name: string): string {
@@ -646,20 +615,6 @@ function formatCompactGroupName(name: string): string {
   if (/^claude\s*(?:and|&|\/)\s*gpt(?:\s+models?)?$/i.test(trimmed)) return "Claude/GPT"
   const stripped = trimmed.replace(/\s+models?$/i, "").trim()
   return stripped || trimmed
-}
-
-function formatCompactWindowLabel(window: string): string {
-  const lower = window.trim().toLowerCase()
-  if (lower === "5h") return "5h"
-  if (lower === "weekly" || lower === "week" || lower === "7d" || lower === "1w") return "wk"
-  if (lower === "daily" || lower === "day" || lower === "1d" || lower === "24h") return "day"
-  return formatWindowLabel(window)
-}
-
-function formatCompactCountdown(resetAt: string | null, nowMs: number): string | null {
-  const countdown = formatResetCountdown(resetAt, nowMs)
-  if (!countdown) return null
-  return countdown.startsWith("in ") ? countdown.slice(3) : countdown
 }
 
 /**
@@ -684,10 +639,10 @@ export function formatQuotaSummary(
   for (const group of snapshot.groups) {
     if (group.buckets.length === 0) continue
     const bucketParts = group.buckets.map((bucket) => {
-      const win = formatCompactWindowLabel(bucket.window)
+      const win = formatWindowLabel(bucket.window, { compact: true })
       const pct = formatQuotaPercent(bucket.remainingPercent)
       const lowMark = bucket.remainingPercent <= LOW_QUOTA_THRESHOLD_PERCENT ? " ⚠️" : ""
-      const reset = formatCompactCountdown(bucket.resetAt, now)
+      const reset = formatResetCountdown(bucket.resetAt, now, { compact: true })
       return reset ? `${win} ${pct}${lowMark} (${reset})` : `${win} ${pct}${lowMark}`
     })
     groupParts.push(`${formatCompactGroupName(group.name)} ${bucketParts.join(", ")}`)

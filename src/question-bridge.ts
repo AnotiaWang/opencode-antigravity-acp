@@ -161,7 +161,7 @@ function matchHead(body: string, position: number, question: string): number | u
   if (body.startsWith(strict, position)) return position + strict.length
   const marker = body.indexOf('="', position)
   if (marker < 0) return undefined
-  if (dequote(body.slice(position, marker + 1)) !== question) return undefined
+  if (dequote(body.slice(position, marker)) !== question) return undefined
   return marker + 2
 }
 
@@ -173,7 +173,7 @@ function findSeparator(body: string, from: number, nextQuestion: string): number
   while (at >= 0) {
     const marker = body.indexOf('="', at + 3)
     if (marker < 0) return undefined
-    if (dequote(body.slice(at + 3, marker + 1)) === nextQuestion) return at
+    if (dequote(body.slice(at + 3, marker)) === nextQuestion) return at
     at = body.indexOf('", "', at + 1)
   }
   return undefined

@@ -173,33 +173,24 @@ export class AcpSessionLeaseManager {
         raw = fs.readFileSync(lockPath, "utf8")
       } catch (readErr) {
         const readCode = (readErr as NodeJS.ErrnoException)?.code
-        if (readCode === "ENOENT") {
-          if (attempt < MAX_ACQUIRE_RETRIES) continue
-          return { acquired: true }
-        }
+        if (readCode === "ENOENT") continue
         const staleOutcome = this.tryRemoveStaleCorrupt(lockPath)
-        if (staleOutcome === "removed" || staleOutcome === "missing") {
-          if (attempt < MAX_ACQUIRE_RETRIES) continue
-          return { acquired: true }
-        }
         if (staleOutcome === "error") {
           return { acquired: true }
         }
-        return { acquired: false, ownerPid: 0 }
+        if (staleOutcome === "fresh") return { acquired: false, ownerPid: 0 }
+        continue
       }
 
       const existing = parseLeaseRecord(raw)
       if (!existing) {
-        const staleOutcome = this.tryRemoveStaleCorrupt(lockPath)
-        if (staleOutcome === "removed" || staleOutcome === "missing") {
-          if (attempt < MAX_ACQUIRE_RETRIES) continue
-          return { acquired: true }
-        }
+        const staleOutcome = this.tryRemoveStaleCorrupt(lockPath, raw)
         if (staleOutcome === "error") {
           return { acquired: true }
         }
         // Corrupt or partially written file within staleCorruptMs: treat as contended.
-        return { acquired: false, ownerPid: 0 }
+        if (staleOutcome === "fresh") return { acquired: false, ownerPid: 0 }
+        continue
       }
 
       if (existing.pid === this.pid && existing.instanceId === this.instanceId) {
@@ -214,15 +205,17 @@ export class AcpSessionLeaseManager {
 
       if (!this.isPidAlive(existing.pid)) {
         try {
+          // Recheck for a replacement since we read the dead owner's record.
+          // The recheck and unlink are not atomic; a replacement can still race them.
+          if (fs.readFileSync(lockPath, "utf8") !== raw) continue
           fs.unlinkSync(lockPath)
-        } catch (unlinkErr) {
-          const code = (unlinkErr as NodeJS.ErrnoException)?.code
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
           if (code !== "ENOENT") {
             return { acquired: true }
           }
         }
-        if (attempt < MAX_ACQUIRE_RETRIES) continue
-        return { acquired: true }
+        continue
       }
 
       return {
@@ -232,7 +225,8 @@ export class AcpSessionLeaseManager {
       }
     }
 
-    return { acquired: true }
+    this.heldLeases.delete(acpSessionId)
+    return { acquired: false, ownerPid: 0 }
   }
 
   release(acpSessionId: string): void {
@@ -259,7 +253,10 @@ export class AcpSessionLeaseManager {
     }
   }
 
-  private tryRemoveStaleCorrupt(lockPath: string): "removed" | "missing" | "fresh" | "error" {
+  private tryRemoveStaleCorrupt(
+    lockPath: string,
+    originalRaw?: string,
+  ): "removed" | "missing" | "fresh" | "changed" | "error" {
     let stat: fs.Stats
     try {
       stat = fs.statSync(lockPath)
@@ -273,6 +270,15 @@ export class AcpSessionLeaseManager {
     }
 
     try {
+      const currentRaw = fs.readFileSync(lockPath, "utf8")
+      if ((originalRaw !== undefined && currentRaw !== originalRaw) || parseLeaseRecord(currentRaw)) {
+        return "changed"
+      }
+      const currentStat = fs.statSync(lockPath)
+      if (currentStat.dev !== stat.dev || currentStat.ino !== stat.ino || currentStat.mtimeMs !== stat.mtimeMs) {
+        return "changed"
+      }
+      // As with dead-PID cleanup, the final recheck and unlink are not atomic.
       fs.unlinkSync(lockPath)
       return "removed"
     } catch (err) {

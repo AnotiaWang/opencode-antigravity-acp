@@ -35,6 +35,7 @@ export interface McpHttpProxyTarget {
 }
 
 const ALWAYS_LOAD_RELAY_TOOLS = new Set(["execute", "subagent"])
+const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 
 const SCHEMA_MAP_KEYS = new Set([
   "properties",
@@ -354,17 +355,67 @@ export function sanitizeSseToolsListBody(raw: string): string {
   return out
 }
 
-function isToolsListRequestBody(bodyBuf: Buffer): boolean {
-  if (bodyBuf.byteLength === 0) return false
+type JsonRpcId = string | number | null
+
+function getJsonRpcId(id: unknown): JsonRpcId {
+  return typeof id === "string" || typeof id === "number" ? id : null
+}
+
+function inspectProxyRequestBody(body: Buffer): { isToolsList: boolean; id: JsonRpcId } {
   try {
-    const parsed = JSON.parse(bodyBuf.toString("utf8"))
+    const parsed: unknown = JSON.parse(body.toString("utf8"))
     if (Array.isArray(parsed)) {
-      return parsed.some((item) => isPlainRecord(item) && item.method === "tools/list")
+      return {
+        isToolsList: parsed.some((item) => isPlainRecord(item) && item.method === "tools/list"),
+        id: null,
+      }
     }
-    return isPlainRecord(parsed) && parsed.method === "tools/list"
+    if (isPlainRecord(parsed)) {
+      return { isToolsList: parsed.method === "tools/list", id: getJsonRpcId(parsed.id) }
+    }
   } catch {
-    return false
+    // Forward non-JSON bodies unchanged.
   }
+  return { isToolsList: false, id: null }
+}
+
+async function readRequestBody(req: http.IncomingMessage, limit: number): Promise<Buffer | undefined> {
+  if (Number(req.headers["content-length"]) > limit) return undefined
+
+  const chunks: Buffer[] = []
+  let size = 0
+  // Leave the connection open long enough to send a 413 when the iterator exits early.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk
+    size += buffer.byteLength
+    if (size > limit) return undefined
+    chunks.push(buffer)
+  }
+  return Buffer.concat(chunks, size)
+}
+
+function sendRequestTooLarge(res: http.ServerResponse): void {
+  const body = Buffer.from(JSON.stringify({
+    jsonrpc: "2.0",
+    id: null,
+    error: { code: -32600, message: "Request body too large" },
+  }), "utf8")
+  res.writeHead(413, {
+    "Content-Type": "application/json",
+    "Content-Length": String(body.byteLength),
+    Connection: "close",
+  })
+  res.end(body)
+}
+
+function createResponseAbortScope(res: http.ServerResponse) {
+  const controller = new AbortController()
+  const onClose = () => {
+    if (!res.writableFinished) controller.abort()
+  }
+  res.once("close", onClose)
+  if (res.destroyed) onClose()
+  return { signal: controller.signal, dispose: () => res.off("close", onClose) }
 }
 
 function buildProxyResponseHeaders(upstreamHeaders: Headers): Record<string, string | string[]> {
@@ -526,8 +577,18 @@ export class McpRelayServer {
     if (!this.started || !this.port) {
       throw new Error("McpRelayServer has not started")
     }
+    const proxyUrl = `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
+    const url = target.url
+    let protocol: string | undefined
+    try {
+      protocol = new URL(url).protocol
+    } catch {}
+    if (protocol !== "http:" && protocol !== "https:") {
+      this.unregisterHttpProxy(name)
+      return proxyUrl
+    }
     const nextTarget: McpHttpProxyTarget = {
-      url: target.url,
+      url,
       ...(target.headers && target.headers.length > 0
         ? { headers: target.headers.map((h) => ({ name: h.name, value: h.value })) }
         : {}),
@@ -538,13 +599,13 @@ export class McpRelayServer {
       prevTarget.url === nextTarget.url &&
       proxyHeadersEqual(prevTarget.headers, nextTarget.headers)
     ) {
-      return `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
+      return proxyUrl
     }
     this.proxyTargets.set(name, nextTarget)
     if (prevTarget) {
       this.setProxyAuthRequired(name, false)
     }
-    return `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
+    return proxyUrl
   }
 
   unregisterHttpProxy(name: string): void {
@@ -631,9 +692,12 @@ export class McpRelayServer {
   }
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    let requestId: JsonRpcId = null
+    let abortScope: ReturnType<typeof createResponseAbortScope> | undefined
     try {
-      const auth = req.headers["authorization"]
-      if (auth !== `Bearer ${this.token}`) {
+      const auth = Buffer.from(req.headers["authorization"] ?? "", "utf8")
+      const expectedAuth = Buffer.from(`Bearer ${this.token}`, "utf8")
+      if (auth.length !== expectedAuth.length || !crypto.timingSafeEqual(auth, expectedAuth)) {
         res.writeHead(401, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ error: "Unauthorized" }))
         return
@@ -678,14 +742,16 @@ export class McpRelayServer {
         return
       }
 
-      const chunks: Buffer[] = []
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+      abortScope = createResponseAbortScope(res)
+      const body = await readRequestBody(req, MAX_REQUEST_BODY_BYTES)
+      if (abortScope.signal.aborted || res.destroyed) return
+      if (body === undefined) {
+        sendRequestTooLarge(res)
+        return
       }
-      const rawBody = Buffer.concat(chunks).toString("utf8")
       let msg: any
       try {
-        msg = JSON.parse(rawBody)
+        msg = JSON.parse(body.toString("utf8"))
       } catch {
         res.writeHead(400, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }))
@@ -693,6 +759,7 @@ export class McpRelayServer {
       }
 
       const id = msg.id
+      requestId = getJsonRpcId(id)
       const method = String(msg.method ?? "")
       const params = msg.params ?? {}
 
@@ -729,21 +796,12 @@ export class McpRelayServer {
         }))
         result = { tools }
       } else if (method === "tools/call") {
-        const ac = new AbortController()
-        const onClose = () => {
-          if (!res.writableFinished) ac.abort()
-        }
-        res.on("close", onClose)
-        try {
-          result = await this.handlers.callTool(
-            sessionID,
-            String(params.name ?? ""),
-            params.arguments ?? {},
-            ac.signal,
-          )
-        } finally {
-          res.off("close", onClose)
-        }
+        result = await this.handlers.callTool(
+          sessionID,
+          String(params.name ?? ""),
+          params.arguments ?? {},
+          abortScope.signal,
+        )
       } else {
         this.sendJsonRpc(res, {
           jsonrpc: "2.0",
@@ -753,25 +811,26 @@ export class McpRelayServer {
         return
       }
 
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         this.sendJsonRpc(res, { jsonrpc: "2.0", id, result })
       }
     } catch (err) {
+      if (abortScope?.signal.aborted || res.destroyed || res.writableEnded) return
       if (!res.headersSent) {
         res.writeHead(500, { "Content-Type": "application/json" })
       }
-      if (!res.writableEnded) {
-        res.end(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: null,
-            error: {
-              code: -32603,
-              message: err instanceof Error ? err.message : String(err),
-            },
-          }),
-        )
-      }
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: requestId,
+          error: {
+            code: -32603,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        }),
+      )
+    } finally {
+      abortScope?.dispose()
     }
   }
 
@@ -795,14 +854,7 @@ export class McpRelayServer {
       return
     }
 
-    let upstreamUrl: URL
-    try {
-      upstreamUrl = new URL(target.url)
-    } catch {
-      res.writeHead(502, { "Content-Type": "application/json" })
-      res.end(JSON.stringify({ error: "Invalid upstream MCP target URL" }))
-      return
-    }
+    const upstreamUrl = new URL(target.url)
     if (incomingSearch) {
       const incomingParams = new URLSearchParams(incomingSearch)
       for (const [k, v] of incomingParams.entries()) {
@@ -830,35 +882,29 @@ export class McpRelayServer {
       }
     }
 
-    let bodyBuf: Buffer | undefined
-    let isToolsList = false
-    if (method === "POST") {
-      const chunks: Buffer[] = []
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
-      }
-      bodyBuf = Buffer.concat(chunks)
-      isToolsList = isToolsListRequestBody(bodyBuf)
-    }
-
-    const ac = new AbortController()
-    const onClose = () => {
-      if (!res.writableFinished) ac.abort()
-    }
-    res.on("close", onClose)
-
     const hasStaticAuthHeader = Boolean(
       target.headers?.some(
         (h) => h.name.toLowerCase() === "authorization" && h.value.trim().length > 0,
       ),
     )
 
+    const abortScope = createResponseAbortScope(res)
+    let requestId: JsonRpcId = null
     try {
+      const bodyBuf = method === "POST" ? await readRequestBody(req, MAX_REQUEST_BODY_BYTES) : undefined
+      if (abortScope.signal.aborted || res.destroyed) return
+      if (method === "POST" && bodyBuf === undefined) {
+        sendRequestTooLarge(res)
+        return
+      }
+      const request = bodyBuf === undefined ? undefined : inspectProxyRequestBody(bodyBuf)
+      requestId = request?.id ?? null
+
       const upstreamRes = await fetch(upstreamUrl.toString(), {
         method,
         headers: upstreamHeaders,
         body: bodyBuf !== undefined ? new Uint8Array(bodyBuf) : undefined,
-        signal: ac.signal,
+        signal: abortScope.signal,
         redirect: "follow",
       })
 
@@ -880,7 +926,7 @@ export class McpRelayServer {
 
       const resHeaders = buildProxyResponseHeaders(upstreamRes.headers)
 
-      if (isToolsList) {
+      if (request?.isToolsList) {
         const rawText = await upstreamRes.text()
         if (res.writableEnded || res.destroyed) return
 
@@ -949,14 +995,14 @@ export class McpRelayServer {
         res.end()
       }
     } catch (err) {
-      if (ac.signal.aborted || res.destroyed || res.writableEnded) {
+      if (abortScope.signal.aborted || res.destroyed || res.writableEnded) {
         return
       }
       if (!res.headersSent) {
         const errBody = Buffer.from(
           JSON.stringify({
             jsonrpc: "2.0",
-            id: null,
+            id: requestId,
             error: {
               code: -32603,
               message: `Upstream MCP proxy error: ${err instanceof Error ? err.message : String(err)}`,
@@ -975,7 +1021,7 @@ export class McpRelayServer {
         } catch {}
       }
     } finally {
-      res.off("close", onClose)
+      abortScope.dispose()
     }
   }
 

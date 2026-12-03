@@ -318,19 +318,25 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
       matchedAvailIds.add(base.value)
     }
 
+    const prefix = `${base.value}-`
+    const longerBasePrefixes = baseList
+      .filter(({ value }) => value.startsWith(prefix))
+      .map(({ value }) => `${value}-`)
+    const belongsToLongerBase = (id: string) => longerBasePrefixes.some((prefix) => id.startsWith(prefix))
+
     for (const level of thoughtOrder) {
       const candidate = `${base.value}-${level}`
-      if (availIds.has(candidate) && !baseIds.has(candidate)) {
+      if (availIds.has(candidate) && !baseIds.has(candidate) && !belongsToLongerBase(candidate)) {
         variants.push({ id: level, acpModelId: candidate, thoughtLevel: level })
         matchedAvailIds.add(candidate)
       }
     }
 
-    const prefix = `${base.value}-`
     for (const m of availableModels) {
       if (!m.modelId.startsWith(prefix) || matchedAvailIds.has(m.modelId) || baseIds.has(m.modelId)) {
         continue
       }
+      if (belongsToLongerBase(m.modelId)) continue
       const suffix = m.modelId.slice(prefix.length)
       if (!suffix) continue
       variants.push({ id: suffix, acpModelId: m.modelId, thoughtLevel: suffix })
@@ -522,6 +528,38 @@ export function buildAgySpawnArgs(
   return args
 }
 
+export function buildAgySpawnCommand(
+  binary: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): { command: string; args: string[]; env: NodeJS.ProcessEnv; windowsVerbatimArguments: boolean } {
+  if (platform !== "win32" || !/\.(cmd|bat)$/i.test(binary)) {
+    return { command: binary, args, env, windowsVerbatimArguments: false }
+  }
+
+  // cmd expands environment variables even inside quotes. Insert literal
+  // percent signs through one expansion rather than parsing them from paths.
+  const percentVar = "AGY_ACP_LITERAL_PERCENT"
+  const batchEnv = { ...env }
+  for (const key of Object.keys(batchEnv)) {
+    if (key.toUpperCase() === percentVar) delete batchEnv[key]
+  }
+  batchEnv[percentVar] = "%"
+  const quoted = [binary, ...args].map((arg) => {
+    if (/["\0\r\n]/.test(arg)) throw new Error("Invalid character in agy batch command argument")
+    // Preserve trailing backslashes when the shim forwards the quoted arguments to agy.
+    const escaped = arg.replace(/\\+$/, (tail) => tail + tail).replaceAll("%", `%${percentVar}%`)
+    return `"${escaped}"`
+  })
+  return {
+    command: env.ComSpec || env.COMSPEC || "cmd.exe",
+    args: ["/d", "/v:off", "/s", "/c", `"${quoted.join(" ")}"`],
+    env: batchEnv,
+    windowsVerbatimArguments: true,
+  }
+}
+
 /**
  * Extracts Antigravity plan tier name (e.g. "Google AI Ultra") from
  * `authenticate`, `session/new`, or `session/resume` JSON-RPC results.
@@ -566,26 +604,30 @@ export class AcpProcess {
   private stderrDecoder = new StringDecoder("utf8")
   private stderrLines: string[] = []
   private closed = false
+  private disposePromise?: Promise<void>
   private exitNotified = false
   private binary: string
+  private readonly windowsBatch: boolean
   private _planTier: string | null = null
   private _agentCapabilities?: AcpAgentCapabilities
 
   constructor(private readonly options: AcpProcessOptions) {
-    const args = buildAgySpawnArgs(options)
-
     const binary = options.binaryPath ?? resolveAgyBinary()
     this.binary = binary
-    this.proc = spawn(binary, args, {
+    const launch = buildAgySpawnCommand(binary, buildAgySpawnArgs(options), buildAgySpawnEnv())
+    this.windowsBatch = launch.windowsVerbatimArguments
+    this.proc = spawn(launch.command, launch.args, {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgySpawnEnv(),
+      env: launch.env,
       detached: process.platform !== "win32",
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
     })
 
     this.proc.stdin.on("error", (err) => {
       this.closed = true
       this.failAllPending(err)
+      void this.dispose()
     })
 
     this.proc.stdout.on("error", () => {})
@@ -684,20 +726,28 @@ export class AcpProcess {
     this.options.onExit?.(code, signal, tail)
   }
 
+  private hasExited(): boolean {
+    return this.proc.exitCode !== null || this.proc.signalCode !== null
+  }
+
   private signalProcess(sig: NodeJS.Signals): void {
     const pid = this.proc.pid
-    if (pid === undefined) {
-      try {
-        this.proc.kill(sig)
-      } catch {}
-      return
-    }
+    if (pid === undefined) return
     if (process.platform === "win32") {
-      if (sig === "SIGKILL") {
+      // Killing cmd.exe alone can leave the agy started by the shim running.
+      if (this.windowsBatch || sig === "SIGKILL") {
         try {
-          execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {})
+          execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (err) => {
+            if (err && this.windowsBatch && sig === "SIGKILL" && !this.hasExited()) {
+              try {
+                this.proc.kill(sig)
+              } catch {}
+            }
+          })
           return
-        } catch {}
+        } catch {
+          if (this.windowsBatch && sig === "SIGTERM") return
+        }
       }
       try {
         this.proc.kill(sig)
@@ -747,6 +797,8 @@ export class AcpProcess {
       })
       return
     }
+
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return
 
     // Response to an outbound request
     if (msg.id !== undefined && msg.method === undefined) {
@@ -1080,61 +1132,48 @@ export class AcpProcess {
   }
 
   killImmediate(): void {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-      this.closed = true
-      this.failAllPending(new Error("AcpProcess halted immediately"))
-      this.destroyStreams()
-      return
-    }
-    if (this.closed) return
-    this.closed = true
-    this.failAllPending(new Error("AcpProcess halted immediately"))
-    this.signalProcess("SIGTERM")
-    const timer = setTimeout(() => {
-      this.signalProcess("SIGKILL")
-    }, 500)
-    timer.unref?.()
-    this.proc.once("exit", () => {
-      clearTimeout(timer)
-      this.destroyStreams()
-    })
+    void this.stop("AcpProcess halted immediately", 500, false)
   }
 
   closeSession(sessionId: string): Promise<any> {
     return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
   }
 
-  async dispose(): Promise<void> {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
-      this.closed = true
-      this.failAllPending(new Error("AcpProcess disposed"))
-      this.destroyStreams()
-      return
-    }
-    if (this.closed) return
+  dispose(): Promise<void> {
+    return this.stop("AcpProcess disposed", 1_500, true)
+  }
+
+  private stop(message: string, graceMs: number, endStdin: boolean): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
     this.closed = true
-    this.failAllPending(new Error("AcpProcess disposed"))
-    try {
-      this.proc.stdin.end()
-    } catch {}
-    this.signalProcess("SIGTERM")
-    await new Promise<void>((resolve) => {
-      let settled = false
+    this.failAllPending(new Error(message))
+    if (this.hasExited() || this.proc.pid === undefined) {
+      this.destroyStreams()
+      return Promise.resolve()
+    }
+
+    this.disposePromise = new Promise<void>((resolve) => {
       const done = () => {
-        if (settled) return
-        settled = true
         clearTimeout(timer)
+        this.proc.off("exit", done)
+        this.proc.off("close", done)
         this.destroyStreams()
         resolve()
       }
       const timer = setTimeout(() => {
-        this.signalProcess("SIGKILL")
-        done()
-      }, 1_500)
+        if (!this.hasExited()) this.signalProcess("SIGKILL")
+      }, graceMs)
       timer.unref?.()
       this.proc.once("exit", done)
-      this.proc.once("close", done as (...args: any[]) => void)
+      this.proc.once("close", done)
     })
+    if (endStdin) {
+      try {
+        this.proc.stdin.end()
+      } catch {}
+    }
+    this.signalProcess("SIGTERM")
+    return this.disposePromise
   }
 }
 
