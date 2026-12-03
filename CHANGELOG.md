@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.1 - 2026-12-03
+
+### 更新内容
+
+- **修复 `subagent` 权限越权引导**：移除 `subagent` 工具增强描述与 MCP 中继 `initialize` 说明中硬编码的 `explore`、`build`、`plan` 枚举，改为明确要求仅从工具描述的 `Available subagents:` 列表中选择 `agent`，避免宿主权限仅开放部分子代理时触发 `Permission denied: subagent`。
+- **多步中转回合按 step 增量分摊 Token 用量**：新增游标推进式 `readAgyUsageDeltaWithCursor`，在每次中转 `finish=tool-calls` 步骤上报增量 `gen_metadata` 用量并在最终 `finish=stop` 扣除已上报部分（中断/steer 回合同步从游标补账）。在保证整轮 `ccusage` 总用量 100% 精确的前提下，大幅降低末条消息上下文占用虚高，减少误触发外层自动压缩。
+- **修复 OpenCode v2 本地压缩摘要嵌套与截断问题**：`buildLocalCompactionSummary` 现支持识别并展开 OpenCode v2 包裹在 `user` 文本中的 `<conversation-checkpoint>`（含旧版本已被截断套娃的历史检查点），超预算时改为裁掉最旧头部、优先保留最新历史上下文。
+- **活着的原生 `agy` 会话剥离冗余 `<conversation-checkpoint>`**：当复用的 `agy` 原生会话已派发过历史时，若外层触发压缩，自动剥离重复的 `<summary>` 与已保留旧回复，仅向 `agy` 发送新增用户输入、合成事件与图片附件，避免重复灌入检查点噪音。
+
+---
+
+### What's Changed
+
+- **Fix Hardcoded `subagent` Agent List**: Removes hardcoded `explore`, `build`, and `plan` agent names from the enriched `subagent` tool description and MCP relay `initialize` instructions, directing the model to pick `agent` strictly from the host-filtered `Available subagents:` list to prevent `Permission denied: subagent` errors.
+- **Split Incremental Usage Across Relayed `tool-calls` Steps**: Adds cursor-advancing `readAgyUsageDeltaWithCursor` to report incremental `gen_metadata` token usage on intermediate `finish=tool-calls` steps and subtract already-emitted usage from the final `finish=stop` message (with cursor-aware interrupted-turn fallback). Preserves 100% exact per-turn `ccusage` billing totals while keeping the final message's context occupancy accurate and preventing spurious outer auto-compactions.
+- **Fix OpenCode v2 `<conversation-checkpoint>` Compaction Chaining**: Updates `buildLocalCompactionSummary` to unwrap `<conversation-checkpoint>` user text wrappers (including legacy nested/truncated checkpoints) without nesting or 4,000-char front truncation, trimming oldest earlier turns first (`truncateTextKeepTail`) when over budget.
+- **Strip Redundant `<conversation-checkpoint>` on Live Native `agy` Sessions**: When an already-active native `agy` session receives a turn after outer OpenCode compaction, strips the duplicate `<summary>` and kept assistant context and forwards only newly arrived user/synthetic content and image attachments (while keeping full checkpoints for fresh ACP sessions).
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.0...v0.5.1
+
 ## v0.5.0 - 2026-12-02
 
 ### 更新内容
