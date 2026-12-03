@@ -503,9 +503,10 @@ describe("bounded 1x auto-continuation on transient NOT_FOUND (code 404)", () =>
 
     const finish = parts.find((p) => p.type === "finish")
     expect(finish?.finishReason).toEqual({ unified: "stop", raw: "end_turn" })
-    expect(finish?.usage.inputTokens.total).toBe(250)
-    expect(finish?.usage.inputTokens.cacheRead).toBe(90)
-    expect(finish?.usage.inputTokens.noCache).toBe(160)
+    // Context-window semantics (ClaudeAISDK): latest attempt's input/cacheRead, cumulative output/reasoning.
+    expect(finish?.usage.inputTokens.total).toBe(150)
+    expect(finish?.usage.inputTokens.cacheRead).toBe(60)
+    expect(finish?.usage.inputTokens.noCache).toBe(90)
     expect(finish?.usage.outputTokens.total).toBe(50)
     expect(finish?.usage.outputTokens.reasoning).toBe(15)
     expect(finish?.usage.outputTokens.text).toBe(35)

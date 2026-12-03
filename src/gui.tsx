@@ -20,10 +20,18 @@ import {
   type ComposerPillTone,
   type ComposerPillView,
 } from "@opencode/plugin/gui"
+import {
+  contextUsagePercent,
+  contextUsageTone,
+  formatContextPillSegment,
+  formatContextSummary,
+  formatTokenCount,
+} from "./context-format.js"
 import { createPopoverActions } from "./gui-warm.js"
 import { formatQuotaPercent, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
 import {
   AcpRpc,
+  type AcpContextUsage,
   type AcpMcpPassthroughMode,
   type AcpMode,
   type AcpSessionState,
@@ -33,6 +41,8 @@ import {
 
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
+const BUSY_FALLBACK_POLL_MS = 2_500
+const PUSH_FRESHNESS_MS = 3_000
 const LOW_QUOTA_THRESHOLD_PERCENT = 20
 const CRITICAL_QUOTA_THRESHOLD_PERCENT = 10
 
@@ -687,6 +697,13 @@ interface AcpRpcClient {
     input: { readonly force?: boolean },
     options?: RpcCallOptions,
   ): Promise<AgyUsageRpcResult>
+  readonly events?: {
+    on(
+      name: "stateChanged",
+      handler: (event: { readonly data?: AcpSessionState }) => void,
+      options?: { readonly signal?: AbortSignal },
+    ): () => void
+  }
 }
 
 export default Plugin.define({
@@ -710,6 +727,9 @@ export default Plugin.define({
     const requestGen = new Map<string, number>()
     const appliedGen = new Map<string, number>()
     const fetchStatePromises = new Map<string, Promise<void>>()
+    const mutationInFlight = new Set<string>()
+    const lastPushAt = new Map<string, number>()
+    const lastSyncAt = new Map<string, number>()
     const [usageSnapshot, setUsageSnapshot] = createSignal<AgyQuotaSnapshot | null>(null)
     const [usageLoading, setUsageLoading] = createSignal(false)
     const [usageError, setUsageError] = createSignal<string | null>(null)
@@ -744,6 +764,7 @@ export default Plugin.define({
     ) => {
       if (ctx.signal.aborted || gen < (appliedGen.get(sessionID) ?? 0)) return
       appliedGen.set(sessionID, gen)
+      lastSyncAt.set(sessionID, Date.now())
       const [readState, setState] = getSessionSignal(sessionID)
       const prev = untrack(readState)
       loaded.add(sessionID)
@@ -762,6 +783,52 @@ export default Plugin.define({
         if (timer !== undefined) clearTimeout(timer)
         startingPollTimers.delete(sessionID)
       }
+    }
+
+    const applyPushedSessionState = (next: AcpSessionState) => {
+      if (ctx.signal.aborted || !next?.sessionID) return
+      const sid = next.sessionID
+      lastPushAt.set(sid, Date.now())
+      if (mutationInFlight.has(sid)) {
+        // Keep user mutation ordering intact while still reflecting live
+        // busy / connection / context occupancy telemetry immediately.
+        const [readState, setState] = getSessionSignal(sid)
+        const prev = untrack(readState)
+        if (prev) {
+          setState({
+            ...prev,
+            starting: next.starting,
+            connected: next.connected,
+            busy: next.busy,
+            lastError: next.lastError,
+            cooldownUntil: next.cooldownUntil,
+            contextUsage: next.contextUsage,
+          })
+          return
+        }
+      }
+      const target = untrack(acpTarget)
+      const dir = target?.sessionID === sid ? target.directory : undefined
+      updateSessionState(sid, next, nextGen(sid), dir)
+    }
+
+    let unsubscribeStateEvents: (() => void) | undefined
+    try {
+      const rpc = getRpc()
+      if (typeof rpc?.events?.on === "function") {
+        unsubscribeStateEvents = rpc.events.on(
+          "stateChanged",
+          (evt) => {
+            const payload = evt?.data
+            if (payload && typeof payload.sessionID === "string") {
+              applyPushedSessionState(payload)
+            }
+          },
+          { signal: ctx.signal },
+        )
+      }
+    } catch {
+      unsubscribeStateEvents = undefined
     }
 
     const fetchState = (
@@ -868,6 +935,60 @@ export default Plugin.define({
       // Issue the initial read first so a late Standby cannot overwrite warm state.
       void fetchState(sessionID, directory)
       void warmAcpSession(sessionID, directory)
+    }))
+
+    // Safe fallback poller ONLY while a turn is actively running and RPC push
+    // events have not arrived recently (e.g. hosts without RPC event push).
+    // When RPC push is healthy, this skips all polling requests completely.
+    const isTargetWorking = createMemo(() => {
+      const target = acpTarget()
+      if (!target) return false
+      const st = getSessionSignal(target.sessionID)[0]()
+      const delivery = (
+        ctx.screen.current()?.composer as { delivery?: () => string | undefined } | undefined
+      )?.delivery?.()
+      return Boolean(st?.busy) || delivery === "steer" || delivery === "queue"
+    })
+    let prevWorkingSessionID: string | undefined
+    createEffect(on([acpTarget, isTargetWorking], ([target, working]) => {
+      if (!target || ctx.signal.aborted) {
+        prevWorkingSessionID = undefined
+        return
+      }
+      const { sessionID, directory } = target
+      if (!working) {
+        if (prevWorkingSessionID === sessionID) {
+          prevWorkingSessionID = undefined
+          const lastSync = lastSyncAt.get(sessionID) ?? 0
+          if (Date.now() - lastSync >= 1_500) {
+            void fetchState(sessionID, directory, true)
+          }
+        }
+        return
+      }
+      prevWorkingSessionID = sessionID
+      let cancelled = false
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const scheduleNext = () => {
+        if (cancelled || ctx.signal.aborted) return
+        timer = setTimeout(() => {
+          timer = undefined
+          if (cancelled || ctx.signal.aborted) return
+          const lastPush = lastPushAt.get(sessionID) ?? 0
+          if (Date.now() - lastPush < PUSH_FRESHNESS_MS) {
+            scheduleNext()
+            return
+          }
+          void fetchState(sessionID, directory, true).finally(() => {
+            if (!cancelled && !ctx.signal.aborted) scheduleNext()
+          })
+        }, BUSY_FALLBACK_POLL_MS)
+      }
+      scheduleNext()
+      onCleanup(() => {
+        cancelled = true
+        if (timer !== undefined) clearTimeout(timer)
+      })
     }))
 
     const cooldownUntil = createMemo(() => {
@@ -1048,13 +1169,17 @@ export default Plugin.define({
         const dir = directory()
         setActionError(null)
         setModeSaving(mode)
+        mutationInFlight.add(sid)
         const gen = nextGen(sid)
         await runAction(
           async () => {
             const next = await getRpc().setMode({ sessionID: sid, mode }, buildOpts(dir))
             updateSessionState(sid, next, gen, dir)
           },
-          () => setModeSaving(null),
+          () => {
+            mutationInFlight.delete(sid)
+            setModeSaving(null)
+          },
         )
       }
 
@@ -1064,6 +1189,7 @@ export default Plugin.define({
         const dir = directory()
         setActionError(null)
         setCodeModeSaving(true)
+        mutationInFlight.add(sid)
         const gen = nextGen(sid)
         await runAction(
           async (isCurrentVisit) => {
@@ -1081,7 +1207,10 @@ export default Plugin.define({
               variant: "success",
             })
           },
-          () => setCodeModeSaving(false),
+          () => {
+            mutationInFlight.delete(sid)
+            setCodeModeSaving(false)
+          },
         )
       }
 
@@ -1091,13 +1220,17 @@ export default Plugin.define({
         const dir = directory()
         setActionError(null)
         setMcpModeSaving(nextMode)
+        mutationInFlight.add(sid)
         const gen = nextGen(sid)
         await runAction(
           async () => {
             const next = await getRpc().setMcpPassthroughMode({ sessionID: sid, mode: nextMode }, buildOpts(dir))
             updateSessionState(sid, next, gen, dir)
           },
-          () => setMcpModeSaving(null),
+          () => {
+            mutationInFlight.delete(sid)
+            setMcpModeSaving(null)
+          },
         )
       }
 
@@ -1107,6 +1240,7 @@ export default Plugin.define({
         const dir = directory()
         setActionError(null)
         setMcpSaving(serverName)
+        mutationInFlight.add(sid)
         const gen = nextGen(sid)
         await runAction(
           async () => {
@@ -1116,7 +1250,10 @@ export default Plugin.define({
             )
             updateSessionState(sid, next, gen, dir)
           },
-          () => setMcpSaving(null),
+          () => {
+            mutationInFlight.delete(sid)
+            setMcpSaving(null)
+          },
         )
       }
 
@@ -1141,6 +1278,7 @@ export default Plugin.define({
         )
       }
 
+      const contextHeadingId = `${uid}-context`
       const modeHeadingId = `${uid}-mode`
       const modeHintId = `${uid}-mode-hint`
       const bridgeHeadingId = `${uid}-bridge`
@@ -1149,6 +1287,29 @@ export default Plugin.define({
       const mcpHintId = `${uid}-mcp-hint`
       const quotaHeadingId = `${uid}-quota`
       const displayPlanTier = () => usageSnapshot()?.planTier ?? state()?.planTier ?? null
+      const liveContextUsage = (): AcpContextUsage | null => {
+        const u = state()?.contextUsage
+        return u && u.used > 0 ? u : null
+      }
+      const contextDetailText = (usage: AcpContextUsage): string => {
+        if (
+          usage.source === "gen_metadata" &&
+          (usage.cachedReadTokens !== undefined || usage.inputTokens !== undefined)
+        ) {
+          const parts: string[] = []
+          if (usage.cachedReadTokens !== undefined) {
+            parts.push(`Cached ${formatTokenCount(usage.cachedReadTokens)}`)
+          }
+          if (usage.inputTokens !== undefined) {
+            parts.push(`Uncached ${formatTokenCount(usage.inputTokens)}`)
+          }
+          if (usage.outputTokens !== undefined && usage.outputTokens > 0) {
+            parts.push(`Out ${formatTokenCount(usage.outputTokens)}`)
+          }
+          if (parts.length > 0) return parts.join(" · ")
+        }
+        return "Live occupancy reported by agy during this turn."
+      }
 
       return (
         <div class="agy-pop">
@@ -1177,6 +1338,54 @@ export default Plugin.define({
                 <span class="agy-alert-body">{info().text}</span>
               </div>
             )}
+          </Show>
+
+          <Show when={liveContextUsage()}>
+            {(usage) => {
+              const summary = () => formatContextSummary(usage())
+              const pct = () => contextUsagePercent(usage())
+              const tone = () => contextUsageTone(usage())
+              const fillWidth = () => {
+                const p = pct()
+                return p === null ? "0%" : `${Math.max(0, Math.min(100, p))}%`
+              }
+              return (
+                <div class="agy-sec">
+                  <div class="agy-sec-head">
+                    <div class="agy-quota-head-left">
+                      <span id={contextHeadingId} class="agy-sec-title">
+                        Context window
+                      </span>
+                      <Show when={state()?.busy}>
+                        <span class="agy-chip">Live</span>
+                      </Show>
+                    </div>
+                    <span class="agy-quota-pct" data-tone={tone()}>
+                      {summary()}
+                    </span>
+                  </div>
+                  <div role="region" aria-labelledby={contextHeadingId} class="agy-quota-card">
+                    <Show when={pct() !== null}>
+                      <div
+                        role="progressbar"
+                        aria-label="Antigravity context window usage"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(pct() ?? 0)}
+                        class="agy-quota-track"
+                      >
+                        <div
+                          class="agy-quota-fill"
+                          data-tone={tone()}
+                          style={{ width: fillWidth() }}
+                        />
+                      </div>
+                    </Show>
+                    <p class="agy-hint">{contextDetailText(usage())}</p>
+                  </div>
+                </div>
+              )
+            }}
           </Show>
 
           <div class="agy-sec">
@@ -1511,12 +1720,18 @@ export default Plugin.define({
         const activeMode: AcpMode = state?.mode ?? "auto"
         if (state?.cooldownUntil) cooldownTick()
         const cooldownActive = Boolean(state?.cooldownUntil && state.cooldownUntil > Date.now())
+        const ctxSegment = formatContextPillSegment(state?.contextUsage)
+        const ctxTone = contextUsageTone(state?.contextUsage)
+        const healthyTone: ComposerPillTone =
+          ctxTone === "critical" ? "danger" : ctxTone === "low" ? "warning" : "success"
 
         let label = `ACP · ${MODE_LABELS[activeMode]}`
         let tone: ComposerPillTone | undefined
         if (state?.busy) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Running`
-          tone = "success"
+          label = ctxSegment
+            ? `ACP · ${MODE_LABELS[activeMode]} · Running · ${ctxSegment}`
+            : `ACP · ${MODE_LABELS[activeMode]} · Running`
+          tone = healthyTone
         } else if (state?.starting) {
           label = `ACP · ${MODE_LABELS[activeMode]} · Starting...`
         } else if (cooldownActive) {
@@ -1526,8 +1741,10 @@ export default Plugin.define({
           label = `ACP · ${MODE_LABELS[activeMode]} · Error`
           tone = "danger"
         } else if (state?.connected) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Connected`
-          tone = "success"
+          label = ctxSegment
+            ? `ACP · ${MODE_LABELS[activeMode]} · ${ctxSegment}`
+            : `ACP · ${MODE_LABELS[activeMode]} · Connected`
+          tone = healthyTone
         }
 
         return {
@@ -1554,6 +1771,7 @@ export default Plugin.define({
           // install its result, so a late reset response cannot overwrite a
           // newer setCodeMode update that landed mid-flight.
           const gen = nextGen(target.sessionID)
+          mutationInFlight.add(target.sessionID)
           try {
             const next = await getRpc().resetSession(
               { sessionID: target.sessionID },
@@ -1567,6 +1785,8 @@ export default Plugin.define({
               description: fmtErr(err),
               variant: "error",
             })
+          } finally {
+            mutationInFlight.delete(target.sessionID)
           }
         },
       }),
@@ -1601,6 +1821,10 @@ export default Plugin.define({
     )
 
     return () => {
+      try {
+        unsubscribeStateEvents?.()
+      } catch {}
+      unsubscribeStateEvents = undefined
       signals.clear()
       loaded.clear()
       inFlight.clear()
@@ -1610,6 +1834,9 @@ export default Plugin.define({
       requestGen.clear()
       appliedGen.clear()
       fetchStatePromises.clear()
+      mutationInFlight.clear()
+      lastPushAt.clear()
+      lastSyncAt.clear()
       for (const t of startingPollTimers.values()) clearTimeout(t)
       startingPollTimers.clear()
       startingPollAttempts.clear()

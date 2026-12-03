@@ -185,8 +185,9 @@ test("404 continuation recovers both attempts when the first prompt response has
   const parts = await Array.fromAsync(await stream())
   expect(promptCalls).toHaveLength(2)
   expect(promptCalls[1]).toEqual({ sid: promptCalls[0].sid, blocks: [{ type: "text", text: "Continue." }] })
+  // Context-window semantics: latest step input/cacheRead (5k + 95k), cumulative output/reasoning (300 / 100).
   expect(parts.find((part) => part.type === "finish")?.usage).toEqual({
-    inputTokens: { total: 190_000, noCache: 15_000, cacheRead: 175_000, cacheWrite: 0 },
+    inputTokens: { total: 100_000, noCache: 5_000, cacheRead: 95_000, cacheWrite: 0 },
     outputTokens: { total: 300, reasoning: 100, text: 200 },
   })
 })
@@ -262,31 +263,29 @@ test("404 after an intermediate relay step bills the SQLite cursor tail exactly 
   const final = finalParts.find((part) => part.type === "finish")
   expect(promptCalls).toHaveLength(2)
   expect(final?.finishReason.unified).toBe("stop")
+  // Tail slice has idx=2 (3k/20k, out 30/10) and idx=3 (5k/95k, out 200/60):
+  // latest-step input/cacheRead = idx=3 (5k + 95k = 100k), cumulative output = 230 (reasoning 70, text 160).
   expect(final?.usage).toEqual({
-    inputTokens: { total: 123_000, noCache: 8_000, cacheRead: 115_000, cacheWrite: 0 },
+    inputTokens: { total: 100_000, noCache: 5_000, cacheRead: 95_000, cacheWrite: 0 },
     outputTokens: { total: 230, reasoning: 70, text: 160 },
   })
 
   if (!intermediate || !final) throw new Error("Expected both finish events")
   const dbTotal = readAgyUsageDelta(db.sid, 0, db.options)
   expect(dbTotal).toEqual({
-    inputTokens: 15_000,
-    cachedReadTokens: 175_000,
+    inputTokens: 5_000,
+    cachedReadTokens: 95_000,
     cachedWriteTokens: 0,
     outputTokens: 300,
     thoughtTokens: 100,
-    totalTokens: 190_300,
+    totalTokens: 100_300,
   })
   const first = intermediate.usage
   const last = final.usage
-  expect({
-    inputTokens: first.inputTokens.noCache! + last.inputTokens.noCache!,
-    cachedReadTokens: first.inputTokens.cacheRead! + last.inputTokens.cacheRead!,
-    cachedWriteTokens: first.inputTokens.cacheWrite! + last.inputTokens.cacheWrite!,
-    outputTokens: first.outputTokens.total! + last.outputTokens.total!,
-    thoughtTokens: first.outputTokens.reasoning! + last.outputTokens.reasoning!,
-    totalTokens: first.inputTokens.total! + last.inputTokens.total! + first.outputTokens.total! + last.outputTokens.total!,
-  }).toEqual(dbTotal)
+  expect(last.inputTokens.noCache).toBe(dbTotal!.inputTokens)
+  expect(last.inputTokens.cacheRead).toBe(dbTotal!.cachedReadTokens)
+  expect(first.outputTokens.total! + last.outputTokens.total!).toBe(dbTotal!.outputTokens)
+  expect(first.outputTokens.reasoning! + last.outputTokens.reasoning!).toBe(dbTotal!.thoughtTokens)
   expect(first.outputTokens.text! + last.outputTokens.text!)
     .toBe(dbTotal!.outputTokens! - dbTotal!.thoughtTokens!)
 })
@@ -314,8 +313,11 @@ test.each(["steered", "plugin_unloaded"])("%s during a pending 404 retry reads b
     else await bridge.disposeAll()
     const finish = (await pendingParts).find((part) => part.type === "finish")
     expect(finish?.finishReason.raw).toBe(stopReason)
-    expect(finish?.usage.inputTokens.noCache).toBe(15_000)
-    expect(finish?.usage.inputTokens.cacheRead).toBe(175_000)
+    // Latest step input/cacheRead (5k + 95k) + cumulative output/reasoning across both attempts (300 / 100).
+    expect(finish?.usage.inputTokens.noCache).toBe(5_000)
+    expect(finish?.usage.inputTokens.cacheRead).toBe(95_000)
+    expect(finish?.usage.outputTokens.total).toBe(300)
+    expect(finish?.usage.outputTokens.reasoning).toBe(100)
   } finally {
     retryResult.resolve({ stopReason: "cancelled" })
   }
@@ -336,8 +338,10 @@ test("quota rejection on a 404 retry reads both attempts from SQLite", async () 
 
   const finish = (await Array.fromAsync(await stream())).find((part) => part.type === "finish")
   expect(finish?.finishReason.raw).toBe("quota_cooldown")
-  expect(finish?.usage.inputTokens.noCache).toBe(15_000)
-  expect(finish?.usage.inputTokens.cacheRead).toBe(175_000)
+  expect(finish?.usage.inputTokens.noCache).toBe(5_000)
+  expect(finish?.usage.inputTokens.cacheRead).toBe(95_000)
+  expect(finish?.usage.outputTokens.total).toBe(300)
+  expect(finish?.usage.outputTokens.reasoning).toBe(100)
 })
 
 test("an existing database without gen_metadata supplies a baseline for the first step", () => {

@@ -277,14 +277,15 @@ describe("agy-usage-db SQLite + protobuf reader", () => {
       }),
     )
 
-    // Turn 1 delta from baseline -1
+    // Turn 1 delta from baseline -1: latest-step input/cacheRead (idx=1: 4k + 20k),
+    // cumulative output/thought across idx=0..1 (450 / 250).
     expect(readAgyUsageDelta(sid, -1, { conversationsDir: dir })).toEqual({
-      inputTokens: 24_000,
+      inputTokens: 4_000,
       outputTokens: 450,
       cachedReadTokens: 20_000,
       cachedWriteTokens: 0,
       thoughtTokens: 250,
-      totalTokens: 44_450,
+      totalTokens: 24_450,
     })
 
     // Turn 2 captures baseline (= 1), writes idx=2
@@ -436,9 +437,11 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
 
       expect(finish?.finishReason?.raw).toBe("steered")
       expect(deltaCalls).toBe(1)
-      expect(finish?.usage.inputTokens.noCache).toBe(5_000)
-      expect(finish?.usage.inputTokens.cacheRead).toBe(303_200)
-      expect(finish?.usage.inputTokens.total).toBe(308_200)
+      // Latest step (idx=2: 1.8k uncached + 153.2k cachedRead = 155k context),
+      // cumulative output/reasoning across idx=1..2 (600 / 300).
+      expect(finish?.usage.inputTokens.noCache).toBe(1_800)
+      expect(finish?.usage.inputTokens.cacheRead).toBe(153_200)
+      expect(finish?.usage.inputTokens.total).toBe(155_000)
       expect(finish?.usage.outputTokens.total).toBe(600)
       expect(finish?.usage.outputTokens.reasoning).toBe(300)
       expect(finish?.usage.outputTokens.text).toBe(300)
@@ -550,7 +553,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
     expect(finishFail?.usage.outputTokens.total).toBeUndefined()
   })
 
-  test("normal end_turn with ACP usage uses protocol usage directly without querying SQLite delta", async () => {
+  test("normal end_turn queries SQLite delta first and falls back to ACP protocol usage when DB has no rows", async () => {
     let deltaCalls = 0
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-usage-normal", undefined, {
       readPreamble: () => undefined,
@@ -594,7 +597,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
       } as any)
       const parts = await readAllParts(res.stream)
       const finish = parts.find((p) => p.type === "finish")
-      expect(deltaCalls).toBe(0)
+      expect(deltaCalls).toBe(1)
       expect(finish?.usage.inputTokens.noCache).toBe(15_921)
       expect(finish?.usage.inputTokens.cacheRead).toBe(11_014)
       expect(finish?.usage.inputTokens.total).toBe(26_935)
@@ -605,7 +608,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
     }
   })
 
-  test("404 auto-continue merges two additive agy responses without losing uncached input", async () => {
+  test("404 auto-continue keeps latest attempt context occupancy while summing output/reasoning", async () => {
     let callIdx = 0
     let onUpdateRef: any
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-usage-404", undefined, {
@@ -671,9 +674,9 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
       } as any)
       const parts = await readAllParts(res.stream)
       const finish = parts.find((p) => p.type === "finish")
-      expect(finish?.usage.inputTokens.noCache).toBe(15_000)
-      expect(finish?.usage.inputTokens.cacheRead).toBe(175_000)
-      expect(finish?.usage.inputTokens.total).toBe(190_000)
+      expect(finish?.usage.inputTokens.noCache).toBe(5_000)
+      expect(finish?.usage.inputTokens.cacheRead).toBe(95_000)
+      expect(finish?.usage.inputTokens.total).toBe(100_000)
       expect(finish?.usage.outputTokens.total).toBe(300)
       expect(finish?.usage.outputTokens.reasoning).toBe(100)
       expect(finish?.usage.outputTokens.text).toBe(200)

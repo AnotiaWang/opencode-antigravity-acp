@@ -49,6 +49,16 @@ export interface AgyUsageRpcResult {
   readonly cached: boolean
 }
 
+export interface AcpContextUsage {
+  readonly used: number
+  readonly size: number | null
+  readonly inputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly outputTokens?: number
+  readonly source: "usage_update" | "gen_metadata"
+  readonly updatedAt: number
+}
+
 export interface AcpSessionState {
   readonly sessionID: string
   readonly mode: AcpMode
@@ -68,6 +78,7 @@ export interface AcpSessionState {
   readonly passthroughMcpServers: readonly string[]
   readonly availableMcpServers: readonly AcpMcpServerSummary[]
   readonly planTier: string | null
+  readonly contextUsage: AcpContextUsage | null
 }
 
 const sessionIdSchema = {
@@ -175,6 +186,21 @@ const usageResultSchema = {
   additionalProperties: false,
 } as const
 
+const contextUsageSchema = {
+  type: "object",
+  properties: {
+    used: { type: "number" },
+    size: nullableNumberSchema,
+    inputTokens: { type: "number" },
+    cachedReadTokens: { type: "number" },
+    outputTokens: { type: "number" },
+    source: { type: "string", enum: ["usage_update", "gen_metadata"] },
+    updatedAt: { type: "number" },
+  },
+  required: ["used", "size", "source", "updatedAt"],
+  additionalProperties: false,
+} as const
+
 const stateSchema = {
   type: "object",
   properties: {
@@ -196,6 +222,7 @@ const stateSchema = {
     passthroughMcpServers: { type: "array", items: { type: "string" } },
     availableMcpServers: { type: "array", items: mcpServerSummarySchema },
     planTier: nullableStringSchema,
+    contextUsage: { anyOf: [contextUsageSchema, { type: "null" }] },
   },
   required: [
     "sessionID",
@@ -216,6 +243,7 @@ const stateSchema = {
     "passthroughMcpServers",
     "availableMcpServers",
     "planTier",
+    "contextUsage",
   ],
   additionalProperties: false,
 } as const
@@ -316,5 +344,9 @@ export const AcpRpc = Rpc.define({
       output: usageResultSchema,
     },
   },
-  events: {},
+  events: {
+    stateChanged: {
+      schema: stateSchema,
+    },
+  },
 })

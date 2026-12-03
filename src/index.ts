@@ -213,21 +213,32 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
-        onCatalogChanged: () => {
-          Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
+      let emitStateChanged: ((sessionID: string) => void) | undefined
+      const bridge = new SessionBridgeManager(
+        ctx,
+        ctx.location.directory,
+        (sessionID) => emitStateChanged?.(sessionID),
+        {
+          onCatalogChanged: () => {
+            Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
+          },
+          discoverModels: (cwd) =>
+            testModelDiscovererOverride
+              ? testModelDiscovererOverride(cwd)
+              : discoverAcpModels(cwd),
         },
-        discoverModels: (cwd) =>
-          testModelDiscovererOverride
-            ? testModelDiscovererOverride(cwd)
-            : discoverAcpModels(cwd),
-      })
+      )
       const quotaService = new AgyQuotaService({
         cwd: ctx.location.directory,
         getPlanTier: () => bridge.getPlanTier(),
       })
 
-      yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => {
+          emitStateChanged = undefined
+          return bridge.disposeAll()
+        }),
+      )
 
       yield* Effect.promise(() => bridge.loadPersistedPassthroughMcps())
       const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
@@ -699,7 +710,7 @@ export default Plugin.define({
         })
       }
 
-      yield* ctx.rpc.register(AcpRpc, {
+      const rpcReg = yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
           const { sessionID } = input as { sessionID: string }
           return Effect.sync(() => bridge.getState(sessionID))
@@ -764,6 +775,18 @@ export default Plugin.define({
           })
         },
       })
+
+      if (rpcReg?.events?.emit) {
+        emitStateChanged = (sessionID: string) => {
+          if (!sessionID) return
+          const state = bridge.getState(sessionID)
+          Effect.runFork(
+            rpcReg.events
+              .emit("stateChanged", state as unknown as Readonly<Record<string, unknown>>)
+              .pipe(Effect.catch(() => Effect.void)),
+          )
+        }
+      }
 
       if (cacheStatus.stale) {
         yield* Effect.forkScoped(

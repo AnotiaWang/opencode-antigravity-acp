@@ -40,10 +40,12 @@ import {
   getAgyTranscriptEndOffset,
 } from "./agy-subagent-transcript.js"
 import {
+  readAgyLatestContextUsage,
   readAgyUsageBaselineMaxIdx,
   readAgyUsageDelta,
   readAgyUsageDeltaWithCursor,
   type AgyUsageDeltaWithCursor,
+  type DecodedGenMetadataUsage,
 } from "./agy-usage-db.js"
 import { acpEditDiffs } from "./acp-edit-diff.js"
 import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
@@ -54,9 +56,11 @@ import {
   renderApiInstructionsAppend,
 } from "./host-instructions.js"
 import {
+  DEFAULT_CONTEXT_LIMIT,
   normalizeExtraDirs,
   parseAcpMode,
   parseMcpPassthroughMode,
+  resolveModelLimits,
   resolvePluginConfig,
   toAcpMcpServer,
   type OpenCodeMcpServerConfig,
@@ -83,7 +87,7 @@ import {
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
 } from "./question-bridge.js"
-import type { AcpMcpPassthroughMode, AcpMcpServerSummary, AcpMode } from "./rpc.js"
+import type { AcpContextUsage, AcpMcpPassthroughMode, AcpMcpServerSummary, AcpMode } from "./rpc.js"
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
@@ -196,6 +200,7 @@ export interface SessionPublicState {
   readonly passthroughMcpServers: readonly string[]
   readonly availableMcpServers: readonly AcpMcpServerSummary[]
   readonly planTier: string | null
+  readonly contextUsage: AcpContextUsage | null
 }
 
 interface PendingMcpCall {
@@ -269,6 +274,16 @@ interface ActiveTurn {
   usageDbCursorMaxIdx?: number
   /** Cumulative usage already emitted on intermediate `tool-calls` finish parts of this turn. */
   emittedIntermediateUsage?: AcpPromptResult["usage"]
+  /** Additive sum across all emitted intermediate slices (for DB-less RPC tail subtraction). */
+  emittedIntermediateSumUsage?: AcpPromptResult["usage"]
+  /** Latest positive `usage_update` observed during this turn. */
+  lastUsageUpdate?: { readonly used: number; readonly size: number | null }
+  /** True once a positive `usage_update` has arrived during this turn. */
+  sawUsageUpdateInTurn?: boolean
+  /** Number of native tool calls started in this turn. */
+  nativeToolCallCount: number
+  /** Timestamp of last throttled SQLite live-context peek during this turn. */
+  lastLiveDbPeekAt?: number
   /** False once any `session/prompt` settles without positive usage. */
   allPromptsHadUsage: boolean
 }
@@ -337,6 +352,10 @@ interface BridgeSession {
   deliveredApiInstructionsVersion: number
   /** True once the current `acpSessionId` has dispatched at least one real `proc.prompt` (or was resumed). */
   acpSessionHasDispatchedPrompt?: boolean
+  /** Latest live context-window occupancy observed for this session (shown in ComposerPill / popover). */
+  contextUsage?: AcpContextUsage
+  /** Timestamp of the last context-usage-driven state broadcast (light throttling). */
+  lastContextNotifyAt?: number
 }
 
 interface WarmSpare {
@@ -456,29 +475,99 @@ function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
 }
 
+/**
+ * Merges two ACP `session/prompt` usage payloads using OpenCode / ClaudeAISDK
+ * context-window semantics:
+ * - `inputTokens` / `cachedReadTokens` / `cachedWriteTokens`: taken from the
+ *   **latest** step (`next` when it carries positive input, else `prev`) so
+ *   retries/continuations never multiply context occupancy.
+ * - `outputTokens` / `thoughtTokens`: **summed** across steps.
+ */
 function mergePromptUsage(
   prev?: AcpPromptResult["usage"],
   next?: AcpPromptResult["usage"],
 ): AcpPromptResult["usage"] {
   if (!prev) return next
   if (!next) return prev
-  const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined
-  const read = (u: NonNullable<AcpPromptResult["usage"]>, camel: string, snake: string) =>
-    asNum((u as Record<string, unknown>)[camel]) ?? asNum((u as Record<string, unknown>)[snake])
-  const add = (camel: string, snake: string): number | undefined => {
-    const a = read(prev, camel, snake)
-    const b = read(next, camel, snake)
-    if (a === undefined && b === undefined) return undefined
-    return (a ?? 0) + (b ?? 0)
-  }
+  const normPrev = buildUsage(prev)
+  const normNext = buildUsage(next)
+  const nextInputTotal = normNext.inputTokens.total ?? 0
+  const useNextInput = nextInputTotal > 0 || (normPrev.inputTokens.total ?? 0) === 0
+  const srcInput = useNextInput ? normNext.inputTokens : normPrev.inputTokens
+  const inputTokens = srcInput.noCache ?? 0
+  const cachedReadTokens = srcInput.cacheRead ?? 0
+  const cachedWriteTokens = srcInput.cacheWrite ?? 0
+  const outputTokens = (normPrev.outputTokens.total ?? 0) + (normNext.outputTokens.total ?? 0)
+  const thoughtTokens = (normPrev.outputTokens.reasoning ?? 0) + (normNext.outputTokens.reasoning ?? 0)
+  const totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
   return {
-    inputTokens: add("inputTokens", "input_tokens"),
-    outputTokens: add("outputTokens", "output_tokens"),
-    cachedReadTokens: add("cachedReadTokens", "cached_read_tokens"),
-    cachedWriteTokens: add("cachedWriteTokens", "cached_write_tokens"),
-    thoughtTokens: add("thoughtTokens", "thought_tokens"),
-    totalTokens: add("totalTokens", "total_tokens"),
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    thoughtTokens,
+    totalTokens,
+  }
+}
+
+/**
+ * Pure additive sum across two ACP usage payloads (used only to track
+ * cumulative intermediate usage for DB-less fallback subtraction).
+ */
+function sumPromptUsage(
+  prev?: AcpPromptResult["usage"],
+  next?: AcpPromptResult["usage"],
+): AcpPromptResult["usage"] {
+  if (!prev) return next
+  if (!next) return prev
+  const normPrev = buildUsage(prev)
+  const normNext = buildUsage(next)
+  const inputTokens = (normPrev.inputTokens.noCache ?? 0) + (normNext.inputTokens.noCache ?? 0)
+  const cachedReadTokens = (normPrev.inputTokens.cacheRead ?? 0) + (normNext.inputTokens.cacheRead ?? 0)
+  const cachedWriteTokens = (normPrev.inputTokens.cacheWrite ?? 0) + (normNext.inputTokens.cacheWrite ?? 0)
+  const outputTokens = (normPrev.outputTokens.total ?? 0) + (normNext.outputTokens.total ?? 0)
+  const thoughtTokens = (normPrev.outputTokens.reasoning ?? 0) + (normNext.outputTokens.reasoning ?? 0)
+  const totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
+  return {
+    inputTokens,
+    outputTokens,
+    cachedReadTokens,
+    cachedWriteTokens,
+    thoughtTokens,
+    totalTokens,
+  }
+}
+
+/**
+ * Caps/scales cumulative multi-step RPC input tokens down to observed context
+ * occupancy when SQLite `gen_metadata` is unavailable, preserving the
+ * noCache / cacheRead / cacheWrite ratio and exact output/reasoning totals.
+ */
+function capInputUsageToContextOccupancy(
+  raw: NonNullable<AcpPromptResult["usage"]>,
+  contextUsed: number,
+): AcpPromptResult["usage"] {
+  if (!Number.isFinite(contextUsed) || contextUsed <= 0) return raw
+  const norm = buildUsage(raw)
+  const noCache = norm.inputTokens.noCache ?? 0
+  const cacheRead = norm.inputTokens.cacheRead ?? 0
+  const cacheWrite = norm.inputTokens.cacheWrite ?? 0
+  const inputTotal = noCache + cacheRead + cacheWrite
+  if (inputTotal <= contextUsed) return raw
+
+  const scale = contextUsed / inputTotal
+  const scaledCacheRead = Math.round(cacheRead * scale)
+  const scaledCacheWrite = Math.round(cacheWrite * scale)
+  const scaledNoCache = Math.max(0, Math.round(contextUsed) - scaledCacheRead - scaledCacheWrite)
+  const outputTokens = norm.outputTokens.total ?? 0
+  const thoughtTokens = norm.outputTokens.reasoning ?? 0
+  return {
+    inputTokens: scaledNoCache,
+    outputTokens,
+    cachedReadTokens: scaledCacheRead,
+    cachedWriteTokens: scaledCacheWrite,
+    thoughtTokens,
+    totalTokens: scaledNoCache + scaledCacheRead + scaledCacheWrite + outputTokens,
   }
 }
 
@@ -778,6 +867,9 @@ export class SessionBridgeManager {
     acpSessionId: string,
     baselineMaxIdx: number | undefined,
   ) => AgyUsageDeltaWithCursor | undefined
+  private readonly readLatestContextUsageFn?: (
+    acpSessionId: string,
+  ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
   private readonly pluginConfig: ResolvedPluginConfig
   private readonly discoverAgyMcpsFn: (cwd: string) => readonly AgyMcpServerDescriptor[]
   private readonly relayedToolDrainTimeoutMs: number
@@ -817,6 +909,10 @@ export class SessionBridgeManager {
         acpSessionId: string,
         baselineMaxIdx: number | undefined,
       ) => AgyUsageDeltaWithCursor | undefined
+      /** Injectable latest-row `gen_metadata` reader for throttled live context telemetry fallback. */
+      readonly readLatestContextUsage?: (
+        acpSessionId: string,
+      ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -833,6 +929,11 @@ export class SessionBridgeManager {
       (options?.readUsageDbDelta
         ? undefined
         : (sid, baseline) => readAgyUsageDeltaWithCursor(sid, baseline))
+    this.readLatestContextUsageFn =
+      options?.readLatestContextUsage ??
+      (options?.readUsageDbDelta
+        ? undefined
+        : (sid) => readAgyLatestContextUsage(sid))
     this.pluginConfig =
       options?.pluginConfig ?? resolvePluginConfig((ctx as any)?.options as Record<string, unknown> | undefined)
     this.discoverAgyMcpsFn =
@@ -2208,6 +2309,7 @@ export class SessionBridgeManager {
       passthroughMcpServers,
       availableMcpServers,
       planTier: this.planTier,
+      contextUsage: s?.contextUsage ?? null,
     }
   }
 
@@ -2316,6 +2418,8 @@ export class SessionBridgeManager {
         s.pendingDesyncReset = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
+        s.contextUsage = undefined
+        s.lastContextNotifyAt = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -2419,6 +2523,8 @@ export class SessionBridgeManager {
         s.pendingDesyncReset = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
+        s.contextUsage = undefined
+        s.lastContextNotifyAt = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -3299,6 +3405,10 @@ export class SessionBridgeManager {
         const prevAcpSid = s.acpSessionId
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
+        if (freshSession || (prevAcpSid && prevAcpSid !== s.acpSessionId)) {
+          s.contextUsage = undefined
+          s.lastContextNotifyAt = undefined
+        }
         if (prevAcpSid && prevAcpSid !== s.acpSessionId) {
           this.releaseSessionLease(prevAcpSid, s)
         }
@@ -3940,9 +4050,11 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
-      // `usage_update.used` reports current context-window occupancy (mostly
-      // cached prefix), not turn billing usage; never feed it into uncached
-      // input tokens.
+      // `usage_update.used` reports live context-window occupancy (mostly cached
+      // prefix), NOT turn billing usage. Never feed it into uncached input
+      // tokens; expose it as live telemetry for the ComposerPill / popover and
+      // as a multi-step cap fallback when SQLite `gen_metadata` is unavailable.
+      this.handleUsageUpdate(s, update)
       return
     }
 
@@ -4092,6 +4204,8 @@ export class SessionBridgeManager {
         const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
         displayName = toolName
         turn.activeNativeTools.set(callId, displayName)
+        turn.nativeToolCallCount += 1
+        this.maybeRefreshLiveContextFromDb(s, turn)
         logNativeTool(name, update.kind, rawInput, displayName)
         const jsonInput = JSON.stringify(
           toolName === "bash" && typeof update.title === "string" && update.title.trim()
@@ -4267,13 +4381,120 @@ export class SessionBridgeManager {
     turn.activeNativeTools.clear()
   }
 
+  private resolveContextWindowLimit(s: BridgeSession): number {
+    const modelId = s.lastModelId
+    const matched = modelId
+      ? this.catalog.find(
+          (m) =>
+            m.id === modelId ||
+            m.defaultAcpModelId === modelId ||
+            m.variants.some((v) => v.acpModelId === modelId),
+        )
+      : undefined
+    if (matched) {
+      return resolveModelLimits(matched, this.pluginConfig).context
+    }
+    return this.pluginConfig.contextLimit ?? DEFAULT_CONTEXT_LIMIT
+  }
+
+  private handleUsageUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
+    const rawUsed =
+      typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0
+        ? Math.round(update.used)
+        : undefined
+    if (rawUsed === undefined) return
+    const rawSize =
+      typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0
+        ? Math.round(update.size)
+        : undefined
+    // Ignore initial 0-token updates before any real usage has been observed.
+    if (rawUsed === 0 && !s.contextUsage) return
+
+    const size = rawSize ?? s.contextUsage?.size ?? this.resolveContextWindowLimit(s)
+    if (s.activeTurn && rawUsed > 0) {
+      s.activeTurn.lastUsageUpdate = { used: rawUsed, size }
+      s.activeTurn.sawUsageUpdateInTurn = true
+    }
+
+    const prev = s.contextUsage
+    if (prev && prev.used === rawUsed && prev.size === size && prev.source === "usage_update") {
+      return
+    }
+    const now = Date.now()
+    s.contextUsage = {
+      used: rawUsed,
+      size,
+      source: "usage_update",
+      updatedAt: now,
+    }
+    s.lastContextNotifyAt = now
+    this.notifyChanged(s.sessionID)
+  }
+
+  private updateSessionContextFromGenMetadata(
+    s: BridgeSession,
+    usage: AcpPromptResult["usage"] | DecodedGenMetadataUsage | undefined,
+    notify: boolean,
+  ): void {
+    if (!usage) return
+    const norm = buildUsage(usage)
+    const inputTokens = norm.inputTokens.noCache ?? 0
+    const cachedReadTokens = norm.inputTokens.cacheRead ?? 0
+    const outputTokens = norm.outputTokens.total ?? 0
+    const used = inputTokens + cachedReadTokens
+    if (used <= 0) return
+
+    const size = s.contextUsage?.size ?? this.resolveContextWindowLimit(s)
+    const prev = s.contextUsage
+    const changed =
+      !prev ||
+      prev.used !== used ||
+      prev.size !== size ||
+      prev.inputTokens !== inputTokens ||
+      prev.cachedReadTokens !== cachedReadTokens ||
+      prev.outputTokens !== outputTokens ||
+      prev.source !== "gen_metadata"
+    const now = Date.now()
+    s.contextUsage = {
+      used,
+      size,
+      inputTokens,
+      cachedReadTokens,
+      outputTokens,
+      source: "gen_metadata",
+      updatedAt: now,
+    }
+    if (notify && changed) {
+      s.lastContextNotifyAt = now
+      this.notifyChanged(s.sessionID)
+    }
+  }
+
+  private maybeRefreshLiveContextFromDb(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.sawUsageUpdateInTurn || !this.readLatestContextUsageFn) return
+    const acpSid = turn.acpSessionId ?? s.acpSessionId
+    if (!acpSid) return
+    const now = Date.now()
+    if (turn.lastLiveDbPeekAt !== undefined && now - turn.lastLiveDbPeekAt < 4_000) return
+    turn.lastLiveDbPeekAt = now
+    let latest: { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
+    try {
+      latest = this.readLatestContextUsageFn(acpSid)
+    } catch {
+      latest = undefined
+    }
+    if (!latest) return
+    const baseline = turn.usageDbBaselineMaxIdx
+    if (baseline !== undefined && latest.idx <= baseline) return
+    this.updateSessionContextFromGenMetadata(s, latest.usage, true)
+  }
+
   /**
    * Emits incremental `gen_metadata` token usage on intermediate `finish=tool-calls`
-   * relay steps so:
-   * - session billing totals (`ccusage`) stay 100% exact across all steps, and
-   * - the final `finish=stop` message only carries the remaining tail step(s)
-   *   instead of dumping the entire multi-step sum onto OpenCode's last-message
-   *   context-window / auto-compaction check.
+   * relay steps using OpenCode / ClaudeAISDK semantics:
+   * - `inputTokens` / `cachedReadTokens` reflect the latest internal LLM call in
+   *   this slice (actual context-window occupancy, preventing false auto-compaction),
+   * - `outputTokens` / `thoughtTokens` sum all generated tokens in this slice.
    */
   private consumeIntermediateStepUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
     if (!this.readUsageDbDeltaWithCursorFn) return buildUsage()
@@ -4289,19 +4510,23 @@ export class SessionBridgeManager {
     if (!delta || !hasPromptUsageMetrics(delta.usage)) return buildUsage()
     turn.usageDbCursorMaxIdx = delta.maxIdx
     turn.emittedIntermediateUsage = mergePromptUsage(turn.emittedIntermediateUsage, delta.usage)
+    turn.emittedIntermediateSumUsage = sumPromptUsage(
+      turn.emittedIntermediateSumUsage,
+      delta.sumUsage ?? delta.usage,
+    )
+    this.updateSessionContextFromGenMetadata(s, delta.usage, true)
     return buildUsage(delta.usage)
   }
 
   private resolveTurnUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
-    const rpcUsage = turn.promptResult?.usage
-    if (turn.promptSettled && turn.allPromptsHadUsage && rpcUsage && hasPromptUsageMetrics(rpcUsage)) {
-      const raw = turn.emittedIntermediateUsage
-        ? subtractPromptUsage(rpcUsage, turn.emittedIntermediateUsage)
-        : rpcUsage
-      return buildUsage(raw)
-    }
     const acpSid = turn.acpSessionId ?? s.acpSessionId
     const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
+    // Prefer SQLite `gen_metadata` first (even on normal `end_turn`) because
+    // `agy acp`'s `session/prompt` response sums `inputTokens` and
+    // `cachedReadTokens` across every internal native-tool step, which can
+    // reach 1M-16M tokens and blow up OpenCode's context bar / auto-compaction.
+    // SQLite `gen_metadata` gives exact latest-step input/cacheRead + cumulative
+    // output/thought since `cursor`, matching OpenCode's ClaudeAISDK semantics.
     if (acpSid && cursor !== undefined) {
       let dbDelta: AcpPromptResult["usage"] | undefined
       try {
@@ -4310,12 +4535,27 @@ export class SessionBridgeManager {
         dbDelta = undefined
       }
       if (hasPromptUsageMetrics(dbDelta)) {
-        // The cursor already excludes usage emitted on intermediate steps.
+        this.updateSessionContextFromGenMetadata(s, dbDelta, false)
         return buildUsage(dbDelta)
       }
     }
+
+    const rpcUsage = turn.promptResult?.usage
+    if (turn.promptSettled && turn.allPromptsHadUsage && rpcUsage && hasPromptUsageMetrics(rpcUsage)) {
+      let raw = turn.emittedIntermediateSumUsage
+        ? subtractPromptUsage(rpcUsage, turn.emittedIntermediateSumUsage)
+        : rpcUsage
+      if (raw && turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
+        raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
+      }
+      return buildUsage(raw)
+    }
     if (!turn.emittedIntermediateUsage && hasPromptUsageMetrics(rpcUsage)) {
-      return buildUsage(rpcUsage)
+      let raw: AcpPromptResult["usage"] = rpcUsage
+      if (raw && turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
+        raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
+      }
+      return buildUsage(raw)
     }
     return buildUsage()
   }
@@ -5202,6 +5442,7 @@ export class SessionBridgeManager {
           dispatchedCallIds: new Set(),
           promptSettled: false,
           acpSessionId,
+          nativeToolCallCount: 0,
           allPromptsHadUsage: true,
         }
         s.activeTurn = turn

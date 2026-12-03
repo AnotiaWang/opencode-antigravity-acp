@@ -365,15 +365,34 @@ export function readAgyUsageBaselineMaxIdx(
 }
 
 export interface AgyUsageDeltaWithCursor {
+  /**
+   * Step usage using context-window semantics (matching OpenCode's ClaudeAISDK):
+   * - `inputTokens` / `cachedReadTokens`: latest internal LLM call in the slice
+   * - `outputTokens` / `thoughtTokens`: cumulative sum across all calls in the slice
+   */
   readonly usage: NonNullable<AcpPromptResult["usage"]>
+  /**
+   * Raw additive sum across all decoded rows in this slice (used only for
+   * subtracting emitted intermediate steps from a cumulative ACP `session/prompt`
+   * response if SQLite is unavailable at turn end).
+   */
+  readonly sumUsage?: NonNullable<AcpPromptResult["usage"]>
   readonly maxIdx: number
 }
 
 /**
- * Sums token usage from `gen_metadata` rows written after `baselineMaxIdx`
+ * Reads token usage from `gen_metadata` rows written after `baselineMaxIdx`
  * (`WHERE idx > baselineMaxIdx`) and returns the highest decoded `idx` so
  * callers can advance an incremental cursor across intermediate tool-call
  * steps without double-counting.
+ *
+ * Follows OpenCode's `ClaudeAISDK` multi-step semantics:
+ * - `inputTokens` and `cachedReadTokens` reflect the **latest** internal LLM
+ *   call in the slice (actual context-window occupancy, preventing multi-step
+ *   native tool loops from inflating context >100% and triggering false
+ *   auto-compaction).
+ * - `outputTokens` and `thoughtTokens` are **summed** across all calls in the
+ *   slice so generated output accounting remains complete.
  *
  * Returns `undefined` on any read/decode failure or when no new steps with
  * usage data were recorded (caller records 0 usage).
@@ -403,9 +422,11 @@ export function readAgyUsageDeltaWithCursor(
       .all(baselineMaxIdx) as Array<{ idx?: unknown; data?: unknown }>
     if (!Array.isArray(rows) || rows.length === 0) return undefined
 
-    let inputTokens = 0
+    let latestInputTokens = 0
+    let latestCachedReadTokens = 0
+    let sumInputTokens = 0
+    let sumCachedReadTokens = 0
     let outputTokens = 0
-    let cachedReadTokens = 0
     let thoughtTokens = 0
     let decodedRows = 0
     let maxIdx = baselineMaxIdx
@@ -417,24 +438,37 @@ export function readAgyUsageDeltaWithCursor(
       if (typeof row?.idx === "number" && Number.isInteger(row.idx) && row.idx > maxIdx) {
         maxIdx = row.idx
       }
-      inputTokens += parsed.inputTokens
+      if (decodedRows === 1 || parsed.inputTokens + parsed.cachedReadTokens > 0) {
+        latestInputTokens = parsed.inputTokens
+        latestCachedReadTokens = parsed.cachedReadTokens
+      }
+      sumInputTokens += parsed.inputTokens
+      sumCachedReadTokens += parsed.cachedReadTokens
       outputTokens += parsed.outputTokens
-      cachedReadTokens += parsed.cachedReadTokens
       thoughtTokens += parsed.thoughtTokens
     }
 
     if (decodedRows === 0) return undefined
-    const totalTokens = inputTokens + cachedReadTokens + outputTokens
-    if (totalTokens === 0 && thoughtTokens === 0) return undefined
+    const totalTokens = latestInputTokens + latestCachedReadTokens + outputTokens
+    const sumTotalTokens = sumInputTokens + sumCachedReadTokens + outputTokens
+    if (totalTokens === 0 && sumTotalTokens === 0 && thoughtTokens === 0) return undefined
 
     return {
       usage: {
-        inputTokens,
+        inputTokens: latestInputTokens,
         outputTokens,
-        cachedReadTokens,
+        cachedReadTokens: latestCachedReadTokens,
         cachedWriteTokens: 0,
         thoughtTokens,
         totalTokens,
+      },
+      sumUsage: {
+        inputTokens: sumInputTokens,
+        outputTokens,
+        cachedReadTokens: sumCachedReadTokens,
+        cachedWriteTokens: 0,
+        thoughtTokens,
+        totalTokens: sumTotalTokens,
       },
       maxIdx,
     }
@@ -448,8 +482,41 @@ export function readAgyUsageDeltaWithCursor(
 }
 
 /**
- * Sums token usage from `gen_metadata` rows written after `baselineMaxIdx`
- * (`WHERE idx > baselineMaxIdx`) for an interrupted or usage-less ACP turn.
+ * Reads the single latest `gen_metadata` row for live context-window telemetry
+ * (e.g. as a throttled fallback when `agy acp` has not pushed `usage_update`).
+ */
+export function readAgyLatestContextUsage(
+  acpSessionId: string,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined {
+  const dbPath = resolveConversationDbPath(acpSessionId, options)
+  if (!dbPath || !existsSync(dbPath)) return undefined
+
+  const db = openAgyDbReadonly(dbPath)
+  if (!db) return undefined
+
+  try {
+    const row = db
+      .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1")
+      .get() as { idx?: unknown; data?: unknown } | undefined
+    if (!row || typeof row.idx !== "number" || !Number.isInteger(row.idx)) return undefined
+    const parsed = decodeAgyGenMetadataUsage(row.data)
+    if (!parsed) return undefined
+    if (parsed.inputTokens + parsed.cachedReadTokens <= 0) return undefined
+    return { idx: row.idx, usage: parsed }
+  } catch {
+    return undefined
+  } finally {
+    try {
+      db.close()
+    } catch {}
+  }
+}
+
+/**
+ * Reads token usage from `gen_metadata` rows written after `baselineMaxIdx`
+ * (`WHERE idx > baselineMaxIdx`) using latest-step input/cacheRead and
+ * cumulative output/thought semantics.
  *
  * Returns `undefined` on any read/decode failure or when no new steps with
  * usage data were recorded (caller records 0 usage).

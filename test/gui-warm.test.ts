@@ -108,6 +108,7 @@ function state(sessionID: string, overrides: Partial<AcpSessionState> = {}): Acp
     connected: false, busy: false, modelCount: 9, relayedToolCount: 0, lastError: null,
     cooldownUntil: null, sandboxEnabled: true, extraDirs: [], mcpPassthroughMode: "manual",
     agyMcpCount: 0, passthroughMcpServers: [], availableMcpServers: [], planTier: null,
+    contextUsage: null,
     ...overrides,
   }
 }
@@ -127,19 +128,23 @@ function mountGui(handlers: {
   warmSession?: (sessionID: string) => Promise<AcpSessionState>
   resetSession?: (sessionID: string) => Promise<AcpSessionState>
   reloadModels?: () => Promise<{ modelCount: number }>
+  enableEvents?: boolean
 } = {}) {
   const clock = makeClock()
   const { default: gui } = loadGui(clock)
   return solid.createRoot((dispose: () => void) => {
     const [session, setSession] = solid.createSignal({ id: "a", directory: "/work/a" })
     const [model, setModel] = solid.createSignal({ providerID: OTHER, modelID: "model" })
-    const screen = { composer: { model } }
+    const [delivery, setDelivery] = solid.createSignal<string | undefined>("send")
+    const screen = { composer: { model, delivery } }
     const controller = new AbortController()
     const commands = new Map<string, { run(): Promise<void> }>()
     const toasts: Array<{ variant: string; description?: string }> = []
     const calls: Array<{ method: string; sessionID?: string; directory?: string }> = []
+    const eventListeners = new Set<(evt: { readonly data?: AcpSessionState }) => void>()
     let pill!: guiSDK.ComposerPill
     let label: string | undefined
+    let tone: guiSDK.ComposerPillTone | undefined
     let renders = 0
 
     const record = <T>(method: string, respond: (sessionID: string) => Promise<T>) =>
@@ -147,6 +152,29 @@ function mountGui(handlers: {
         calls.push({ method, sessionID: input.sessionID, directory: options?.location?.directory })
         return respond(input.sessionID)
       }
+    const rpcObj: Record<string, unknown> = {
+      getState: record("getState", handlers.getState ?? (async (id) => state(id))),
+      warmSession: record("warmSession", handlers.warmSession ?? (async (id) => state(id))),
+      resetSession: record("resetSession", handlers.resetSession ?? (async (id) => state(id))),
+      reloadModels: record("reloadModels", handlers.reloadModels ?? (async () => ({ modelCount: 9 }))),
+    }
+    if (handlers.enableEvents) {
+      rpcObj.events = {
+        on: (
+          name: string,
+          handler: (evt: { readonly data?: AcpSessionState }) => void,
+          options?: { readonly signal?: AbortSignal },
+        ) => {
+          if (name === "stateChanged") {
+            eventListeners.add(handler)
+            options?.signal?.addEventListener("abort", () => eventListeners.delete(handler), { once: true })
+          }
+          return () => {
+            eventListeners.delete(handler)
+          }
+        },
+      }
+    }
     const cleanup = gui.setup({
       add(registry: unknown, contribution: unknown) {
         if (registry === guiSDK.ComposerPill) pill = contribution as guiSDK.ComposerPill
@@ -156,12 +184,7 @@ function mountGui(handlers: {
         }
       },
       client: {
-        rpc: () => ({
-          getState: record("getState", handlers.getState ?? (async (id) => state(id))),
-          warmSession: record("warmSession", handlers.warmSession ?? (async (id) => state(id))),
-          resetSession: record("resetSession", handlers.resetSession ?? (async (id) => state(id))),
-          reloadModels: record("reloadModels", handlers.reloadModels ?? (async () => ({ modelCount: 9 }))),
-        }),
+        rpc: () => rpcObj,
       },
       screen: { current: () => screen },
       sessions: { current: session },
@@ -171,7 +194,9 @@ function mountGui(handlers: {
     solid.createEffect(() => {
       renders += 1
       const input = { get session() { return session() }, screen }
-      label = pill.show(input as guiSDK.ComposerPillProps)?.label
+      const view = pill.show(input as guiSDK.ComposerPillProps)
+      label = view?.label
+      tone = view?.tone
     })
     let open = true
     const close = () => {
@@ -183,9 +208,13 @@ function mountGui(handlers: {
     }
     cleanups.push(close)
     return {
-      clock, calls, toasts, close, setSession,
+      clock, calls, toasts, close, setSession, setDelivery,
       label: () => label,
+      tone: () => tone,
       renders: () => renders,
+      pushState: (next: AcpSessionState) => {
+        for (const fn of eventListeners) fn({ data: next })
+      },
       pick: (providerID: string, modelID = "model") => setModel({ providerID, modelID }),
       count: (method: string) => calls.filter((call) => call.method === method).length,
       run: (id: string) => commands.get(id)!.run(),
@@ -447,4 +476,89 @@ test("reset and reload retain success toasts and reload refreshes the selected d
   await elapsedTurn()
   expect(app.toasts).toMatchObject([{ variant: "success" }, { variant: "success" }])
   expect(app.calls.at(-1)).toMatchObject({ method: "getState", sessionID: "a", directory: "/work/a" })
+})
+
+test("stateChanged RPC push updates ComposerPill context usage and tone in real time without fallback polling", async () => {
+  const app = mountGui({
+    enableEvents: true,
+    getState: async (id) => state(id, { connected: true }),
+    warmSession: async (id) => state(id, { connected: true }),
+  })
+  app.pick(ACP)
+  await elapsedTurn()
+  expect(app.label()).toBe("ACP · Auto · Connected")
+  expect(app.tone()).toBe("success")
+  const initialReads = app.count("getState")
+
+  // Mid-turn live push from usage_update
+  app.pushState(state("a", {
+    connected: true,
+    busy: true,
+    contextUsage: { used: 142_000, size: 1_048_576, source: "usage_update", updatedAt: START + 500 },
+  }))
+  expect(app.label()).toBe("ACP · Auto · Running · 142k/1M (14%)")
+  expect(app.tone()).toBe("success")
+
+  // Advancing 2.5s while pushes stay fresh must NOT trigger fallback getState polling
+  await app.clock.advance(2_000)
+  app.pushState(state("a", {
+    connected: true,
+    busy: true,
+    contextUsage: { used: 800_000, size: 1_048_576, source: "usage_update", updatedAt: START + 2_500 },
+  }))
+  expect(app.label()).toBe("ACP · Auto · Running · 800k/1M (76%)")
+  expect(app.tone()).toBe("warning")
+  await app.clock.advance(2_000)
+  expect(app.count("getState")).toBe(initialReads)
+
+  // Critical threshold (>= 90%) shifts tone to danger, and idle preserves latest context readout
+  app.pushState(state("a", {
+    connected: true,
+    busy: false,
+    contextUsage: {
+      used: 960_000,
+      size: 1_048_576,
+      inputTokens: 10_000,
+      cachedReadTokens: 950_000,
+      outputTokens: 1_200,
+      source: "gen_metadata",
+      updatedAt: START + 4_500,
+    },
+  }))
+  expect(app.label()).toBe("ACP · Auto · 960k/1M (92%)")
+  expect(app.tone()).toBe("danger")
+})
+
+test("falls back to polling getState while working when RPC push events are absent, and stops when idle", async () => {
+  let pollStep = 0
+  const app = mountGui({
+    getState: async (id) => {
+      pollStep += 1
+      return state(id, {
+        connected: true,
+        busy: pollStep < 3,
+        contextUsage: pollStep >= 2
+          ? { used: pollStep * 100_000, size: 1_048_576, source: "usage_update", updatedAt: START + pollStep * 1000 }
+          : null,
+      })
+    },
+    warmSession: async (id) => state(id, { connected: true, busy: true }),
+  })
+  app.pick(ACP)
+  await elapsedTurn()
+  expect(app.label()).toBe("ACP · Auto · Running")
+  const readsAtStart = app.count("getState")
+
+  await app.clock.advance(2_500)
+  expect(app.count("getState")).toBe(readsAtStart + 1)
+  expect(app.label()).toBe("ACP · Auto · Running · 200k/1M (19%)")
+
+  await app.clock.advance(2_500)
+  expect(app.count("getState")).toBe(readsAtStart + 2)
+  expect(app.label()).toBe("ACP · Auto · 300k/1M (29%)")
+
+  // Once idle (busy: false, delivery: "send"), no further fallback polls fire
+  const readsWhenIdle = app.count("getState")
+  await app.clock.advance(10_000)
+  expect(app.count("getState")).toBe(readsWhenIdle)
 })
