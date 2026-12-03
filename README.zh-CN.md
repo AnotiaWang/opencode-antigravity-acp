@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.22-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.23-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**

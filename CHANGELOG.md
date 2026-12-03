@@ -5,6 +5,46 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.4 - 2026-12-03
+
+### 更新内容
+
+- **适配 `agy 1.5.23` 原生 ACP `session/fork`**：
+  - `AcpProcess` 新增 `supportsSessionFork()`（兼容 `sessionCapabilities.fork` 与 `session_capabilities.fork`）和 `forkSession()`，支持 `_meta.antigravity.systemPrompt.append` 与 tier 提取；
+  - 插件订阅 OpenCode `session.forked` 事件并结合 `session.get` / `session.context` 与 `forkCheckpoint` 校验（同时兼容 OpenCode 展开态与 provider 嵌套态 `message.native`）：确认尾部完整分叉且父轨迹未推进时，通过原生 `session/fork` 直接继承父会话轨迹、工具历史与 prompt cache，并为子会话分配独立 `acpSessionId`、独立 lease 与自身 mode；历史中间分叉、父会话已 park、证据不足或 RPC 失败时自动回退至 `session/new` + 纯文本 handoff。
+- **适配 `agy 1.5.23` `-32002`（Session Not Found）规范并自动自愈**：
+  - 新增 `isAcpSessionNotFound()` 识别 JSON-RPC `-32002`，在 `setModel` / `setConfigOption` / `setMode` / `prompt` 命中时立即清理失效会话映射与 lease 并跳过坏 ID 的 `session/resume`；
+  - 模型设置与首条尚无输出/工具活动的 `prompt` 共享每轮一次恢复额度，同轮自动重建会话并带纯文本 handoff 续跑；额度耗尽后由 `isNonRetryableAcpError` 阻止 OpenCode 外层无效重试。
+- **后台工具等待期流式文本落盘优化**：
+  - 当存在运行中的原生后台工具（如长耗时 `run_command` / 子代理）且文本流空闲满 `4s` 时，自动发送 `text-end` 落盘，避免阶段性进度汇报的末尾段落被缓冲压住及 UI 持续误报「正在撰写回复」，且完全不干预无后台工具时的常规流式输出；
+  - 原生后台工具收到终态 `tool_call_update` 时若存在未闭合文本块，先发送 `text-end` 再发送 `tool-result`，避免唤醒后的新回复与旧播报粘连。
+- **权限审批与兜底模型目录同步**：
+  - `selectAcpAllowOption` 显式优先选择 `allow_once`、其次 `allow_always`、最后兼容无 `kind` 旧格式，契合 `agy 1.5.23` 收紧 Ask 规则持久化语义；
+  - 同步 `FALLBACK_MODELS` 为 8 个模型族 / 20 个目标（含 `gemini-4-carbon` 与三个 Orchestrator），`thoughtOrder` 兜底补齐 `max`（仅服务端实际返回时暴露）。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（444 项 / 31 文件）、`vite build` 全部通过；并已基于实机 `agy 1.5.23` 完成跨进程原生 `session/fork` 记忆继承与 `-32002` 自动自愈端到端验证。
+
+---
+
+### What's Changed
+
+- **Native ACP `session/fork` Support (`agy 1.5.23`)**:
+  - Adds `supportsSessionFork()` (supporting both `sessionCapabilities.fork` and `session_capabilities.fork`) and `forkSession()` to `AcpProcess` with `_meta.antigravity.systemPrompt.append` and tier extraction;
+  - Subscribes to OpenCode `session.forked` and verifies parent/child `session.context`, fork boundary, and `forkCheckpoint` (handling both OpenCode's unwrapped `message.native` and provider-scoped shapes): clean tip forks inherit the full native Antigravity trajectory and prompt cache with an isolated child `acpSessionId`, lease, and mode, while mid-history forks, parked parents, unverifiable states, or RPC failures fall back cleanly to `session/new` + plain-text handoff.
+- **ACP `-32002` (Session Not Found) Detection & Auto-Recovery (`agy 1.5.23`)**:
+  - Recognizes JSON-RPC `-32002` via `isAcpSessionNotFound()` across `setModel`, `setConfigOption`, `setMode`, and `prompt`, clearing stale session mappings/leases and skipping resume on lost IDs;
+  - Shares a single per-turn recovery budget between model configuration and initial zero-activity prompts to recreate the ACP session with a plain-text handoff seamlessly in the same turn, while marking exhausted `-32002` errors non-retryable for OpenCode's outer retry loop.
+- **Background-Wait Streaming Text Flush**:
+  - Automatically emits `text-end` after `4s` of text-stream idleness while native background tools remain `in_progress`, flushing trailing progress paragraphs to storage and clearing false "writing reply" status indicators without ever splitting normal streaming turns when no background tool is active;
+  - Closes any open interim text block before emitting terminal `tool-result` updates so post-wakeup replies stay cleanly separated.
+- **Permission Selection & Fallback Model Catalog Sync**:
+  - Updates `selectAcpAllowOption` to strictly prefer `allow_once` before `allow_always` (then legacy untyped allow options), matching `agy 1.5.23` tightened Ask-rule persistence;
+  - Syncs `FALLBACK_MODELS` to the current 8 model families / 20 targets (including `gemini-4-carbon` and all three Orchestrator variants) and appends `max` to the default `thoughtOrder` ordering.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (444 tests / 31 files), and `vite build` all pass, alongside live `agy 1.5.23` end-to-end verification of cross-process native `session/fork` and `-32002` auto-recovery.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.3...v0.5.4
+
 ## v0.5.3 - 2026-12-03
 
 ### 更新内容
