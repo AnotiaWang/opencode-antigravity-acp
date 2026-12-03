@@ -5,6 +5,38 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.3 - 2026-12-03
+
+### 更新内容
+
+- **修正多步原生工具回合的上下文统计语义（对齐 `ClaudeAISDK`）**：
+  - `readAgyUsageDeltaWithCursor` 改为以区间内**最后一轮** `gen_metadata` 的 `inputTokens` / `cachedReadTokens` 作为上下文窗口占用，`outputTokens` / `thoughtTokens` 继续按步累加；
+  - `resolveTurnUsage` 在正常 `end_turn` 时也优先读取 SQLite `gen_metadata` 增量，根治多步原生工具循环因累计输入/缓存读取动辄突破百万甚至千万 token 而把 OpenCode 上下文条打爆、误触发外层自动压缩的问题；
+  - `mergePromptUsage`（404 自动续跑）同步采用最新一轮上下文输入 + 累计输出语义；SQLite 不可用时，多步原生工具回合的回退 `rpcUsage` 会按本轮观察到的 `usage_update.used` 按比例收敛输入占用。
+- **运行中实时上报与展示上下文占用**：
+  - `AcpSessionState` 新增 `contextUsage` 字段，`AcpRpc` 新增 `events.stateChanged` 服务端推送通道并在插件入口自动接入 `onStateChanged`；
+  - `SessionBridgeManager` 实时接收 `agy acp` 推来的 `usage_update`（缺省窗口上限时回退模型限制；未收到 `usage_update` 时在原生工具调用期按 ≥4s 节流兜底读取最新 `gen_metadata`），并在回合中转/结束时刷新明细、在重置或新建会话时清空；
+  - Desktop GUI 的 `ComposerPill` 订阅 `stateChanged` 实时渲染上下文占用（如 `ACP · Auto · Running · 142k/1M (14%)`），≥75% 切换 `warning`、≥90% 切换 `danger`；弹窗新增 `Context window` 进度条与缓存/未缓存/输出明细；若宿主未转发 RPC 推送，仅在运行期间按 2.5s 兜底轮询、空闲即停。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（415 项 / 31 文件）、`vite build` 全部通过。Desktop GUI 弹窗联动与实时推送以自动化与构建验证为主，未做实机桌面 UI 验收。
+
+---
+
+### What's Changed
+
+- **Fix Multi-Step Context Accounting Semantics (Matching `ClaudeAISDK`)**:
+  - `readAgyUsageDeltaWithCursor` now reports `inputTokens` / `cachedReadTokens` from the **latest** `gen_metadata` call in each slice (actual context-window occupancy) while continuing to sum `outputTokens` / `thoughtTokens` across steps;
+  - `resolveTurnUsage` now prefers SQLite `gen_metadata` on normal `end_turn` as well, preventing multi-step native tool loops from summing N rounds of cached reads into a single OpenCode message (which previously inflated context past 100% and triggered spurious outer auto-compaction);
+  - `mergePromptUsage` (404 auto-continuation) adopts the same latest-input + cumulative-output semantics; when SQLite is unavailable on a multi-step turn, fallback RPC input tokens are proportionally capped to observed `usage_update.used` while preserving exact output/reasoning totals.
+- **Real-Time Mid-Turn Context Occupancy Push & UI**:
+  - Adds `contextUsage` to `AcpSessionState` and `events.stateChanged` to `AcpRpc`, wired to `SessionBridgeManager`'s `onStateChanged` in `src/index.ts`;
+  - Captures live `usage_update` notifications from `agy acp` (falling back to model context limits when `size` is omitted, and to a throttled ≥4s latest `gen_metadata` peek when `usage_update` is absent), updates cached/uncached/output breakdown on step & turn completion, and clears stale occupancy on reset or fresh sessions;
+  - Subscribes to `stateChanged` in `src/gui.tsx` for zero-polling real-time updates in `ComposerPill` (e.g. `ACP · Auto · Running · 142k/1M (14%)`, shifting to `warning` at ≥75% and `danger` at ≥90%) and adds a `Context window` progress bar + breakdown card in the popover, with a busy-only 2.5s polling fallback when a host does not forward RPC events.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (415 tests / 31 files), and `vite build` all pass. Desktop GUI popover rendering and live push are covered by automated unit/bundle tests and build checks rather than manual on-device verification.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.2...v0.5.3
+
 ## v0.5.2 - 2026-12-03
 
 ### 更新内容
