@@ -14,6 +14,7 @@ import {
   type ResolvedPluginConfig,
 } from "./config.js"
 import {
+  ACP_NOTICE_METADATA_SOURCE,
   ACP_PROVIDER_ID,
   buildLocalCompactionSummary,
   isNonRetryableAcpError,
@@ -24,12 +25,7 @@ import { AcpRpc, type AcpMcpPassthroughMode, type AcpMode } from "./rpc.js"
 import { AgyQuotaService, formatQuotaMarkdown, formatQuotaSummary } from "./quota.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 
-/**
- * Metadata `source` tag attached to synthetic notice messages emitted by
- * `/agy-*` slash commands so `ctx.session.hook("context")` can strip them
- * before they reach any LLM prompt.
- */
-export const ACP_NOTICE_METADATA_SOURCE = "antigravity-acp-notice"
+export { ACP_NOTICE_METADATA_SOURCE }
 
 let testModelDiscovererOverride:
   | ((cwd: string) => Promise<readonly AcpDiscoveredModel[]>)
@@ -337,6 +333,7 @@ export default Plugin.define({
               input.tools = allowed
             }
           } else {
+            bridge.clearCompletedAcpTurn(input.sessionID)
             sanitizeForNonAcpModel(input.messages as any[])
           }
         }),
@@ -419,7 +416,7 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Ensure forked sessions start a fresh ACP thread with a clean plain-text handoff.
+      // The hook knows the child ID; the event and session info also carry the boundary.
       yield* ctx.session.hook("fork", (input) =>
         Effect.sync(() => {
           bridge.handleSessionFork(String(input.sessionID))
@@ -828,6 +825,10 @@ export default Plugin.define({
           }
           return Effect.void
         }
+        if (evt.type === "session.forked") {
+          bridge.handleSessionFork(sid, evt.data.parentID, evt.data.boundary)
+          return Effect.void
+        }
         if (evt.type === "session.revert.committed") {
           return Effect.promise(() => bridge.handleSessionRevert(sid))
         }
@@ -903,6 +904,7 @@ export default Plugin.define({
               "session.archived",
               "session.moved",
               "session.revert.committed",
+              "session.forked",
               "session.inbox.enqueued",
               "session.inbox.delivery.changed",
               "session.instructions.updated",

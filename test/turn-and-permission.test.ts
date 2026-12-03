@@ -1,7 +1,7 @@
 import { expect, spyOn, test } from "bun:test"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Effect } from "effect"
-import type { AcpProcess, AcpProcessOptions, AcpPromptResult, AcpSessionUpdate } from "../src/acp-client.js"
+import type { AcpPermissionOption, AcpProcess, AcpProcessOptions, AcpPromptResult, AcpSessionUpdate } from "../src/acp-client.js"
 import { resolvePluginConfig } from "../src/config.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
@@ -29,6 +29,7 @@ async function startTurn(options: {
   readonly mode?: "auto" | "turbo"
   readonly pure?: boolean
   readonly permissionAssert?: () => Effect.Effect<void, unknown>
+  readonly backgroundTextIdleFlushMs?: number
 } = {}) {
   const cwd = process.cwd()
   const sessionID = `turn-permission-${crypto.randomUUID()}`
@@ -78,6 +79,9 @@ async function startTurn(options: {
     discoverAgyMcps: () => [],
     readPreamble: () => undefined,
     readUsageDbBaseline: () => undefined,
+    ...(options.backgroundTextIdleFlushMs !== undefined
+      ? { backgroundTextIdleFlushMs: options.backgroundTextIdleFlushMs }
+      : {}),
   })
   async function cleanup() {
     cancelGate.resolve()
@@ -103,9 +107,9 @@ async function startTurn(options: {
       bridge, sessionID, session, turn: session.activeTurn!, proc, storage, approvals,
       stream, model, headers, user, prompt, cancelEntered, cancelGate, cleanup,
       emit: (update: AcpSessionUpdate) => callbacks.onUpdate!(acpSessionID, update),
-      permission: (name: string) => callbacks.onPermissionRequest!({
+      permission: (name: string, options?: readonly AcpPermissionOption[]) => callbacks.onPermissionRequest!({
         sessionId: acpSessionID, toolCall: { name },
-        options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }],
+        options: options ?? [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }],
       }),
       elicit: (toolCallId?: string) => callbacks.onElicitation!({
         sessionId: acpSessionID, toolCallId, mode: "form", message: "Pick a color",
@@ -129,6 +133,22 @@ async function startTurn(options: {
     throw error
   }
 }
+
+test("Ask and auto approvals prefer allow_once regardless of wire order", async () => {
+  const once = { kind: "allow_once", optionId: "once" }
+  const always = { kind: "allow_always", optionId: "always" }
+  const reject = { kind: "reject_once", optionId: "reject" }
+  for (const mode of ["ask", "auto"] as const) {
+    const turn = await startTurn(mode === "ask" ? {} : { mode })
+    try {
+      expect(await turn.permission("local-tool", [always, reject, once])).toEqual({ outcome: "selected", optionId: "once" })
+      expect(await turn.permission("local-tool", [reject, always])).toEqual({ outcome: "selected", optionId: "always" })
+      expect(await turn.permission("local-tool", [reject])).toEqual({ outcome: "cancelled" })
+    } finally {
+      await turn.cleanup()
+    }
+  }
+})
 
 test("ask mode approves native oc_* tools through OpenCode and emits only their ACP tool cards", async () => {
   const run = await startTurn()
@@ -349,6 +369,134 @@ test("a late global error cannot remove the replacement proc's stored session or
     expect(run.session.proc).toBe(replacement)
     expect(run.storage.get(sessionKey)).toBe("replacement-acp")
     expect(run.storage.get(preambleKey)).toBe("replacement-acp")
+  } finally {
+    await run.cleanup()
+  }
+})
+
+test("closes open text block after idle while a native background tool is still running", async () => {
+  const run = await startTurn({ mode: "auto", backgroundTextIdleFlushMs: 25 })
+  const reader = run.stream.getReader()
+  const received: LanguageModelV3StreamPart[] = []
+  const pump = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      received.push(value)
+    }
+  })()
+  try {
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "bg_cmd_1",
+      name: "run_command",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { CommandLine: "pnpm test:e2e" },
+    })
+    run.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Build passed.\n\nRunning E2E in background." },
+    })
+
+    await Bun.sleep(60)
+    expect(received.some((part) => part.type === "text-end")).toBe(true)
+    const firstTextStart = received.find((part) => part.type === "text-start")
+    const firstTextEnd = received.find((part) => part.type === "text-end")
+    expect(firstTextStart?.type === "text-start" && firstTextEnd?.type === "text-end" && firstTextStart.id === firstTextEnd.id).toBe(true)
+
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "bg_cmd_1",
+      status: "completed",
+      rawOutput: { output: "all passed" },
+    })
+    run.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "E2E finished." },
+    })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await pump
+
+    const textStarts = received.filter((part) => part.type === "text-start")
+    const textEnds = received.filter((part) => part.type === "text-end")
+    expect(textStarts).toHaveLength(2)
+    expect(textEnds).toHaveLength(2)
+    expect(textStarts[0].type === "text-start" && textStarts[1].type === "text-start" && textStarts[0].id !== textStarts[1].id).toBe(true)
+  } finally {
+    await run.cleanup()
+    await pump
+  }
+})
+
+test("does not split normal text streaming when no native background tool is running", async () => {
+  const run = await startTurn({ mode: "auto", backgroundTextIdleFlushMs: 25 })
+  const reader = run.stream.getReader()
+  const received: LanguageModelV3StreamPart[] = []
+  const pump = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      received.push(value)
+    }
+  })()
+  try {
+    run.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Part one " },
+    })
+    await Bun.sleep(60)
+    expect(received.some((part) => part.type === "text-end")).toBe(false)
+
+    run.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "part two." },
+    })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await pump
+
+    expect(received.filter((part) => part.type === "text-start")).toHaveLength(1)
+    expect(received.filter((part) => part.type === "text-end")).toHaveLength(1)
+  } finally {
+    await run.cleanup()
+    await pump
+  }
+})
+
+test("closes open interim text block before emitting tool-result when a background tool completes", async () => {
+  const run = await startTurn({ mode: "auto", backgroundTextIdleFlushMs: 10_000 })
+  try {
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "bg_cmd_2",
+      name: "run_command",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { CommandLine: "pnpm test" },
+    })
+    run.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Running tests..." },
+    })
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "bg_cmd_2",
+      status: "completed",
+      rawOutput: { output: "ok" },
+    })
+    run.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Done." },
+    })
+    run.prompt.resolve({ stopReason: "end_turn" })
+
+    const parts = await readParts(run.stream)
+    const firstTextEndIdx = parts.findIndex((part) => part.type === "text-end")
+    const toolResultIdx = parts.findIndex((part) => part.type === "tool-result")
+    const secondTextStartIdx = parts.findIndex((part, idx) => idx > toolResultIdx && part.type === "text-start")
+    expect(firstTextEndIdx).toBeGreaterThan(-1)
+    expect(toolResultIdx).toBeGreaterThan(firstTextEndIdx)
+    expect(secondTextStartIdx).toBeGreaterThan(toolResultIdx)
   } finally {
     await run.cleanup()
   }

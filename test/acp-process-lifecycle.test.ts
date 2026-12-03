@@ -12,7 +12,25 @@ const readline = require("node:readline")
 
 fs.writeFileSync("agy.pid", String(process.pid))
 const scenario = process.env.FAKE_AGY_LIFECYCLE_SCENARIO
-if (scenario === "invalid-frames") {
+if (scenario.startsWith("fork-")) {
+  const lines = readline.createInterface({ input: process.stdin })
+  lines.on("line", (line) => {
+    const { id, method, params } = JSON.parse(line)
+    const wireName = scenario === "fork-snake" ? "session_capabilities" : "sessionCapabilities"
+    let response
+    if (method === "initialize") {
+      response = { result: { agentCapabilities: {
+        [wireName]: { fork: scenario === "fork-invalid" ? false : {} },
+        ...(scenario === "fork-camel" ? { _meta: { antigravity: { systemPrompt: { append: true } } } } : {}),
+      } } }
+    } else if (method === "session/fork" && params.sessionId === "parent") {
+      response = { result: { sessionId: "child", _meta: { antigravity: { tier: { name: "Ultra" } } }, params } }
+    } else {
+      response = { error: { code: -32002, message: "Session not found" } }
+    }
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...response }) + "\n")
+  })
+} else if (scenario === "invalid-frames") {
   const lines = readline.createInterface({ input: process.stdin })
   let first = true
   lines.on("line", (line) => {
@@ -40,7 +58,7 @@ if (scenario === "invalid-frames") {
 const nodeHost = String.raw`
 import assert from "node:assert/strict"
 import path from "node:path"
-import { AcpProcess } from "./acp-client.mjs"
+import { AcpProcess, isAcpSessionNotFound } from "./acp-client.mjs"
 
 const scenario = process.env.FAKE_AGY_LIFECYCLE_SCENARIO
 let reportReady, reportExit
@@ -55,7 +73,21 @@ const proc = new AcpProcess({
 
 const assertGone = (pid) => assert.throws(() => process.kill(pid, 0), { code: "ESRCH" })
 try {
-  if (scenario === "invalid-frames") {
+  if (scenario.startsWith("fork-")) {
+    assert.equal(proc.supportsSessionFork(), false)
+    await proc.initialize()
+    assert.equal(proc.supportsSessionFork(), scenario !== "fork-invalid")
+    const { sessionId, params } = await proc.forkSession({
+      sessionId: "parent", cwd: "child-dir", mcpServers: [], systemPromptAppend: " open code ",
+    })
+    assert.equal(sessionId, "child")
+    assert.equal(proc.planTier, "Ultra")
+    assert.deepEqual(params, {
+      sessionId: "parent", cwd: "child-dir", mcpServers: [],
+      ...(scenario === "fork-camel" ? { _meta: { antigravity: { systemPrompt: { append: "open code" } } } } : {}),
+    })
+    await assert.rejects(proc.forkSession({ sessionId: "unknown", cwd: "child-dir" }), isAcpSessionNotFound)
+  } else if (scenario === "invalid-frames") {
     assert.equal(await proc.request("first", {}, 1_000), "first")
     assert.equal(await proc.request("second", {}, 1_000), "second")
   } else {
@@ -131,6 +163,12 @@ async function runNodeScenario(scenario: string): Promise<void> {
 test.skipIf(process.platform === "win32")("ignores invalid ACP frames and routes later responses", async () => {
   await runNodeScenario("invalid-frames")
 })
+
+for (const scenario of ["fork-camel", "fork-snake", "fork-invalid"]) {
+  test.skipIf(process.platform === "win32")(`decodes ACP fork capabilities and wire responses (${scenario})`, async () => {
+    await runNodeScenario(scenario)
+  })
+}
 
 test.skipIf(process.platform === "win32")("dispose reaps a live child after stdin emits EPIPE", async () => {
   await runNodeScenario("epipe-dispose")

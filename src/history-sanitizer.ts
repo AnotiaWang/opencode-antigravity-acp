@@ -2,10 +2,12 @@ import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
-import type { AcpContentBlock } from "./acp-client.js"
+import { isAcpSessionNotFound, type AcpContentBlock } from "./acp-client.js"
 import type { McpToolResultContentBlock } from "./mcp-relay.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
+/** Metadata source for synthetic /agy-* notices stripped from model history. */
+export const ACP_NOTICE_METADATA_SOURCE = "antigravity-acp-notice"
 
 /**
  * Exact text markers OpenCode's AI SDK adapter emits when lifting `image/*` or
@@ -784,7 +786,7 @@ export function buildThinAcpPromptBlocks(
 export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
   for (const msg of prompt) {
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
-    if (msg.content.length === 0) continue
+    if (msg.content.length === 0 || isLocalStatusMessage(msg)) continue
     if (!hasAcpMarker(msg)) return true
   }
   return false
@@ -875,7 +877,7 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
+  options?: { readonly maxChars?: number; readonly activeUserCount?: number },
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -883,7 +885,10 @@ export function buildTextOnlyHandoffPromptBlocks(
     return [{ type: "text", text: "Continue." }]
   }
   const range = findTrailingUserMessageRange(nonSystem)
-  const priorMsgs = range && range.startIdx > 0 ? nonSystem.slice(0, range.startIdx) : []
+  const activeStart = range && options?.activeUserCount
+    ? Math.max(range.startIdx, range.endIdx - options.activeUserCount + 1)
+    : range?.startIdx
+  const priorMsgs = activeStart === undefined ? [] : nonSystem.slice(0, activeStart)
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
@@ -927,8 +932,8 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  if (range) {
-    for (let i = range.startIdx; i <= range.endIdx; i++) {
+  if (range && activeStart !== undefined) {
+    for (let i = activeStart; i <= range.endIdx; i++) {
       appendUserMessageBlocks(nonSystem[i], blocks)
     }
   }
@@ -1323,6 +1328,7 @@ export function buildLocalCompactionSummary(
  */
 export function isNonRetryableAcpError(error: unknown): boolean {
   if (!error) return false
+  if (isAcpSessionNotFound(error)) return true
   const parts: string[] = []
   if (typeof error === "string") {
     parts.push(error)
@@ -1350,9 +1356,9 @@ export function isNonRetryableAcpError(error: unknown): boolean {
   if (!combined) return false
   return (
     API_ERROR_ABORT_PATTERN.test(combined) ||
+    /\(ACP code -32002\)/.test(combined) ||
     /AgyNotFoundError|PluginDisposedError|not found.*agy|ENOENT|quota|rate.?limit|\b429\b|\b403\b|unauthorized|unauthenticated/i.test(
       combined,
     )
   )
 }
-

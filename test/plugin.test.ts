@@ -648,8 +648,17 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
-  test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
-    expect(FALLBACK_MODELS).toHaveLength(9)
+  test("FALLBACK_MODELS has the 8 agy 1.5.23 families and 20 targets", () => {
+    expect(FALLBACK_MODELS.map((model) => model.id)).toEqual([
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-4-hydrogen",
+      "gemini-pro-orchestrator-neon",
+      "gemini-pro-orchestrator",
+      "gemini-pro-orchestrator-argon",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+    ])
     const families = new Set<string>()
     let totalTargets = 0
     for (const m of FALLBACK_MODELS) {
@@ -659,13 +668,24 @@ describe("Model catalog & family visibility", () => {
       families.add(m.family!)
       totalTargets += m.variants.length > 0 ? m.variants.length : 1
     }
-    expect(totalTargets).toBe(23)
+    expect(totalTargets).toBe(20)
     expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")?.name).toBe(
       "Orchestrator (Neon)",
     )
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-g1-pro")?.name).toBe(
+    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-argon")?.name).toBe(
       "Orchestrator (Argon)",
     )
+  })
+
+  test("orders max last when thought options are missing and only exposes advertised variants", () => {
+    const catalog = buildModelCatalog({
+      configOptions: [{ id: "model", options: [{ value: "base" }, { value: "other" }] }],
+      models: { availableModels: ["base-max", "base-low", "base-xhigh", "other-high"].map((modelId) => ({ modelId })) },
+    })
+    expect(catalog.map((model) => model.variants.map((variant) => variant.id))).toEqual([
+      ["low", "xhigh", "max"],
+      ["high"],
+    ])
   })
 
   test("buildModelCatalog strips (ACP), discovers extra suffixes and standalone models", () => {

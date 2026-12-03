@@ -71,6 +71,7 @@ export interface AcpAgentCapabilities {
   readonly loadSession?: boolean
   readonly promptCapabilities?: Readonly<Record<string, unknown>>
   readonly sessionCapabilities?: Readonly<Record<string, unknown>>
+  readonly session_capabilities?: Readonly<Record<string, unknown>>
   readonly auth?: Readonly<Record<string, unknown>>
   readonly _meta?: Readonly<Record<string, unknown>>
   readonly [key: string]: unknown
@@ -110,6 +111,16 @@ export interface AcpPermissionOption {
   readonly kind?: string
 }
 
+export function selectAcpAllowOption(options: readonly AcpPermissionOption[]): AcpPermissionOption | undefined {
+  return options.find((option) => option.kind === "allow_once") ??
+    options.find((option) => option.kind === "allow_always") ??
+    options.find((option) => !option.kind && /allow|approve/i.test(option.optionId))
+}
+
+export function isAcpSessionNotFound(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "acpCode" in error && error.acpCode === -32002
+}
+
 export interface AcpPermissionRequestParams {
   readonly sessionId?: string
   readonly toolCall?: {
@@ -145,6 +156,12 @@ export type AcpPermissionOutcome =
 export type AcpContentBlock =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+
+interface AcpSessionLaunch {
+  readonly cwd: string
+  readonly mcpServers?: readonly AcpMcpServer[]
+  readonly systemPromptAppend?: string
+}
 
 export interface AcpSessionUpdate {
   readonly sessionUpdate: string
@@ -198,14 +215,14 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     ],
   },
   {
-    id: "gemini-4-argon",
-    name: "Gemini 4 Argon",
-    family: "gemini-4-argon",
-    defaultAcpModelId: "gemini-4-argon-medium",
+    id: "gemini-4-carbon",
+    name: "Gemini 4 Carbon",
+    family: "gemini-4-carbon",
+    defaultAcpModelId: "gemini-4-carbon-medium",
     variants: [
-      { id: "low", acpModelId: "gemini-4-argon-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-4-argon-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-4-argon-high", thoughtLevel: "high" },
+      { id: "low", acpModelId: "gemini-4-carbon-low", thoughtLevel: "low" },
+      { id: "medium", acpModelId: "gemini-4-carbon-medium", thoughtLevel: "medium" },
+      { id: "high", acpModelId: "gemini-4-carbon-high", thoughtLevel: "high" },
     ],
   },
   {
@@ -228,22 +245,18 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     variants: [],
   },
   {
-    id: "gemini-pro-orchestrator-g1-pro",
-    name: "Orchestrator (Argon)",
-    family: "gemini-pro-orchestrator-g1-pro",
-    defaultAcpModelId: "gemini-pro-orchestrator-g1-pro",
+    id: "gemini-pro-orchestrator",
+    name: "Orchestrator",
+    family: "gemini-pro-orchestrator",
+    defaultAcpModelId: "gemini-pro-orchestrator",
     variants: [],
   },
   {
-    id: "gemini-3.8-flash",
-    name: "Gemini 3.8 Flash",
-    family: "gemini-3.8-flash",
-    defaultAcpModelId: "gemini-3.8-flash-medium",
-    variants: [
-      { id: "low", acpModelId: "gemini-3.8-flash-low", thoughtLevel: "low" },
-      { id: "medium", acpModelId: "gemini-3.8-flash-medium", thoughtLevel: "medium" },
-      { id: "high", acpModelId: "gemini-3.8-flash-high", thoughtLevel: "high" },
-    ],
+    id: "gemini-pro-orchestrator-argon",
+    name: "Orchestrator (Argon)",
+    family: "gemini-pro-orchestrator-argon",
+    defaultAcpModelId: "gemini-pro-orchestrator-argon",
+    variants: [],
   },
   {
     id: "claude-opus-5-5",
@@ -267,13 +280,6 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
       { id: "high", acpModelId: "claude-sonnet-5-5-high", thoughtLevel: "high" },
     ],
   },
-  {
-    id: "gpt-oss-120b-medium",
-    name: "GPT-OSS 120B (Medium)",
-    family: "gpt-oss-120b-medium",
-    defaultAcpModelId: "gpt-oss-120b-medium",
-    variants: [],
-  },
 ]
 
 function cleanDisplayName(raw: string | undefined, fallback: string): string {
@@ -288,7 +294,7 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
   const thoughtOpt = configOptions.find((c) => c?.id === "thought_level")
   const thoughtOrder: string[] = Array.isArray(thoughtOpt?.options)
     ? thoughtOpt.options.map((o: any) => String(o.value))
-    : ["low", "medium", "high", "xhigh"]
+    : ["low", "medium", "high", "xhigh", "max"]
 
   const baseList: Array<{ value: string; name: string }> = Array.isArray(modelOpt?.options)
     ? modelOpt.options.map((o: any) => ({ value: String(o.value), name: String(o.name ?? o.value) }))
@@ -711,6 +717,12 @@ export class AcpProcess {
     return supportsAcpSystemPromptAppend(this._agentCapabilities)
   }
 
+  supportsSessionFork(): boolean {
+    const capabilities = this._agentCapabilities
+    return [capabilities?.sessionCapabilities?.fork, capabilities?.session_capabilities?.fork]
+      .some((fork) => fork !== null && typeof fork === "object" && !Array.isArray(fork))
+  }
+
   private capturePlanTier(response: unknown): void {
     const tier = extractAcpPlanTier(response)
     if (tier) this._planTier = tier
@@ -888,14 +900,8 @@ export class AcpProcess {
   }
 
   private async fallbackAutoSelect(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
-    const opts = params?.options ?? []
-    const allow = opts.find((o) => {
-      const kind = (o.kind ?? "").toLowerCase()
-      const optionId = (o.optionId ?? "").toLowerCase()
-      return kind.includes("allow") || optionId.includes("allow") || optionId.includes("approve")
-    })
+    const allow = selectAcpAllowOption(params?.options ?? [])
     if (allow) return { outcome: "selected", optionId: allow.optionId }
-    if (opts[0]) return { outcome: "selected", optionId: opts[0].optionId }
     return { outcome: "cancelled" }
   }
 
@@ -1011,56 +1017,36 @@ export class AcpProcess {
     return res
   }
 
-  newSession(params: {
-    readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServer[]
-    readonly systemPromptAppend?: string
-  }): Promise<any> {
-    const payload: any = {
+  private launchSession(
+    method: "session/new" | "session/resume" | "session/fork",
+    params: AcpSessionLaunch & { readonly sessionId?: string },
+    timeoutMs: number,
+  ): Promise<any> {
+    const append = params.systemPromptAppend?.trim()
+    const payload = {
+      ...(params.sessionId === undefined ? {} : { sessionId: params.sessionId }),
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
+      ...(append && this.supportsSystemPromptAppend()
+        ? { _meta: { antigravity: { systemPrompt: { append } } } }
+        : {}),
     }
-    const append = params.systemPromptAppend?.trim()
-    if (append && this.supportsSystemPromptAppend()) {
-      payload._meta = {
-        antigravity: {
-          systemPrompt: {
-            append,
-          },
-        },
-      }
-    }
-    return this.request("session/new", payload, 30_000).then((res) => {
+    return this.request(method, payload, timeoutMs).then((res) => {
       this.capturePlanTier(res)
       return res
     })
   }
 
-  resumeSession(params: {
-    readonly sessionId: string
-    readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServer[]
-    readonly systemPromptAppend?: string
-  }): Promise<any> {
-    const payload: any = {
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers ? [...params.mcpServers] : [],
-    }
-    const append = params.systemPromptAppend?.trim()
-    if (append && this.supportsSystemPromptAppend()) {
-      payload._meta = {
-        antigravity: {
-          systemPrompt: {
-            append,
-          },
-        },
-      }
-    }
-    return this.request("session/resume", payload, 20_000).then((res) => {
-      this.capturePlanTier(res)
-      return res
-    })
+  newSession(params: AcpSessionLaunch): Promise<any> {
+    return this.launchSession("session/new", params, 30_000)
+  }
+
+  resumeSession(params: AcpSessionLaunch & { readonly sessionId: string }): Promise<any> {
+    return this.launchSession("session/resume", params, 20_000)
+  }
+
+  forkSession(params: AcpSessionLaunch & { readonly sessionId: string }): Promise<any> {
+    return this.launchSession("session/fork", params, 30_000)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {

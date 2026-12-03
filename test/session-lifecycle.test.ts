@@ -3,10 +3,10 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect } from "effect"
-import type { AcpContentBlock, AcpProcess } from "../src/acp-client.js"
+import type { AcpContentBlock, AcpProcess, AcpProcessOptions, AcpPromptResult } from "../src/acp-client.js"
 import { AcpSessionLeaseManager } from "../src/acp-session-lease.js"
 import { resolvePluginConfig } from "../src/config.js"
-import { ACP_PROVIDER_ID, TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
+import { ACP_NOTICE_METADATA_SOURCE, ACP_PROVIDER_ID, isNonRetryableAcpError, TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
 const SESSION_ID = "ses-lifecycle"
@@ -28,22 +28,27 @@ const history: Prompt = [
   user("Continue"),
 ]
 
-function fakeProc(seq: number) {
+function fakeProc(seq: number, callbacks: AcpProcessOptions) {
   let nextSession = 0
   return {
     isClosed: false,
     supportsSystemPromptAppend: () => true,
+    supportsSessionFork: () => true,
     initialize: async () => {},
     authenticate: async () => {},
     newSession: mock(async () => ({ sessionId: `acp-${seq}-${++nextSession}` })),
-    resumeSession: mock(async () => {
+    resumeSession: mock(async (_input: { sessionId: string }): Promise<{ sessionId: string }> => {
       throw new Error("no session to resume")
     }),
+    forkSession: mock(async (_input: Parameters<AcpProcess["forkSession"]>[0]) => ({
+      sessionId: `acp-fork-${seq}`,
+    })),
     closeSession: mock(async (_id: string) => {}),
-    setModel: async () => {},
-    setMode: async () => {},
-    setConfigOption: async () => {},
-    prompt: mock(async (_id: string, _blocks: readonly AcpContentBlock[]) => ({ stopReason: "end_turn" })),
+    setModel: mock(async (_id: string, _model: string) => {}),
+    setMode: mock(async (_id: string, _mode: string) => {}),
+    setConfigOption: mock(async (_id: string, _option: string, _value: string) => {}),
+    prompt: mock(async (_id: string, _blocks: readonly AcpContentBlock[]): Promise<AcpPromptResult> => ({ stopReason: "end_turn" })),
+    callbacks,
     async dispose() {
       this.isClosed = true
     },
@@ -55,12 +60,17 @@ afterEach(async () => {
   for (const cleanup of fixtures.splice(0)) await cleanup()
 })
 
-function setup(beforeStorageSet?: (id: string) => Promise<void> | undefined) {
+function setup(
+  beforeStorageSet?: (id: string) => Promise<void> | undefined,
+  configureProc?: (proc: ReturnType<typeof fakeProc>, sequence: number) => void,
+) {
   const cwd = mkdtempSync(join(tmpdir(), "acp-session-lifecycle-"))
   const lease = new AcpSessionLeaseManager({ leaseDir: join(cwd, "leases"), isPidAlive: () => true })
   const procs: ReturnType<typeof fakeProc>[] = []
   const storage = new Map<string, unknown>()
   const writes: string[] = []
+  const contexts = new Map<string, readonly any[]>()
+  const forks = new Map<string, { sessionID: string; boundary: { type: "before" | "through"; messageID: string } }>()
   const listEntries = mock(async (): Promise<Array<{ key: string; value: string }>> => [])
   const ctx: any = {
     storage: {
@@ -78,7 +88,11 @@ function setup(beforeStorageSet?: (id: string) => Promise<void> | undefined) {
       }),
     },
     session: {
-      get: () => Effect.succeed({ location: { directory: cwd } }),
+      get: ({ sessionID }: { sessionID: string }) => Effect.succeed({
+        location: { directory: cwd },
+        fork: forks.get(sessionID),
+      }),
+      context: ({ sessionID }: { sessionID: string }) => Effect.succeed(contexts.get(sessionID) ?? []),
       instructions: { entry: { list: () => Effect.tryPromise(() => listEntries()) } },
     },
   }
@@ -92,8 +106,9 @@ function setup(beforeStorageSet?: (id: string) => Promise<void> | undefined) {
     readPreamble: () => undefined,
     readUsageDbBaseline: () => undefined,
     readUsageDbDelta: () => undefined,
-    createProc: () => {
-      const proc = fakeProc(procs.length)
+    createProc: (callbacks) => {
+      const proc = fakeProc(procs.length, callbacks)
+      configureProc?.(proc, procs.length)
       procs.push(proc)
       return proc as unknown as AcpProcess
     },
@@ -108,7 +123,7 @@ function setup(beforeStorageSet?: (id: string) => Promise<void> | undefined) {
   const lm = bridge.createLanguageModel("gemini-4-neon")
   const s = (bridge as any).getOrCreateSession(SESSION_ID)
   return {
-    bridge, lease, procs, storage, writes, listEntries,
+    bridge, lease, procs, storage, writes, listEntries, contexts, forks,
     ensure: (opts?: { retryOnStale: boolean }) => (bridge as any).ensureAcpSession(s, opts),
     changeTools: () => bridge.updateContextSnapshot(SESSION_ID, {
       systemText: "",
@@ -122,9 +137,12 @@ function setup(beforeStorageSet?: (id: string) => Promise<void> | undefined) {
       await ready.promise
       warmReady = undefined
     },
-    async turn(prompt: Prompt) {
-      const { stream } = await lm.doStream({ prompt, headers: { "x-opencode-session-id": SESSION_ID } })
-      for await (const _ of stream) {}
+    async turn(prompt: Prompt, sessionID = SESSION_ID, variant?: string) {
+      const { stream } = await lm.doStream({ prompt, headers: {
+        "x-opencode-session-id": sessionID,
+        ...(variant ? { "x-opencode-variant": variant } : {}),
+      } })
+      return await Array.fromAsync(stream)
     },
   }
 }
@@ -266,4 +284,298 @@ test("an API instruction delta stays pending when entry.list rejects", async () 
   await h.turn([user("Successful empty list")])
   await h.turn([user("No pending update")])
   expect(h.listEntries).toHaveBeenCalledTimes(3)
+})
+
+const CHILD_ID = "ses-fork-child"
+const CHILD_STORAGE = `antigravity-acp:session:${CHILD_ID}`
+const MISSING_SESSION = Object.assign(new Error("Session not found (ACP code -32002)"), { acpCode: -32002 })
+
+async function forkFixture(
+  h: ReturnType<typeof setup>,
+  options?: { readonly scopedNative?: boolean },
+) {
+  const parts = await h.turn([history[0]])
+  const finish = parts.find((part) => part.type === "finish")
+  if (finish?.type !== "finish") throw new Error("missing ACP finish")
+  const parentUser = { id: "msg_parent_user", type: "user", text: "Earlier request" }
+  const parentAnswer = {
+    id: "msg_parent_answer", type: "assistant", model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+    native: options?.scopedNative
+      ? finish.providerMetadata
+      : finish.providerMetadata?.[ACP_PROVIDER_ID],
+  }
+  const childUser = { id: "msg_child_user", type: "user", text: "Continue" }
+  h.contexts.set(SESSION_ID, [parentUser, parentAnswer, {
+    id: "msg_notice", type: "synthetic", metadata: { source: ACP_NOTICE_METADATA_SOURCE },
+  }])
+  h.contexts.set(CHILD_ID, [parentUser, parentAnswer, childUser])
+  h.forks.set(CHILD_ID, { sessionID: SESSION_ID, boundary: { type: "through", messageID: parentAnswer.id } })
+  return { parentUser, parentAnswer, childUser }
+}
+
+test("native fork waits for the foreground, gives the child its own mode, and sends only new input", async () => {
+  const h = setup()
+  await forkFixture(h)
+  await h.bridge.setMode(SESSION_ID, "plan")
+  await h.bridge.setMode(CHILD_ID, "default")
+  h.bridge.handleSessionFork(CHILD_ID)
+  await h.bridge.warmSession(CHILD_ID)
+  await h.turn(history, CHILD_ID)
+  const proc = h.procs.find((proc) => proc.forkSession.mock.calls.length > 0)!
+  expect(proc.forkSession.mock.calls.map(([input]) => input.sessionId)).toEqual(["acp-0-1"])
+  expect(proc.newSession).not.toHaveBeenCalled()
+  expect(proc.resumeSession).not.toHaveBeenCalled()
+  const id = h.storage.get(CHILD_STORAGE)
+  expect(id).toBe(h.bridge.getState(CHILD_ID).acpSessionId)
+  expect(id).not.toBe("acp-0-1")
+  expect(proc.setMode.mock.calls).toEqual([[id, "default"]])
+  expect(proc.prompt.mock.calls).toEqual([[id, [{ type: "text", text: "Continue" }]]])
+  expect(h.lease.heldCount).toBe(2)
+  expect(h.procs[0].closeSession).not.toHaveBeenCalled()
+  h.bridge.handleSessionFork(CHILD_ID)
+  await h.turn([user("next")], CHILD_ID)
+  expect(proc.forkSession).toHaveBeenCalledTimes(1)
+  expect(proc.prompt.mock.calls.at(-1)?.[0]).toBe(id)
+})
+
+test("native fork also accepts provider-scoped assistant native metadata", async () => {
+  const h = setup()
+  await forkFixture(h, { scopedNative: true })
+  await h.turn(history, CHILD_ID)
+  const proc = h.procs.find((proc) => proc.forkSession.mock.calls.length > 0)
+  expect(proc?.forkSession.mock.calls.map(([input]) => input.sessionId)).toEqual(["acp-0-1"])
+  expect(proc?.newSession).not.toHaveBeenCalled()
+})
+
+test.each(["before", "uncommitted", "child-diverged", "foreign-tail", "desync", "parked"] as const)(
+  "uses child text handoff when the native fork source is %s",
+  async (reason) => {
+    const h = setup()
+    const { parentUser, parentAnswer, childUser } = await forkFixture(h)
+    switch (reason) {
+      case "before":
+        h.forks.set(CHILD_ID, {
+          sessionID: SESSION_ID,
+          boundary: { type: "before", messageID: parentAnswer.id },
+        })
+        h.contexts.set(CHILD_ID, [parentUser, childUser])
+        break
+      case "uncommitted":
+        h.contexts.set(SESSION_ID, [parentUser, { ...parentAnswer, native: undefined }])
+        break
+      case "child-diverged":
+        h.contexts.set(CHILD_ID, [parentUser, { ...parentAnswer, native: undefined }, childUser])
+        break
+      case "foreign-tail":
+        h.contexts.set(SESSION_ID, [parentUser, parentAnswer, {
+          id: "msg_other", type: "assistant", model: { providerID: "other", id: "model" },
+        }])
+        break
+      case "desync":
+        h.bridge["sessions"].get(SESSION_ID)!.pendingDesyncReset = true
+        break
+      case "parked":
+        await h.bridge.parkSessionProc(SESSION_ID)
+        break
+    }
+    await h.turn(reason === "before" ? [history[0], history[2]] : history, CHILD_ID)
+    const child = h.procs[1]
+    expect(child.forkSession).not.toHaveBeenCalled()
+    const blocks = child.prompt.mock.calls[0][1]
+    const handoff = blocks[0]?.type === "text" ? blocks[0].text : ""
+    expect(handoff).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect(blocks.at(-1)).toEqual({ type: "text", text: "Continue" })
+    if (reason === "before") {
+      expect(blocks).toHaveLength(2)
+      expect(handoff).toContain("[Historical user]: Earlier request")
+      expect(JSON.stringify(blocks)).not.toContain("Earlier ACP answer")
+    }
+  },
+)
+
+test("a parent that advances during session/fork invalidates only the candidate", async () => {
+  const entered = Promise.withResolvers<void>()
+  const finishFork = Promise.withResolvers<{ sessionId: string }>()
+  const h = setup(undefined, (proc, sequence) => {
+    if (sequence !== 1) return
+    proc.forkSession.mockImplementationOnce(() => {
+      entered.resolve()
+      return finishFork.promise
+    })
+  })
+  await forkFixture(h)
+  const childTurn = h.turn(history, CHILD_ID)
+  await entered.promise
+  await h.turn([user("Parent advanced")])
+  finishFork.resolve({ sessionId: "acp-obsolete-fork" })
+  await childTurn
+  expect(h.procs[1].closeSession.mock.calls).toEqual([["acp-obsolete-fork"]])
+  expect(h.procs[0].closeSession).not.toHaveBeenCalled()
+  expect(h.lease.hasLease("acp-obsolete-fork")).toBe(false)
+  expect(h.storage.get(CHILD_STORAGE)).toBe("acp-1-1")
+})
+
+test("a committed native child resumes after restart without requiring a live parent", async () => {
+  const first = setup()
+  await forkFixture(first)
+  await first.turn(history, CHILD_ID)
+  const id = String(first.storage.get(CHILD_STORAGE))
+  await first.bridge.disposeAll()
+
+  const restarted = setup(undefined, (proc) => {
+    proc.resumeSession.mockImplementationOnce(async ({ sessionId }) => ({ sessionId }))
+  })
+  for (const [key, value] of first.storage) restarted.storage.set(key, value)
+  restarted.forks.set(CHILD_ID, first.forks.get(CHILD_ID)!)
+  await restarted.turn(history, CHILD_ID)
+  const child = restarted.procs[0]
+  expect(child.resumeSession.mock.calls.map(([input]) => input.sessionId)).toEqual([id])
+  expect(child.newSession).not.toHaveBeenCalled()
+  expect(child.forkSession).not.toHaveBeenCalled()
+  expect(child.prompt.mock.calls).toEqual([[id, [{ type: "text", text: "Continue" }]]])
+})
+
+test("fork failure and an unproven warm mapping start a fresh child without touching the parent", async () => {
+  const h = setup(undefined, (proc, sequence) => {
+    if (sequence === 1) proc.forkSession.mockRejectedValueOnce(MISSING_SESSION)
+  })
+  await forkFixture(h)
+  h.storage.set(CHILD_STORAGE, "old-empty-warm")
+  await h.turn(history, CHILD_ID)
+  const child = h.procs[1]
+  expect(child.forkSession).toHaveBeenCalledTimes(1)
+  expect(child.resumeSession).not.toHaveBeenCalled()
+  expect(child.newSession).toHaveBeenCalledTimes(1)
+  expect(child.prompt.mock.calls[0][1][0]).toMatchObject({ text: expect.stringContaining(TEXT_ONLY_HANDOFF_HEADER) })
+  expect(h.storage.get(CHILD_STORAGE)).toBe("acp-1-1")
+  expect(h.procs[0].closeSession).not.toHaveBeenCalled()
+})
+
+test.each(["model", "config-model", "thought-level", "mode", "prompt"] as const)(
+  "replaces a missing ACP session once after %s and reapplies the active target",
+  async (call) => {
+    const h = setup()
+    await h.turn([history[0]])
+    const proc = h.procs[0]
+    switch (call) {
+      case "model":
+        proc.setModel.mockRejectedValueOnce(MISSING_SESSION)
+        break
+      case "config-model":
+        proc.setModel.mockRejectedValueOnce(new Error("unsupported combined model ID"))
+        proc.setConfigOption.mockRejectedValueOnce(MISSING_SESSION)
+        break
+      case "thought-level":
+        proc.setModel.mockRejectedValueOnce(new Error("unsupported combined model ID"))
+        proc.setConfigOption.mockResolvedValueOnce(undefined).mockRejectedValueOnce(MISSING_SESSION)
+        break
+      case "mode":
+        proc.setMode.mockRejectedValueOnce(MISSING_SESSION)
+        await h.bridge.setMode(SESSION_ID, "plan")
+        break
+      case "prompt":
+        proc.prompt.mockRejectedValueOnce(MISSING_SESSION)
+        break
+    }
+    const parts = await h.turn(history, SESSION_ID, "low")
+    expect(parts.some((part) => part.type === "error")).toBe(false)
+    expect(proc.newSession).toHaveBeenCalledTimes(2)
+    expect(proc.resumeSession).not.toHaveBeenCalled()
+    expect(proc.setModel.mock.calls.at(-1)).toEqual(["acp-0-2", "gemini-4-neon-low"])
+    if (call === "mode") expect(proc.setMode.mock.calls.at(-1)).toEqual(["acp-0-2", "plan"])
+    expect(proc.setConfigOption.mock.calls.map(([, option]) => option)).toEqual(
+      call === "config-model" ? ["model"] : call === "thought-level" ? ["model", "thought_level"] : [],
+    )
+    expect(proc.prompt.mock.calls.at(-1)?.[0]).toBe("acp-0-2")
+    expect(proc.prompt.mock.calls.at(-1)?.[1][0]).toMatchObject({ text: expect.stringContaining(TEXT_ONLY_HANDOFF_HEADER) })
+    expect(h.lease.hasLease("acp-0-1")).toBe(false)
+    expect(h.storage.get(STORAGE_KEY)).toBe("acp-0-2")
+  },
+)
+
+test("model setup and prompt share one recovery and exhausted errors block the outer retry", async () => {
+  const h = setup()
+  await h.turn([history[0]])
+  const proc = h.procs[0]
+  proc.setModel.mockRejectedValueOnce(MISSING_SESSION)
+  proc.prompt.mockRejectedValueOnce(MISSING_SESSION)
+  const part = (await h.turn(history, SESSION_ID, "low")).find((part) => part.type === "error")
+  expect(part?.type === "error" && isNonRetryableAcpError(part.error)).toBe(true)
+  expect(isNonRetryableAcpError({ data: { message: MISSING_SESSION.message } })).toBe(true)
+  expect(isNonRetryableAcpError({ acpCode: -32602, message: "Session not found" })).toBe(false)
+  expect(proc.newSession).toHaveBeenCalledTimes(2)
+  expect(proc.prompt.mock.calls.map(([id]) => id)).toEqual(["acp-0-1", "acp-0-2"])
+  expect(h.storage.has(STORAGE_KEY)).toBe(false)
+})
+
+test("a missing session after output does not replay the turn", async () => {
+  const h = setup()
+  await h.turn([history[0]])
+  const proc = h.procs[0]
+  proc.prompt.mockImplementationOnce(async (id) => {
+    proc.callbacks.onUpdate?.(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } })
+    throw MISSING_SESSION
+  })
+  const parts = await h.turn(history)
+  expect(parts.some((part) => part.type === "error")).toBe(true)
+  expect(proc.newSession).toHaveBeenCalledTimes(1)
+  expect(h.bridge.getState(SESSION_ID).connected).toBe(false)
+  await h.turn(history)
+  expect(proc.newSession).toHaveBeenCalledTimes(2)
+})
+
+test("reset during missing-session recovery prevents replay and clears the replacement mapping", async () => {
+  const h = setup()
+  await h.turn([history[0]])
+  const proc = h.procs[0]
+  const entered = Promise.withResolvers<void>()
+  const finishReplacement = Promise.withResolvers<{ sessionId: string }>()
+  proc.prompt.mockRejectedValueOnce(MISSING_SESSION)
+  proc.newSession.mockImplementationOnce(() => {
+    entered.resolve()
+    return finishReplacement.promise
+  })
+  const recovering = h.turn(history)
+  await entered.promise
+  const reset = h.bridge.resetSession(SESSION_ID)
+  finishReplacement.resolve({ sessionId: "acp-interrupted-recovery" })
+  await reset
+  await recovering
+  expect(proc.prompt.mock.calls.map(([id]) => id)).toEqual(["acp-0-1", "acp-0-1"])
+  expect(h.storage.has(STORAGE_KEY)).toBe(false)
+  expect(h.lease.hasLease("acp-interrupted-recovery")).toBe(false)
+  await h.turn(history)
+  expect(h.procs[1].prompt.mock.calls[0][0]).toBe("acp-1-1")
+})
+
+test("a replacement rejected by session/set_mode is never installed or automatically replaced again", async () => {
+  const h = setup()
+  await h.turn([history[0]])
+  const proc = h.procs[0]
+  await h.bridge.setMode(SESSION_ID, "plan")
+  proc.prompt.mockRejectedValueOnce(MISSING_SESSION)
+  proc.setMode.mockRejectedValueOnce(MISSING_SESSION)
+  const parts = await h.turn(history)
+  expect(parts.some((part) => part.type === "error")).toBe(true)
+  expect(proc.newSession).toHaveBeenCalledTimes(2)
+  expect(proc.prompt.mock.calls.map(([id]) => id)).toEqual(["acp-0-1", "acp-0-1"])
+  expect(h.bridge.getState(SESSION_ID).acpSessionId).toBeNull()
+  expect(h.lease.heldCount).toBe(0)
+  expect(h.storage.has(STORAGE_KEY)).toBe(false)
+})
+
+test("a resumed session rejected by session/set_mode is handed off without resuming it twice", async () => {
+  const h = setup(undefined, (proc) => {
+    proc.resumeSession.mockResolvedValueOnce({ sessionId: "stored-old" })
+    proc.setMode.mockRejectedValueOnce(MISSING_SESSION)
+  })
+  h.storage.set(STORAGE_KEY, "stored-old")
+  await h.bridge.setMode(SESSION_ID, "plan")
+  await h.turn(history)
+  const proc = h.procs[0]
+  expect(proc.resumeSession).toHaveBeenCalledTimes(1)
+  expect(proc.setMode.mock.calls).toEqual([["stored-old", "plan"], ["acp-0-1", "plan"]])
+  expect(proc.prompt.mock.calls[0][1][0]).toMatchObject({ text: expect.stringContaining(TEXT_ONLY_HANDOFF_HEADER) })
+  expect(h.lease.hasLease("stored-old")).toBe(false)
+  expect(h.storage.get(STORAGE_KEY)).toBe("acp-0-1")
 })
