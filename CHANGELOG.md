@@ -5,6 +5,30 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.7 - 2026-12-04
+
+### 更新内容
+
+- **补齐 MCP `type: "array"` 参数缺失的 `items` 定义，修复 Gemini `INVALID_ARGUMENT (400)` 校验失败**：
+  - 修复在 `agy 1.5.24` 将更多远程 MCP 工具纳入 `Eager` 工具声明后，部分上游 MCP 工具（如 `3000_generate_hailuo_video` 的 `reference_image` / `reference_video` / `reference_audio`）仅声明 `type: "array"` 而缺失 `items` 字段，导致 Gemini API 报 `GenerateContentRequest.tools[0].function_declarations[*].parameters.properties[*].items: missing field` 并阻断整轮请求的问题；
+  - 扩展 `src/mcp-relay.ts` 中本地回环代理与 `oc` 中转共用的 `sanitizeMcpInputSchema()`：递归检测 `type: "array"`（兼容大小写与联合类型数组如 `["array", "null"]`），在 `items` 缺失、`null`、布尔值、空数组 `[]`、空对象 `{}` 或缺少显式类型/组合约束（含空 `enum` 被清理后退化为空对象）时自动补齐兼容 Gemini 的 `items`（单元素 `prefixItems` 优先复用、含 `properties` 时推导 `type: "object"`、其余默认 `{ type: "string" }`），同时保持原输入不修改且对循环引用安全；
+  - 同步更新 `README.md` 与 `README.zh-CN.md` 顶部 `agy CLI` 徽章至 `1.5.24` 并补充 Schema 清理说明。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（461 项 / 32 文件，新增 3 组覆盖 `3000_generate_hailuo_video` 真实结构、嵌套/空/非法 `items`、联合类型、`prefixItems`、循环引用及回环代理 JSON/SSE 透传的回归测试）、`vite build` 全部通过。
+
+---
+
+### What's Changed
+
+- **Backfill Missing `items` on MCP `type: "array"` Parameters to Prevent Gemini `INVALID_ARGUMENT (400)` Failures**:
+  - Fixes a regression surfaced with `agy 1.5.24` (where more remote MCP tools are eagerly declared in `GenerateContentRequest`) when upstream MCP servers expose `type: "array"` parameters without an `items` schema (e.g. `3000_generate_hailuo_video`'s `reference_image`, `reference_video`, and `reference_audio`), causing Gemini API HTTP 400 `parameters.properties[*].items: missing field` errors;
+  - Extends `sanitizeMcpInputSchema()` in `src/mcp-relay.ts` (shared by both the authenticated loopback HTTP MCP proxy and the `oc` relay) to recursively detect `type: "array"` nodes (including uppercase `"ARRAY"` and type unions such as `["array", "null"]`) and backfill Gemini-compatible `items` whenever `items` is missing, `null`, boolean, an empty array `[]`, an empty object `{}`, or lacks an explicit type/combinator shape (including after empty-`enum` pruning): derives from single-element `prefixItems` when present, infers `type: "object"` when `items.properties` exists, and defaults to `{ type: "string" }` while remaining non-mutating and cycle-safe;
+  - Updates the `agy CLI` badge in `README.md` and `README.zh-CN.md` to `1.5.24` and documents array `items` schema sanitization.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (461 tests / 32 files, including 3 new regression test groups covering the real `3000_generate_hailuo_video` schema, nested/empty/invalid `items`, type unions, `prefixItems`, cyclic arrays, and loopback proxy JSON/SSE sanitization), and `vite build` all pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.6...v0.5.7
+
 ## v0.5.6 - 2026-12-04
 
 ### 更新内容
