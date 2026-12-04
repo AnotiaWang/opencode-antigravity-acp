@@ -5,6 +5,42 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.5 - 2026-12-04
+
+### 更新内容
+
+- **接入 `agy acp` 原生 `/compact` 上下文压缩，根治反复自动压缩死循环**：
+  - 彻底解决当 OpenCode 压缩触发线（如 `contextLimit: "500k"` 减 `compaction.buffer`）低于 `agy` 原生窗口时，旧版纯本地假压缩未释放底层上下文、导致每一步持续上报高水位并反复触发 auto-compaction 的问题；
+  - 空闲触发压缩（手动 `/compact` 或回合结束后后台压缩）时，针对已有历史轨迹的 ACP 会话（含已回收需 `session/resume` 的持久化会话）直接调用 `agy` 内置 `/compact`，期间过滤压缩请求自身的高水位 `usage_update` 与标题更新，成功后清空过期上下文占用并去重连续重复调用；
+  - 从 `agy` 会话 SQLite `steps` 表（`step_type = 23`）只读提取原生 `<summary>` 摘要回填给 OpenCode，不可用时无缝回退至 `buildLocalCompactionSummary`。
+- **MCP 中转回合内延迟压缩与防连环触发**：
+  - 当 OpenCode 在进行中的 `activeTurn`（MCP relay `finish: "tool-calls"` 间隙）触发自动压缩时，不再阻塞或并发抢占活跃 `session/prompt`，改为立即返回本地摘要并抑制本回合剩余步骤的 `inputTokens` 溢出上报（保留完整 `outputTokens / thoughtTokens` 与 ComposerPill 实时上下文占用）；
+  - 待 `finalizeTurnStop` 回合结束后立即在后台补发一次原生 `/compact`，下一条新消息通过 `compactingPromise` 屏障等待压缩完成后再无缝续跑，并同步保护压缩中的进程不被 idle / park 回收。
+- **`agy` 版本门控与低版本干净轮换回退**：
+  - `AcpProcess` 在 `initialize` 时记录 `agentInfo.version` 并提供 `supportsNativeCompactVersion()`（严格门控 `>= 1.3.5`，即 `/compact` 引入版本），同时优先采信 `available_commands_update` 实时命令广播（含 `session/new` 与 `session/resume` 响应前到达的帧），绝不向不支持 `/compact` 的旧版 `agy` 盲发 `"/compact"` 文本；
+  - 对 `< 1.3.5` 或未广播 `compact` 命令的 `agy`，自动改走 `softResetForHandoff` 轮换至同进程全新 `acpSessionId` 并携带压缩摘要 handoff，同样彻底释放底层上下文；原生 `/compact` 超时（90s）自动取消并进入 60s 失败退避，安全回退本地摘要。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（454 项 / 32 文件，新增 10 项原生压缩、版本门控与防循环单测）、`vite build` 全部通过；并已基于实机 `agy 1.5.23` 实测验证 `/compact` 静默生成 `step_type = 23` 摘要且下一轮真实 `inputTokens` 显著下降。
+
+---
+
+### What's Changed
+
+- **Native `agy acp` `/compact` Integration & Auto-Compaction Loop Fix**:
+  - Eliminates repeated auto-compaction loops when OpenCode's compaction threshold (e.g. `contextLimit: "500k"` minus `compaction.buffer`) is lower than `agy`'s native model context window, where local-only outer compaction previously left the underlying trajectory uncompacted and re-triggered compaction on every step;
+  - On idle compaction (manual `/compact` or post-turn background compaction) for sessions with backing ACP history (including parked sessions resumed via `session/resume`), invokes `agy`'s built-in `/compact` command, suppresses stale pre-compact `usage_update` / `session_info_update` noise while compacting, clears stale `contextUsage` on success, and deduplicates immediate back-to-back calls;
+  - Extracts the native structured `<summary>` checkpoint read-only from `agy`'s SQLite `steps` table (`step_type = 23`) for OpenCode's compaction record, falling back cleanly to `buildLocalCompactionSummary` when unavailable.
+- **Mid-Turn MCP Relay Deferral & Anti-Loop Suppression**:
+  - When auto-compaction triggers mid-turn between MCP relay `tool-calls` steps, never blocks or races the live `session/prompt`: returns the local summary immediately, suppresses `inputTokens` overflow reporting on remaining steps of that turn (while keeping accurate `outputTokens` / `thoughtTokens` and live ComposerPill context occupancy), and flushes deferred native `/compact` right after `finalizeTurnStop`;
+  - Incoming follow-up turns await the `compactingPromise` barrier before dispatching, and idle/park/reset lifecycles coordinate cleanly with in-flight compactions.
+- **Version Gating (`agy >= 1.3.5`) & Clean Rotation Fallback**:
+  - Captures `agentInfo.version` from ACP `initialize` (`supportsNativeCompactVersion()` gated at `>= 1.3.5`, when `/compact` was introduced) and honors live `available_commands_update` announcements (including frames arriving before `session/new` or `session/resume` settles), never sending literal `"/compact"` text to older `agy` builds;
+  - Falls back to `softResetForHandoff` on older `agy` (< 1.3.5 or without `compact` advertised) to rotate onto a fresh `acpSessionId` on the same live process with the compacted checkpoint handoff, and guards `/compact` with a 90s cancel timeout plus a 60s failure retry backoff.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (454 tests / 32 files, including 10 new tests covering version gating, checkpoint summary decoding, mid-turn relay anti-loop suppression, deferred compaction barriers, and older-`agy` rotation), and `vite build` all pass, backed by live `agy 1.5.23` verification confirming `step_type = 23` checkpoint generation and post-compaction token reduction.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.4...v0.5.5
+
 ## v0.5.4 - 2026-12-03
 
 ### 更新内容
