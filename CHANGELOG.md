@@ -5,6 +5,36 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.6 - 2026-12-04
+
+### 更新内容
+
+- **主动预防中转工具步骤触发 OpenCode 中途自动压缩（根治 `"Superseded by new prompt"` 与子代理重复派发）**：
+  - 修复在上下文已接近自定义 `contextLimit`（如 `500k` 窗口下约 `485k`）时，MCP 中转中间步 `finish: "tool-calls"` 如实上报高水位 `inputTokens`，导致 OpenCode v2 在工具结果回传前同步插入 `<conversation-checkpoint>` 并压扁结构化 `tool-result`、进而打断活跃 `agy` 回合、取消并发工具并遗留孤儿子会话的问题；
+  - 新增 `resolveSessionTokenLimits` 与 `midTurnSafeInputCeiling`（按 `context - max(output, 25% * context)` 计算保守安全上限）：当中间 `tool-calls` 步骤达到该水位时，主动抑制中间步的 `inputTokens` 上报为 `0`（仍实时更新 `ComposerPill` 上下文占用并保留精确 `outputTokens / reasoning`），推迟自动压缩至回合正常结束的 `finish: "stop"` 边界，让原生 `/compact` 在空闲态干净执行并写入真实结构化摘要；
+  - 若回合结束前未产生新的 `gen_metadata` 尾部行，`resolveTurnUsage` 会自动恢复最近一次被主动抑制的真实最新步上下文占用（同时仅计入尾部增量输出，不泄露多步累加 RPC sum），确保 `finish: "stop"` 准确触发空闲态压缩。
+- **极端配置下的中转期压缩检查点工具结果兜底恢复**：
+  - 即使因超大自定义 `compaction.buffer` 等原因仍在 `activeTurn` 期间触发了 `compactSession()`，桥接层会在压缩前从 `session.context` 快照已完成的 `AssistantTool` 结果；
+  - 紧随其后的 `doStream()` 若识别到 `options.prompt` 仅包含 OpenCode v2 `<conversation-checkpoint>` 包装而缺失 `role: "tool"` 结果（`hasCompactionCheckpointInPrompt` / `isCompactionCheckpointOnlyPrompt`），会自动回填快照工具结果继续当前回合，不再误判为 `"Superseded by new prompt"`；若检查点后还附带了新的用户 steer 指令，也会先无损回填工具结果再执行 steer 切换。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（458 项 / 32 文件，新增 4 项中转期主动抑制、空尾部占用恢复、`<conversation-checkpoint>` 工具结果恢复与检查点后 steer 回归用例）、`vite build` 全部通过。
+
+---
+
+### What's Changed
+
+- **Proactive Mid-Turn Overflow Suppression on Relayed `tool-calls` Steps (Eliminates `"Superseded by new prompt"` & Orphaned Subagents)**:
+  - Fixes an issue where reporting high `inputTokens` on an intermediate MCP-relay `finish: "tool-calls"` step near a custom `contextLimit` (e.g. `485k` on a `500k` limit) caused OpenCode v2 to run synchronous mid-turn auto-compaction, flattening structured `tool-result` parts into `<conversation-checkpoint><recent-context>` so the next `doStream()` saw zero tool results, aborted the live `agy` turn with `"Superseded by new prompt"`, cancelled sibling tools, and left already-spawned subagents orphaned;
+  - Adds `resolveSessionTokenLimits` and `midTurnSafeInputCeiling` (`context - max(output, 25% * context)`): intermediate `tool-calls` steps at or above this ceiling proactively report `inputTokens: 0` (while still updating live `ComposerPill` `contextUsage` and exact `outputTokens` / `reasoning`), deferring auto-compaction cleanly until `finish: "stop"` so native `/compact` runs while idle and records `agy`'s real structured checkpoint summary;
+  - When no newer `gen_metadata` row lands between a proactively suppressed intermediate step and `finish: "stop"`, `resolveTurnUsage` restores the real latest-step input occupancy (while billing only remaining tail output, never leaking multi-step RPC sums).
+- **Defense-in-Depth Tool-Result Recovery After Mid-Turn Compaction Checkpoints**:
+  - If mid-turn compaction still fires during an active turn (e.g. with an unusually large `compaction.buffer`), `compactSession()` snapshots completed/errored `AssistantTool` results for `dispatchedCallIds` from `session.context`;
+  - The immediately following `doStream()` detects OpenCode v2's `<conversation-checkpoint>` wrapper (`hasCompactionCheckpointInPrompt` / `isCompactionCheckpointOnlyPrompt`), feeds the recovered tool results back into the live turn without cancelling it, and cleanly handles any trailing user steer message after delivering the recovered tool results.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (458 tests / 32 files, including 4 new regression tests covering proactive mid-turn suppression, empty-tail occupancy restoration, `<conversation-checkpoint>` tool-result recovery, and post-checkpoint steer handoff), and `vite build` all pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.5...v0.5.6
+
 ## v0.5.5 - 2026-12-04
 
 ### 更新内容
