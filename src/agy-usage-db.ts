@@ -528,3 +528,143 @@ export function readAgyUsageDelta(
 ): AcpPromptResult["usage"] | undefined {
   return readAgyUsageDeltaWithCursor(acpSessionId, baselineMaxIdx, options)?.usage
 }
+
+const AGY_CHECKPOINT_STEP_TYPE = 23
+const SUMMARY_TAG_RE = /<summary>([\s\S]*?)<\/summary>/i
+
+function extractSummaryTag(raw: string): string | undefined {
+  const match = SUMMARY_TAG_RE.exec(raw)
+  const inner = (match ? match[1] : raw).trim()
+  return inner.length > 0 ? inner : undefined
+}
+
+function findSummaryInProtobuf(buf: Uint8Array, depth: number): string | undefined {
+  if (depth > 4) return undefined
+  const fields = parseProtobufFields(buf)
+  if (!fields) return undefined
+
+  for (const field of fields) {
+    if (field.wireType !== 2 || !(field.value instanceof Uint8Array)) continue
+    if (field.value.length >= 19) {
+      const text = new TextDecoder("utf-8", { fatal: false }).decode(field.value)
+      if (SUMMARY_TAG_RE.test(text)) {
+        const extracted = extractSummaryTag(text)
+        if (extracted) return extracted
+      }
+    }
+  }
+
+  if (depth < 4) {
+    for (const field of fields) {
+      if (field.wireType !== 2 || !(field.value instanceof Uint8Array)) continue
+      const nested = findSummaryInProtobuf(field.value, depth + 1)
+      if (nested) return nested
+    }
+  }
+  return undefined
+}
+
+/**
+ * Decodes the native checkpoint summary produced by `agy`'s built-in `/compact`
+ * command from a `steps.step_payload` protobuf blob (`step_type = 23`).
+ *
+ * Verified against `agy` 1.5.23 (`~/.gemini/antigravity-cli/conversations/*.db`):
+ *   root.f30 -> f5: UTF-8 string containing `<summary>...</summary>`.
+ * Falls back to a bounded protobuf walk if field numbers shift across versions.
+ */
+export function decodeAgyCheckpointSummary(raw: unknown): string | undefined {
+  let bytes: Uint8Array | undefined
+  if (raw instanceof Uint8Array) {
+    bytes = raw
+  } else if (ArrayBuffer.isView(raw)) {
+    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  } else if (raw instanceof ArrayBuffer) {
+    bytes = new Uint8Array(raw)
+  }
+  if (!bytes || bytes.length === 0) return undefined
+
+  // Fast path: root.f30.f5
+  const top = parseProtobufFields(bytes)
+  if (top) {
+    const f30 = top.find((f) => f.fieldNumber === 30 && f.wireType === 2)?.value
+    if (f30 instanceof Uint8Array) {
+      const inner = parseProtobufFields(f30)
+      const f5 = inner?.find((f) => f.fieldNumber === 5 && f.wireType === 2)?.value
+      if (f5 instanceof Uint8Array && f5.length > 0) {
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(f5)
+        const extracted = extractSummaryTag(text)
+        if (extracted) return extracted
+      }
+    }
+  }
+
+  return findSummaryInProtobuf(bytes, 0)
+}
+
+/**
+ * Returns the current `MAX(idx)` of native checkpoint steps (`step_type = 23`)
+ * in `agy`'s conversation SQLite DB (`-1` when none exist yet, `undefined` when
+ * the DB cannot be read).
+ */
+export function readAgyCheckpointStepBaseline(
+  acpSessionId: string,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): number | undefined {
+  const dbPath = resolveConversationDbPath(acpSessionId, options)
+  if (!dbPath || !existsSync(dbPath)) return undefined
+
+  const db = openAgyDbReadonly(dbPath)
+  if (!db) return undefined
+
+  try {
+    const row = db
+      .prepare("SELECT MAX(idx) AS maxIdx FROM steps WHERE step_type = ?")
+      .get(AGY_CHECKPOINT_STEP_TYPE) as { maxIdx?: unknown } | undefined
+    if (!row || row.maxIdx === null || row.maxIdx === undefined) return -1
+    return typeof row.maxIdx === "number" && Number.isInteger(row.maxIdx) && row.maxIdx >= 0
+      ? row.maxIdx
+      : -1
+  } catch {
+    return undefined
+  } finally {
+    try {
+      db.close()
+    } catch {}
+  }
+}
+
+/**
+ * Reads the latest native `/compact` checkpoint summary written to `agy`'s
+ * `steps` table after `baselineStepIdx` (`WHERE step_type = 23 AND idx > ?`).
+ */
+export function readAgyLatestCheckpointSummary(
+  acpSessionId: string,
+  baselineStepIdx?: number,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): string | undefined {
+  const dbPath = resolveConversationDbPath(acpSessionId, options)
+  if (!dbPath || !existsSync(dbPath)) return undefined
+
+  const db = openAgyDbReadonly(dbPath)
+  if (!db) return undefined
+
+  try {
+    const minIdx =
+      typeof baselineStepIdx === "number" && Number.isInteger(baselineStepIdx) && baselineStepIdx >= -1
+        ? baselineStepIdx
+        : -1
+    const row = db
+      .prepare(
+        "SELECT step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1",
+      )
+      .get(AGY_CHECKPOINT_STEP_TYPE, minIdx) as { step_payload?: unknown } | undefined
+    if (!row) return undefined
+    return decodeAgyCheckpointSummary(row.step_payload)
+  } catch {
+    return undefined
+  } finally {
+    try {
+      db.close()
+    } catch {}
+  }
+}

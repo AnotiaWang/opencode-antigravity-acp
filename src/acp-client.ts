@@ -180,6 +180,14 @@ export interface AcpSessionUpdate {
   readonly currentModeId?: string
   readonly modeId?: string
   readonly mode?: string
+  readonly availableCommands?: ReadonlyArray<{
+    readonly name?: string
+    readonly description?: string
+  }>
+  readonly available_commands?: ReadonlyArray<{
+    readonly name?: string
+    readonly description?: string
+  }>
   readonly [key: string]: unknown
 }
 
@@ -601,6 +609,46 @@ export function supportsAcpSystemPromptAppend(
   return (systemPrompt as { readonly append?: unknown }).append === true
 }
 
+export const MIN_AGY_NATIVE_COMPACT_VERSION = "1.3.5"
+
+/**
+ * Parses a leading `major.minor.patch` tuple (ignoring optional `v` prefix and
+ * `-prerelease` / `+build` suffixes) and returns true when `version >= minVersion`.
+ */
+export function isAgyVersionAtLeast(
+  version: string | undefined,
+  minVersion: string,
+): boolean {
+  if (typeof version !== "string") return false
+  const parse = (raw: string): readonly [number, number, number] | undefined => {
+    const match = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(raw.trim())
+    if (!match) return undefined
+    return [Number(match[1]), Number(match[2]), Number(match[3])]
+  }
+  const actual = parse(version)
+  const minimum = parse(minVersion)
+  if (!actual || !minimum) return false
+  for (let i = 0; i < 3; i++) {
+    if (actual[i] !== minimum[i]) return actual[i] > minimum[i]
+  }
+  return true
+}
+
+/**
+ * Extracts `agentInfo.version` from an ACP `initialize` response.
+ */
+export function extractAcpAgentVersion(response: unknown): string | undefined {
+  if (!response || typeof response !== "object") return undefined
+  const info =
+    (response as { readonly agentInfo?: unknown; readonly agent_info?: unknown }).agentInfo ??
+    (response as { readonly agent_info?: unknown }).agent_info
+  if (!info || typeof info !== "object") return undefined
+  const version = (info as { readonly version?: unknown }).version
+  if (typeof version !== "string") return undefined
+  const trimmed = version.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -616,6 +664,7 @@ export class AcpProcess {
   private readonly windowsBatch: boolean
   private _planTier: string | null = null
   private _agentCapabilities?: AcpAgentCapabilities
+  private _agentVersion?: string
 
   constructor(private readonly options: AcpProcessOptions) {
     const binary = options.binaryPath ?? resolveAgyBinary()
@@ -713,6 +762,10 @@ export class AcpProcess {
     return this._agentCapabilities
   }
 
+  get agentVersion(): string | undefined {
+    return this._agentVersion
+  }
+
   supportsSystemPromptAppend(): boolean {
     return supportsAcpSystemPromptAppend(this._agentCapabilities)
   }
@@ -721,6 +774,10 @@ export class AcpProcess {
     const capabilities = this._agentCapabilities
     return [capabilities?.sessionCapabilities?.fork, capabilities?.session_capabilities?.fork]
       .some((fork) => fork !== null && typeof fork === "object" && !Array.isArray(fork))
+  }
+
+  supportsNativeCompactVersion(): boolean {
+    return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_NATIVE_COMPACT_VERSION)
   }
 
   private capturePlanTier(response: unknown): void {
@@ -1013,6 +1070,10 @@ export class AcpProcess {
       typeof res.agentCapabilities === "object"
     ) {
       this._agentCapabilities = res.agentCapabilities as AcpAgentCapabilities
+    }
+    const agentVersion = extractAcpAgentVersion(res)
+    if (agentVersion) {
+      this._agentVersion = agentVersion
     }
     return res
   }

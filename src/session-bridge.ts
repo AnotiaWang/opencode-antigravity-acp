@@ -14,10 +14,12 @@ import {
   AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
+  MIN_AGY_NATIVE_COMPACT_VERSION,
   buildModelCatalog,
   discoverAcpModels,
   extractAcpPlanTier,
   isAcpSessionNotFound,
+  isAgyVersionAtLeast,
   resolveAcpModelTarget,
   selectAcpAllowOption,
   supportsAcpSystemPromptAppend,
@@ -45,6 +47,8 @@ import {
   getAgyTranscriptEndOffset,
 } from "./agy-subagent-transcript.js"
 import {
+  readAgyCheckpointStepBaseline,
+  readAgyLatestCheckpointSummary,
   readAgyLatestContextUsage,
   readAgyUsageBaselineMaxIdx,
   readAgyUsageDelta,
@@ -114,6 +118,23 @@ const API_ERROR_TOOL_FALLBACK = {
   status: "cancelled",
   message: "Tool call interrupted: turn halted on upstream API/quota error.",
 } as const
+
+/** Timeout for an `agy acp` native `/compact` prompt before cancelling and falling back. */
+const NATIVE_COMPACT_TIMEOUT_MS = 90_000
+/** Backoff after a failed native `/compact` attempt so repeated turns don't hammer a broken endpoint. */
+const NATIVE_COMPACT_RETRY_COOLDOWN_MS = 60_000
+
+export interface CompactSessionOptions {
+  readonly modelID?: string
+  readonly variant?: string
+  readonly fallbackSummary: string
+}
+
+export interface CompactSessionResult {
+  readonly summary: string
+  readonly compactedNative: boolean
+  readonly deferred?: boolean
+}
 
 class PluginDisposedError extends Error {
   constructor() {
@@ -298,6 +319,13 @@ interface ActiveTurn {
   lastLiveDbPeekAt?: number
   /** False once any `session/prompt` settles without positive usage. */
   allPromptsHadUsage: boolean
+  /**
+   * True once OpenCode triggered compaction mid-turn (between MCP relay steps)
+   * while this turn was still running. Suppresses reporting high context input
+   * occupancy on remaining steps of this turn so OpenCode doesn't loop
+   * auto-compaction on every tool call before deferred native `/compact` runs.
+   */
+  suppressContextOverflowUsage?: boolean
 }
 
 interface AcpSessionOwner {
@@ -384,6 +412,35 @@ interface BridgeSession {
   contextUsage?: AcpContextUsage
   /** Timestamp of the last context-usage-driven state broadcast (light throttling). */
   lastContextNotifyAt?: number
+  /**
+   * Whether the active `agy acp` session advertised `/compact` via
+   * `available_commands_update`. `undefined` until received (falls back to
+   * `agentInfo.version >= 1.3.5` check).
+   */
+  nativeCompactSupported?: boolean
+  /** True while a native `/compact` prompt is actively executing on this session. */
+  compactingNative?: boolean
+  /**
+   * Deferred native `/compact` requested while `activeTurn` was running (e.g.
+   * OpenCode auto-compaction between MCP relay steps). Flushed on turn stop or
+   * right before the next foreground prompt.
+   */
+  pendingNativeCompact?: boolean
+  /**
+   * Deferred session rotation fallback when compaction fired on an older `agy`
+   * (< 1.3.5) that does not support `/compact`. Consumed on the next turn via
+   * `softResetForHandoff` so the underlying context actually resets.
+   */
+  pendingCompactHandoff?: boolean
+  /** In-flight native `/compact` barrier awaited by foreground turns and resets. */
+  compactingPromise?: Promise<void>
+  /**
+   * False immediately after a successful compaction until a real prompt is
+   * dispatched, preventing redundant back-to-back `/compact` RPCs.
+   */
+  hasPromptSinceLastCompact?: boolean
+  /** Timestamp of the last failed native `/compact` attempt (for backoff). */
+  lastNativeCompactFailedAt?: number
 }
 
 interface WarmSpare {
@@ -911,6 +968,7 @@ export class SessionBridgeManager {
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private procTurboFlag = new WeakMap<AcpProcess, boolean>()
+  private procAvailableCompactBySession = new WeakMap<AcpProcess, Map<string, boolean>>()
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
   /**
@@ -933,6 +991,13 @@ export class SessionBridgeManager {
   private readonly readLatestContextUsageFn?: (
     acpSessionId: string,
   ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
+  private readonly readCheckpointStepBaselineFn?: (acpSessionId: string) => number | undefined
+  private readonly readLatestCheckpointSummaryFn?: (
+    acpSessionId: string,
+    baselineStepIdx?: number,
+  ) => string | undefined
+  private readonly nativeCompactTimeoutMs: number
+  private readonly nativeCompactRetryCooldownMs: number
   private readonly pluginConfig: ResolvedPluginConfig
   private readonly discoverAgyMcpsFn: (cwd: string) => readonly AgyMcpServerDescriptor[]
   private readonly relayedToolDrainTimeoutMs: number
@@ -979,6 +1044,17 @@ export class SessionBridgeManager {
       readonly readLatestContextUsage?: (
         acpSessionId: string,
       ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
+      /** Injectable `agy` checkpoint step baseline reader for native `/compact` summary extraction. */
+      readonly readCheckpointStepBaseline?: (acpSessionId: string) => number | undefined
+      /** Injectable `agy` checkpoint summary reader for native `/compact` summary extraction. */
+      readonly readLatestCheckpointSummary?: (
+        acpSessionId: string,
+        baselineStepIdx?: number,
+      ) => string | undefined
+      /** Override timeout (ms) for native `/compact` prompts in tests. */
+      readonly nativeCompactTimeoutMs?: number
+      /** Override failure retry cooldown (ms) for native `/compact` in tests. */
+      readonly nativeCompactRetryCooldownMs?: number
     },
   ) {
     this.onStateChanged = onStateChanged
@@ -1000,6 +1076,14 @@ export class SessionBridgeManager {
       (options?.readUsageDbDelta
         ? undefined
         : (sid) => readAgyLatestContextUsage(sid))
+    this.readCheckpointStepBaselineFn =
+      options?.readCheckpointStepBaseline ?? ((sid) => readAgyCheckpointStepBaseline(sid))
+    this.readLatestCheckpointSummaryFn =
+      options?.readLatestCheckpointSummary ??
+      ((sid, baseline) => readAgyLatestCheckpointSummary(sid, baseline))
+    this.nativeCompactTimeoutMs = options?.nativeCompactTimeoutMs ?? NATIVE_COMPACT_TIMEOUT_MS
+    this.nativeCompactRetryCooldownMs =
+      options?.nativeCompactRetryCooldownMs ?? NATIVE_COMPACT_RETRY_COOLDOWN_MS
     this.pluginConfig =
       options?.pluginConfig ?? resolvePluginConfig((ctx as any)?.options as Record<string, unknown> | undefined)
     this.discoverAgyMcpsFn =
@@ -1682,6 +1766,7 @@ export class SessionBridgeManager {
       s.activeTurn ||
       s.startLock ||
       s.settlingPrompt ||
+      s.compactingPromise ||
       (s.foregroundCount && s.foregroundCount > 0)
     ) {
       return false
@@ -1753,6 +1838,7 @@ export class SessionBridgeManager {
       s.activeTurn ||
       s.startLock ||
       s.settlingPrompt ||
+      s.compactingPromise ||
       (s.foregroundCount && s.foregroundCount > 0)
     ) {
       return
@@ -2309,6 +2395,7 @@ export class SessionBridgeManager {
         sandbox,
         ...(extraDirs.length > 0 ? { extraDirs } : {}),
         onUpdate: (sid, update) => {
+          this.recordProcAvailableCompact(proc, sid, update)
           const owner = holder.owner
           if (owner?.proc === proc && owner.acpSessionId === sid) this.handleAcpUpdate(owner, update)
         },
@@ -2400,7 +2487,7 @@ export class SessionBridgeManager {
     // Only genuinely idle warmed sessions count: an in-flight start, a live
     // turn, a foreground reservation, a dead proc, or a torn-down session
     // means there's nothing to bound.
-    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || s.resetLock || s.settlingPrompt || !s.acpSessionId) return
+    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || s.resetLock || s.settlingPrompt || s.compactingPromise || !s.acpSessionId) return
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
@@ -2412,6 +2499,7 @@ export class SessionBridgeManager {
           !v.activeTurn &&
           !v.startLock &&
           !v.settlingPrompt &&
+          !v.compactingPromise &&
           !(v.foregroundCount && v.foregroundCount > 0) &&
           v.proc &&
           !v.proc.isClosed
@@ -2577,6 +2665,21 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset by user")
+        if (s.compactingNative && s.proc && !s.proc.isClosed && s.acpSessionId) {
+          try {
+            s.proc.notifyCancel(s.acpSessionId)
+          } catch {}
+        }
+        if (s.compactingPromise) {
+          let compactTimer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            s.compactingPromise.catch(() => {}),
+            new Promise<void>((resolve) => {
+              compactTimer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
+            }),
+          ])
+          if (compactTimer) clearTimeout(compactTimer)
+        }
         const prevAcpSid = s.acpSessionId
         if (s.proc) {
           const proc = s.proc
@@ -2609,6 +2712,7 @@ export class SessionBridgeManager {
         s.settlingPrompt = undefined
         s.contextUsage = undefined
         s.lastContextNotifyAt = undefined
+        this.clearNativeCompactState(s)
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -2662,6 +2766,21 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset for handoff")
+        if (s.compactingNative && s.proc && !s.proc.isClosed && s.acpSessionId) {
+          try {
+            s.proc.notifyCancel(s.acpSessionId)
+          } catch {}
+        }
+        if (s.compactingPromise) {
+          let compactTimer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            s.compactingPromise.catch(() => {}),
+            new Promise<void>((resolve) => {
+              compactTimer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
+            }),
+          ])
+          if (compactTimer) clearTimeout(compactTimer)
+        }
         const prevAcpSid = s.acpSessionId
         const settling = s.settlingPrompt
         if (settling) {
@@ -2716,6 +2835,7 @@ export class SessionBridgeManager {
         s.settlingPrompt = undefined
         s.contextUsage = undefined
         s.lastContextNotifyAt = undefined
+        this.clearNativeCompactState(s)
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -2725,6 +2845,384 @@ export class SessionBridgeManager {
     }
     this.notifyChanged(sessionID)
     return this.getState(sessionID)
+  }
+
+  private clearNativeCompactState(s: BridgeSession): void {
+    s.nativeCompactSupported = undefined
+    s.pendingNativeCompact = undefined
+    s.pendingCompactHandoff = undefined
+    s.hasPromptSinceLastCompact = undefined
+    s.lastNativeCompactFailedAt = undefined
+  }
+
+  private recordProcAvailableCompact(
+    proc: AcpProcess,
+    acpSessionId: string,
+    update: AcpSessionUpdate,
+  ): void {
+    if (update.sessionUpdate !== "available_commands_update") return
+    const rawCommands = update.availableCommands ?? update.available_commands
+    if (!Array.isArray(rawCommands)) return
+    const hasCompact = rawCommands.some(
+      (cmd) =>
+        cmd &&
+        typeof cmd === "object" &&
+        typeof cmd.name === "string" &&
+        cmd.name.trim().replace(/^\//, "").toLowerCase() === "compact",
+    )
+    let bySession = this.procAvailableCompactBySession.get(proc)
+    if (!bySession) {
+      bySession = new Map<string, boolean>()
+      this.procAvailableCompactBySession.set(proc, bySession)
+    }
+    bySession.set(acpSessionId, hasCompact)
+  }
+
+  private canRunNativeCompact(s: BridgeSession, proc: AcpProcess | undefined): boolean {
+    if (s.nativeCompactSupported === true) return true
+    if (s.nativeCompactSupported === false) return false
+    if (proc && s.acpSessionId) {
+      const observed = this.procAvailableCompactBySession.get(proc)?.get(s.acpSessionId)
+      if (observed === true) return true
+      if (observed === false) return false
+    }
+    if (!proc) return false
+    if (typeof (proc as any).supportsNativeCompactVersion === "function") {
+      return Boolean((proc as any).supportsNativeCompactVersion())
+    }
+    const ver = (proc as any).agentVersion
+    return typeof ver === "string" && isAgyVersionAtLeast(ver, MIN_AGY_NATIVE_COMPACT_VERSION)
+  }
+
+  private isNativeCompactInFailureBackoff(s: BridgeSession): boolean {
+    if (s.lastNativeCompactFailedAt === undefined) return false
+    return Date.now() - s.lastNativeCompactFailedAt < this.nativeCompactRetryCooldownMs
+  }
+
+  private suppressInputOccupancy(usage: LanguageModelV3Usage): LanguageModelV3Usage {
+    return {
+      inputTokens: {
+        total: 0,
+        noCache: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      },
+      outputTokens: usage.outputTokens,
+    }
+  }
+
+  private async waitForCompactingBarrier(
+    s: BridgeSession,
+    abortSignal?: AbortSignal,
+  ): Promise<void> {
+    const inFlight = s.compactingPromise
+    if (!inFlight) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    try {
+      await Promise.race([
+        inFlight.catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, this.nativeCompactTimeoutMs + 1_000)
+          timer.unref?.()
+        }),
+        ...(abortSignal
+          ? [
+              new Promise<void>((_, reject) => {
+                if (abortSignal.aborted) {
+                  reject(abortSignal.reason ?? new Error("Aborted"))
+                  return
+                }
+                onAbort = () => reject(abortSignal.reason ?? new Error("Aborted"))
+                abortSignal.addEventListener("abort", onAbort, { once: true })
+              }),
+            ]
+          : []),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (abortSignal && onAbort) {
+        try {
+          abortSignal.removeEventListener("abort", onAbort)
+        } catch {}
+      }
+    }
+  }
+
+  /**
+   * Runs `agy acp`'s built-in `/compact` slash command against the live ACP
+   * session (when supported by `agy >= 1.3.5` / advertised via
+   * `available_commands_update`). Must only be called when `!s.activeTurn`.
+   */
+  private async runNativeCompact(
+    s: BridgeSession,
+    options?: { readonly modelID?: string; readonly variant?: string },
+  ): Promise<{
+    readonly compactedNative: boolean
+    readonly summary?: string
+    readonly unsupported?: boolean
+    readonly resetFresh?: boolean
+  }> {
+    if (this.disposed || s.resetLock || s.activeTurn) {
+      return { compactedNative: false }
+    }
+    if (s.compactingPromise) {
+      await s.compactingPromise.catch(() => {})
+      if (s.hasPromptSinceLastCompact === false) {
+        const sid = s.acpSessionId
+        const latestSummary = sid ? this.readLatestCheckpointSummaryFn?.(sid) : undefined
+        return { compactedNative: true, summary: latestSummary }
+      }
+      return { compactedNative: false }
+    }
+
+    let releaseCompact!: () => void
+    const gate = new Promise<void>((r) => {
+      releaseCompact = r
+    })
+    s.compactingPromise = gate
+    s.foregroundCount = (s.foregroundCount ?? 0) + 1
+    try {
+      if (s.settlingPrompt) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          s.settlingPrompt.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
+          }),
+        ])
+        if (timer) clearTimeout(timer)
+      }
+      if (this.disposed || s.resetLock || s.activeTurn) {
+        return { compactedNative: false }
+      }
+
+      let proc = s.proc
+      let acpSessionId = s.acpSessionId
+      if (!proc || proc.isClosed || !acpSessionId) {
+        let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
+        try {
+          ensured = await this.ensureAcpSession(s)
+        } catch {
+          return { compactedNative: false }
+        }
+        proc = ensured.proc
+        acpSessionId = ensured.acpSessionId
+        if (ensured.freshSession) {
+          // Resuming the old ACP session failed and created a fresh empty one;
+          // context is already clean and will receive a handoff on the next turn.
+          s.pendingFreshHandoff = true
+          s.pendingNativeCompact = false
+          s.pendingCompactHandoff = false
+          s.hasPromptSinceLastCompact = false
+          return { compactedNative: false, resetFresh: true }
+        }
+      }
+
+      if (!this.canRunNativeCompact(s, proc)) {
+        s.pendingNativeCompact = false
+        return { compactedNative: false, unsupported: true }
+      }
+
+      if (this.isNativeCompactInFailureBackoff(s)) {
+        s.pendingNativeCompact = false
+        return { compactedNative: false }
+      }
+
+      const compactGeneration = s.startGeneration
+      if (options?.modelID) {
+        const target = resolveAcpModelTarget(this.catalog, options.modelID, options.variant)
+        if (s.lastModelId !== target.acpModelId) {
+          try {
+            await this.applyAcpModelTarget(proc, acpSessionId, target)
+            if (s.startGeneration === compactGeneration && s.lostAcpSessionId !== acpSessionId) {
+              s.lastModelId = target.acpModelId
+            }
+          } catch (err) {
+            if (isAcpSessionNotFound(err)) {
+              this.markAcpSessionLost(s, { proc, acpSessionId, generation: compactGeneration })
+            }
+            s.pendingNativeCompact = false
+            return { compactedNative: false }
+          }
+        }
+      }
+
+      let stepBaseline: number | undefined
+      try {
+        stepBaseline = this.readCheckpointStepBaselineFn?.(acpSessionId)
+      } catch {
+        stepBaseline = undefined
+      }
+
+      s.compactingNative = true
+      try {
+        await proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }], {
+          timeoutMs: this.nativeCompactTimeoutMs,
+        })
+      } catch (err) {
+        if ((err as any)?.acpTimeout && !proc.isClosed) {
+          try {
+            proc.notifyCancel(acpSessionId)
+          } catch {}
+        }
+        if (isAcpSessionNotFound(err)) {
+          this.markAcpSessionLost(s, { proc, acpSessionId, generation: compactGeneration })
+        } else if (s.startGeneration === compactGeneration) {
+          s.lastNativeCompactFailedAt = Date.now()
+        }
+        if (s.startGeneration === compactGeneration) {
+          s.pendingNativeCompact = false
+        }
+        return { compactedNative: false }
+      } finally {
+        s.compactingNative = false
+      }
+
+      if (this.disposed || s.startGeneration !== compactGeneration || s.acpSessionId !== acpSessionId) {
+        return { compactedNative: false }
+      }
+
+      s.pendingNativeCompact = false
+      s.pendingCompactHandoff = false
+      s.hasPromptSinceLastCompact = false
+      s.lastNativeCompactFailedAt = undefined
+      s.completedAcpTurn = undefined
+      s.contextUsage = undefined
+      s.lastContextNotifyAt = undefined
+      this.notifyChanged(s.sessionID)
+
+      let nativeSummary: string | undefined
+      try {
+        nativeSummary = this.readLatestCheckpointSummaryFn?.(acpSessionId, stepBaseline)
+      } catch {
+        nativeSummary = undefined
+      }
+      return { compactedNative: true, summary: nativeSummary }
+    } finally {
+      s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
+      if (s.compactingPromise === gate) {
+        s.compactingPromise = undefined
+      }
+      releaseCompact()
+    }
+  }
+
+  private flushDeferredNativeCompact(s: BridgeSession): void {
+    if (
+      this.disposed ||
+      !s.pendingNativeCompact ||
+      s.activeTurn ||
+      s.resetLock ||
+      s.pendingDesyncReset ||
+      s.compactingPromise ||
+      !s.proc ||
+      s.proc.isClosed ||
+      !s.acpSessionId
+    ) {
+      return
+    }
+    void this.runNativeCompact(s)
+      .then((res) => {
+        if (res.unsupported && !this.disposed && !s.resetLock) {
+          s.pendingCompactHandoff = true
+        }
+      })
+      .catch(() => {})
+  }
+
+  /**
+   * Handles OpenCode's `compaction` hook for Antigravity ACP sessions:
+   * - Mid-turn (e.g. OpenCode auto-compaction between MCP relay tool steps):
+   *   never blocks or races the live `session/prompt`; suppresses high context
+   *   input occupancy on remaining steps of this turn and schedules native
+   *   `/compact` (or `softResetForHandoff` on `agy < 1.3.5`) right after turn stop.
+   * - Idle (manual `/compact` or post-turn background compaction): invokes
+   *   `agy acp`'s built-in `/compact` slash command when supported (`agy >= 1.3.5`
+   *   or advertised via `available_commands_update`), falling back to a clean
+   *   `softResetForHandoff` rotation on older `agy` versions so OpenCode never
+   *   loops auto-compaction against an uncompacted underlying trajectory.
+   */
+  async compactSession(
+    sessionID: string,
+    options: CompactSessionOptions,
+  ): Promise<CompactSessionResult> {
+    const fallback = options.fallbackSummary
+    if (!sessionID || this.disposed) {
+      return { summary: fallback, compactedNative: false }
+    }
+
+    const existing = this.sessions.get(sessionID)
+
+    // Mid-turn (e.g. MCP relay tool-calls pause): cannot send a concurrent
+    // `session/prompt` on the same `acpSessionId`. Defer native compaction to
+    // turn completion and suppress overflow occupancy for the rest of this turn.
+    if (existing?.activeTurn) {
+      existing.activeTurn.suppressContextOverflowUsage = true
+      if (existing.proc && !existing.proc.isClosed && existing.acpSessionId) {
+        if (this.canRunNativeCompact(existing, existing.proc)) {
+          if (!this.isNativeCompactInFailureBackoff(existing)) {
+            existing.pendingNativeCompact = true
+          }
+        } else {
+          existing.pendingCompactHandoff = true
+        }
+      }
+      return { summary: fallback, compactedNative: false, deferred: true }
+    }
+
+    if (existing?.resetLock) {
+      return { summary: fallback, compactedNative: false }
+    }
+
+    // Only touch `agy acp` when this OpenCode session actually owns prior ACP
+    // conversation history (active dispatched session or persisted acpSessionId).
+    let hasBackingHistory = false
+    if (existing?.acpSessionId) {
+      hasBackingHistory = existing.acpSessionHasDispatchedPrompt === true
+    } else {
+      const storedId = await this.runStorageGet(sessionID)
+      hasBackingHistory = Boolean(storedId)
+    }
+    if (!hasBackingHistory) {
+      return { summary: fallback, compactedNative: false }
+    }
+
+    const s = existing ?? this.getOrCreateSession(sessionID)
+    if (
+      s.hasPromptSinceLastCompact === false &&
+      !s.pendingNativeCompact &&
+      !s.pendingCompactHandoff
+    ) {
+      return { summary: fallback, compactedNative: false }
+    }
+
+    if (options.modelID) {
+      await this.loadPersistedCooldown()
+      if (this.cooldownForModel(options.modelID)) {
+        return { summary: fallback, compactedNative: false }
+      }
+    }
+
+    const outcome = await this.runNativeCompact(s, {
+      modelID: options.modelID,
+      variant: options.variant,
+    })
+    if (outcome.compactedNative) {
+      return {
+        summary: outcome.summary ?? fallback,
+        compactedNative: true,
+      }
+    }
+    if (outcome.unsupported && !this.disposed && !s.activeTurn && !s.resetLock) {
+      // Older `agy` (< 1.3.5) without `/compact`: rotate to a fresh ACP session
+      // on the same live proc so the next turn hands off the compacted summary
+      // and resets context occupancy instead of looping auto-compaction.
+      await this.softResetForHandoff(sessionID)
+      s.pendingFreshHandoff = true
+      s.hasPromptSinceLastCompact = false
+    }
+    return { summary: fallback, compactedNative: false }
   }
 
   private cancelPendingPermissions(turn: ActiveTurn): void {
@@ -3482,6 +3980,7 @@ export class SessionBridgeManager {
           sandbox: this.pluginConfig.sandbox,
           ...(extraDirs.length > 0 ? { extraDirs } : {}),
           onUpdate: (sid, update) => {
+            this.recordProcAvailableCompact(proc, sid, update)
             if (s.proc === proc && s.acpSessionId === sid) this.handleAcpUpdate(s, update)
           },
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
@@ -3804,8 +4303,10 @@ export class SessionBridgeManager {
           s.deliveredApiFromLiveList = undefined
           s.deliveredApiInstructionsVersion = 0
           s.acpSessionHasDispatchedPrompt = undefined
+          s.nativeCompactSupported = undefined
         } else if (!s.proc) {
           s.systemPromptAppendSupported = undefined
+          s.nativeCompactSupported = undefined
         }
         await proc.dispose()
         if (leasedAcpSessionId) {
@@ -3876,6 +4377,7 @@ export class SessionBridgeManager {
     s.deliveredApiFromLiveList = undefined
     s.deliveredApiInstructionsVersion = 0
     s.acpSessionHasDispatchedPrompt = undefined
+    s.nativeCompactSupported = undefined
     s.lastModelId = undefined
     s.lastModeApplied = undefined
     s.settlingPrompt = undefined
@@ -4383,6 +4885,20 @@ export class SessionBridgeManager {
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
     if (s.activeTurn) s.activeTurn.promptActivity = true
     const kind = update.sessionUpdate
+    if (kind === "available_commands_update") {
+      const rawCommands = update.availableCommands ?? update.available_commands
+      if (Array.isArray(rawCommands)) {
+        s.nativeCompactSupported = rawCommands.some(
+          (cmd) =>
+            cmd &&
+            typeof cmd === "object" &&
+            typeof cmd.name === "string" &&
+            cmd.name.trim().replace(/^\//, "").toLowerCase() === "compact",
+        )
+      }
+      return
+    }
+
     if (kind === "current_mode_update") {
       const parsed = parseAcpMode(update.currentModeId ?? update.modeId ?? update.mode)
       if (parsed) {
@@ -4399,6 +4915,7 @@ export class SessionBridgeManager {
     }
 
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
+      if (s.compactingNative) return
       const title = update.title.trim()
       if (s.lastTitleSent !== title) {
         s.lastTitleSent = title
@@ -4412,6 +4929,10 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
+      // During native `/compact`, `agy` pushes the summarization call's pre-compact
+      // context size; ignore it so live UI telemetry isn't overwritten with stale
+      // high occupancy right before compaction finishes.
+      if (s.compactingNative) return
       // `usage_update.used` reports live context-window occupancy (mostly cached
       // prefix), NOT turn billing usage. Never feed it into uncached input
       // tokens; expose it as live telemetry for the ComposerPill / popover and
@@ -4876,10 +5397,15 @@ export class SessionBridgeManager {
       delta.sumUsage ?? delta.usage,
     )
     this.updateSessionContextFromGenMetadata(s, delta.usage, true)
-    return buildUsage(delta.usage)
+    const built = buildUsage(delta.usage)
+    return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(built) : built
   }
 
   private resolveTurnUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
+    const finishUsage = (raw?: AcpPromptResult["usage"]): LanguageModelV3Usage => {
+      const built = buildUsage(raw)
+      return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(built) : built
+    }
     const acpSid = turn.acpSessionId ?? s.acpSessionId
     const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
     // Prefer SQLite `gen_metadata` first (even on normal `end_turn`) because
@@ -4897,7 +5423,7 @@ export class SessionBridgeManager {
       }
       if (hasPromptUsageMetrics(dbDelta)) {
         this.updateSessionContextFromGenMetadata(s, dbDelta, false)
-        return buildUsage(dbDelta)
+        return finishUsage(dbDelta)
       }
     }
 
@@ -4909,14 +5435,14 @@ export class SessionBridgeManager {
       if (raw && turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
         raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
       }
-      return buildUsage(raw)
+      return finishUsage(raw)
     }
     if (!turn.emittedIntermediateUsage && hasPromptUsageMetrics(rpcUsage)) {
       let raw: AcpPromptResult["usage"] = rpcUsage
       if (raw && turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
         raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
       }
-      return buildUsage(raw)
+      return finishUsage(raw)
     }
     return buildUsage()
   }
@@ -4955,6 +5481,9 @@ export class SessionBridgeManager {
     } catch {}
     if (s.activeTurn === turn) {
       s.activeTurn = undefined
+    }
+    if (s.pendingNativeCompact) {
+      this.flushDeferredNativeCompact(s)
     }
     this.notifyChanged(s.sessionID)
   }
@@ -5661,6 +6190,14 @@ export class SessionBridgeManager {
           // follow-up still joins it rather than racing past.
         }
 
+        // Wait for any in-flight native `/compact` (e.g. deferred after a mid-turn
+        // auto-compaction) so the follow-up prompt runs against the freshly compacted
+        // trajectory instead of racing on the same `acpSessionId`.
+        if (s.compactingPromise) {
+          await bridge.waitForCompactingBarrier(s, options.abortSignal)
+        }
+        options.abortSignal?.throwIfAborted()
+
         // The settling prompt may have tripped a pool breaker while we waited:
         // recheck AFTER the barrier (and before ensureAcpSession) so the
         // follow-up is blocked for that pool while unrelated pools proceed.
@@ -5687,12 +6224,18 @@ export class SessionBridgeManager {
         if (needsDesyncReset) {
           s.pendingDesyncReset = false
         }
+        const needsCompactHandoff = s.pendingCompactHandoff === true
+        if (needsCompactHandoff) {
+          s.pendingCompactHandoff = false
+        }
         const needsHandoff =
           needsDesyncReset ||
+          needsCompactHandoff ||
           (!continuingSteerSameSession && hasUnseenNonAcpAssistantHistory(options.prompt))
         if (needsHandoff) {
+          s.pendingNativeCompact = false
           await bridge.softResetForHandoff(sessionID)
-          if (needsDesyncReset) {
+          if (needsDesyncReset || needsCompactHandoff) {
             s.pendingFreshHandoff = true
           }
         } else if (s.deferHandoffStorage && s.pendingFreshHandoff &&
@@ -5793,6 +6336,40 @@ export class SessionBridgeManager {
           }
         }
 
+        // Consume any deferred native `/compact` that couldn't run at turn end
+        // (e.g. previous turn was interrupted/steered before `finalizeTurnStop`).
+        if (freshSession || needsHandoff) {
+          s.pendingNativeCompact = false
+        } else if (
+          s.pendingNativeCompact &&
+          s.acpSessionHasDispatchedPrompt &&
+          !options.abortSignal?.aborted
+        ) {
+          const deferredOutcome = await bridge.runNativeCompact(s, { modelID, variant })
+          options.abortSignal?.throwIfAborted()
+          if (deferredOutcome.unsupported) {
+            await bridge.softResetForHandoff(sessionID)
+            s.pendingFreshHandoff = true
+            const rotated = await bridge.ensureAcpSession(s, { forkPrompt: options.prompt })
+            proc = rotated.proc
+            acpSessionId = rotated.acpSessionId
+            freshSession = true
+            ensuredGeneration = s.startGeneration
+            await configureModel()
+          } else if (isStaleInstall()) {
+            const retry = await bridge.ensureAcpSession(s, { forkPrompt: options.prompt })
+            proc = retry.proc
+            acpSessionId = retry.acpSessionId
+            freshSession = freshSession || retry.freshSession
+            if (retry.freshSession) s.pendingFreshHandoff = true
+            ensuredGeneration = s.startGeneration
+            await configureModel()
+            if (isStaleInstall()) {
+              throw new StaleAcpStartError()
+            }
+          }
+        }
+
         // T3-Code-style create_with_handoff: plain-text-only history when
         // switching back after normal-model turns, else raw thin prompt.
         // Zero outer system prompt, zero tool schemas, zero tool/reasoning replay.
@@ -5863,6 +6440,7 @@ export class SessionBridgeManager {
                 if (preamble !== undefined) blocks.unshift({ type: "text", text: preamble })
               }
               s.acpSessionHasDispatchedPrompt = true
+              s.hasPromptSinceLastCompact = true
               try {
                 turn.usageDbBaselineMaxIdx = bridge.readUsageDbBaselineFn(attemptId)
                 turn.usageDbCursorMaxIdx = turn.usageDbBaselineMaxIdx

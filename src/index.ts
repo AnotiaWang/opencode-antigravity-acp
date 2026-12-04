@@ -381,20 +381,28 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Keep outer OpenCode compaction local: agy acp manages its own native
-      // context window and should not receive synthetic summary turns.
+      // Delegate compaction to the bridge: runs `agy acp`'s native `/compact`
+      // when supported (`agy >= 1.3.5` / `available_commands_update`), defers
+      // mid-turn relay compactions until turn stop while suppressing overflow
+      // loops, and rotates older `agy` sessions cleanly via handoff.
       yield* ctx.session.hook(
         "compaction",
         (input) =>
-          Effect.sync(() => {
+          Effect.promise(async () => {
             if (input.result) return
             const nonNotice = (input.messages as any[]).filter(
               (m) => m?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
             )
+            const fallbackSummary = buildLocalCompactionSummary(
+              nonNotice.length > 0 ? nonNotice : (input.messages as any[]),
+            )
+            const res = await bridge.compactSession(String(input.sessionID), {
+              modelID: input.model?.id ? String(input.model.id) : undefined,
+              variant: input.model?.variant ? String(input.model.variant) : undefined,
+              fallbackSummary,
+            })
             input.result = {
-              summary: buildLocalCompactionSummary(
-                nonNotice.length > 0 ? nonNotice : (input.messages as any[]),
-              ),
+              summary: res.summary,
             }
           }),
         { providerID: ACP_PROVIDER_ID as any },
