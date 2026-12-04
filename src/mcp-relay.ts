@@ -145,6 +145,26 @@ function enumContains(values: readonly unknown[], candidate: unknown): boolean {
   return false
 }
 
+function isArraySchemaType(type: unknown): boolean {
+  if (typeof type === "string") return type.toLowerCase() === "array"
+  if (Array.isArray(type)) {
+    return type.some((t) => typeof t === "string" && t.toLowerCase() === "array")
+  }
+  return false
+}
+
+function hasExplicitSchemaShape(node: Record<string, unknown>): boolean {
+  return (
+    node.type !== undefined ||
+    node.anyOf !== undefined ||
+    node.oneOf !== undefined ||
+    node.allOf !== undefined ||
+    node.$ref !== undefined ||
+    node.enum !== undefined ||
+    "const" in node
+  )
+}
+
 function sanitizeSchemaNode(
   node: Record<string, unknown>,
   seenSchemas: WeakMap<object, Record<string, unknown>>,
@@ -207,6 +227,33 @@ function sanitizeSchemaNode(
     }
   }
 
+  if (isArraySchemaType(out.type)) {
+    const items = out.items
+    if (Array.isArray(items)) {
+      if (items.length === 0) {
+        out.items = { type: "string" }
+      }
+    } else if (isPlainRecord(items)) {
+      if (!hasExplicitSchemaShape(items)) {
+        out.items = isPlainRecord(items.properties)
+          ? { ...items, type: "object" }
+          : { ...items, type: "string" }
+      }
+    } else {
+      const prefixFirst =
+        Array.isArray(out.prefixItems) &&
+        out.prefixItems.length === 1 &&
+        isPlainRecord(out.prefixItems[0])
+          ? out.prefixItems[0]
+          : undefined
+      if (prefixFirst && hasExplicitSchemaShape(prefixFirst)) {
+        out.items = cloneValue(prefixFirst, new WeakMap())
+      } else {
+        out.items = { type: "string" }
+      }
+    }
+  }
+
   return out
 }
 
@@ -217,6 +264,10 @@ function sanitizeSchemaNode(
  * - Drops `enum` entirely if no valid values remain.
  * - Drops `default` when `default === ""` (under an `enum`) or when `enum` was
  *   modified and `default` is no longer present in the sanitized `enum`.
+ * - Backfills Gemini-required `items` on `type: "array"` schemas when missing,
+ *   empty, boolean/null, or untyped (deriving from single-element `prefixItems`,
+ *   inferring `type: "object"` when `items.properties` exists, or defaulting to
+ *   `{ type: "string" }`).
  */
 export function sanitizeMcpInputSchema(schema: unknown): Record<string, unknown> {
   if (!isPlainRecord(schema)) {

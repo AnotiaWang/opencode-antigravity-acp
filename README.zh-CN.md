@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.23-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.24-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -60,7 +60,7 @@ opencode service restart
 | `dedup` | 适用于 **CC Switch** 或共享 MCP 配置场景。自动发现 `agy` 全局、工作区（`.agents`/`.agent`/`_agents`/`_agent`）及已启用插件的 MCP 配置，按层级匹配去重（归一化名称 → 远程 URL，含跨传输 `mcp-remote <url>` → 规范化 stdio 命令与参数）。自动直连非重复的 OpenCode MCP，跳过重复项，保持 `ctx.mcp` 只读，并在 `oc` 中转中过滤重复的 `agy` 与直连 `<server>_*` 工具。 |
 | `all` | 无论 `agy` 是否重复，均直连全部已启用的 OpenCode MCP 服务（并从 `oc` 中转中排除）。 |
 
-远程 HTTP MCP 工具 schema（连同 `oc` 中转 schema）会经由插件的认证本地回环代理自动做 Gemini 兼容性清理，自动移除非法空 `enum` 数组，并对非 `tools/list` 流量保持透明流式透传。
+远程 HTTP MCP 工具 schema（连同 `oc` 中转 schema）会经由插件的认证本地回环代理自动做 Gemini 兼容性清理，自动移除非法空 `enum` 条目并补齐 `type: "array"` 缺失的 `items` 定义，并对非 `tools/list` 流量保持透明流式透传。
 
 > `agy acp` 对直连 MCP 共享约 20k token 的急切加载 schema 预算——建议优先使用 `dedup` 或 `manual`，避免工具被截断丢弃。
 

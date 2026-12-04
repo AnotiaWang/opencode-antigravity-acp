@@ -366,6 +366,206 @@ describe("Gemini JSON Schema sanitizer", () => {
       await relay.stop()
     }
   })
+
+  test("backfills missing items on type:array parameters (e.g. 3000_generate_hailuo_video) without mutating input", () => {
+    const original = {
+      type: "object",
+      required: ["app_id", "video_type"],
+      properties: {
+        app_id: { type: "string", description: "调用方的 app_id" },
+        video_type: { type: "string", enum: ["start_end", "subject_reference"] },
+        reference_audio: {
+          description: "参考音频列表，不可单独传入（需搭配参考图或参考视频），subject_reference 模式使用",
+          type: "array",
+        },
+        reference_image: {
+          description: "参考图列表，最多 9 张，subject_reference 模式使用",
+          type: "array",
+        },
+        reference_video: {
+          description: "参考视频列表，subject_reference 模式使用",
+          type: "array",
+        },
+      },
+    }
+    const snapshot = structuredClone(original)
+
+    const sanitized = sanitizeMcpInputSchema(original)
+    expect(original).toEqual(snapshot)
+
+    const props = sanitized.properties as Record<string, any>
+    expect(props.reference_audio).toEqual({
+      description: "参考音频列表，不可单独传入（需搭配参考图或参考视频），subject_reference 模式使用",
+      type: "array",
+      items: { type: "string" },
+    })
+    expect(props.reference_image).toEqual({
+      description: "参考图列表，最多 9 张，subject_reference 模式使用",
+      type: "array",
+      items: { type: "string" },
+    })
+    expect(props.reference_video).toEqual({
+      description: "参考视频列表，subject_reference 模式使用",
+      type: "array",
+      items: { type: "string" },
+    })
+  })
+
+  test("handles empty/untyped/invalid array items, nested arrays, type unions, prefixItems, and cyclic array schemas", () => {
+    const selfArray: any = { type: "array" }
+    selfArray.items = selfArray
+
+    const schema: any = {
+      type: "object",
+      properties: {
+        emptyObjItems: { type: "array", items: {} },
+        descOnlyItems: { type: "array", items: { description: "inner URL" } },
+        implicitObjectItems: {
+          type: "array",
+          items: { properties: { id: { type: "string" } } },
+        },
+        nullItems: { type: "array", items: null },
+        boolItemsTrue: { type: "array", items: true },
+        boolItemsFalse: { type: "array", items: false },
+        emptyTupleItems: { type: "array", items: [] },
+        prunedEmptyEnumItems: { type: "array", items: { enum: [""] } },
+        nestedArrays: { type: "array", items: { type: "array" } },
+        nullableArray: { type: ["array", "null"] },
+        uppercaseArray: { type: "ARRAY" },
+        singlePrefixItem: {
+          type: "array",
+          prefixItems: [{ type: "number", default: "", enum: ["", 1, 2] }],
+        },
+        multiPrefixItems: {
+          type: "array",
+          prefixItems: [{ type: "string" }, { type: "number" }],
+        },
+        validNumberItems: { type: "array", items: { type: "number" } },
+        validRefItems: { type: "array", items: { $ref: "#/$defs/Item" } },
+        validUnionItems: {
+          type: "array",
+          items: { anyOf: [{ type: "string" }, { type: "number" }] },
+        },
+        validConstItems: { type: "array", items: { const: "fixed" } },
+        cyclicArray: selfArray,
+      },
+      $defs: {
+        Item: { type: "array" },
+      },
+    }
+
+    const out = sanitizeMcpInputSchema(schema) as any
+    const props = out.properties
+
+    expect(props.emptyObjItems.items).toEqual({ type: "string" })
+    expect(props.descOnlyItems.items).toEqual({ description: "inner URL", type: "string" })
+    expect(props.implicitObjectItems.items).toEqual({
+      type: "object",
+      properties: { id: { type: "string" } },
+    })
+    expect(props.nullItems.items).toEqual({ type: "string" })
+    expect(props.boolItemsTrue.items).toEqual({ type: "string" })
+    expect(props.boolItemsFalse.items).toEqual({ type: "string" })
+    expect(props.emptyTupleItems.items).toEqual({ type: "string" })
+    expect(props.prunedEmptyEnumItems.items).toEqual({ type: "string" })
+    expect(props.nestedArrays).toEqual({
+      type: "array",
+      items: { type: "array", items: { type: "string" } },
+    })
+    expect(props.nullableArray).toEqual({
+      type: ["array", "null"],
+      items: { type: "string" },
+    })
+    expect(props.uppercaseArray).toEqual({
+      type: "ARRAY",
+      items: { type: "string" },
+    })
+    expect(props.singlePrefixItem.items).toEqual({ type: "number", enum: [1, 2] })
+    expect(props.multiPrefixItems.items).toEqual({ type: "string" })
+    expect(props.validNumberItems.items).toEqual({ type: "number" })
+    expect(props.validRefItems.items).toEqual({ $ref: "#/$defs/Item" })
+    expect(props.validUnionItems.items).toEqual({
+      anyOf: [{ type: "string" }, { type: "number" }],
+    })
+    expect(props.validConstItems.items).toEqual({ const: "fixed" })
+    expect(props.cyclicArray.items).toBe(props.cyclicArray)
+    expect(out.$defs.Item).toEqual({ type: "array", items: { type: "string" } })
+  })
+
+  test("sanitizeToolsListPayload, sanitizeSseToolsListBody, and loopback proxy backfill missing array items", async () => {
+    const toolsListPayload = {
+      jsonrpc: "2.0",
+      id: 1,
+      result: {
+        tools: [
+          {
+            name: "3000_generate_hailuo_video",
+            description: "Hailuo video tool",
+            inputSchema: {
+              type: "object",
+              properties: {
+                reference_image: { type: "array", description: "images" },
+                reference_video: { type: "array", description: "videos" },
+                reference_audio: { type: "array", description: "audios" },
+              },
+            },
+          },
+        ],
+      },
+    }
+
+    const sanitizedJson = sanitizeToolsListPayload(toolsListPayload) as any
+    expect(sanitizedJson.result.tools[0].inputSchema.properties.reference_image.items).toEqual({
+      type: "string",
+    })
+
+    const sanitizedSse = sanitizeSseToolsListBody(
+      `event: message\ndata: ${JSON.stringify(toolsListPayload)}\n\n`,
+    )
+    const sseDataLine = sanitizedSse
+      .split("\n")
+      .find((line) => line.startsWith("data:"))!
+      .slice(5)
+      .trim()
+    const parsedSse = JSON.parse(sseDataLine)
+    expect(parsedSse.result.tools[0].inputSchema.properties.reference_video.items).toEqual({
+      type: "string",
+    })
+    expect(parsedSse.result.tools[0].inputSchema.properties.reference_audio.items).toEqual({
+      type: "string",
+    })
+
+    const upstream = await startTestServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify(toolsListPayload))
+    })
+    const relay = new McpRelayServer({
+      getTools: () => [],
+      callTool: async () => ({ content: [{ type: "text", text: "ok" }] }),
+    })
+
+    await relay.start()
+    try {
+      const proxyUrl = relay.registerHttpProxy("3000", { url: upstream.url })
+      const resp = await fetch(proxyUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...Object.fromEntries(relay.authHeaders().map((h) => [h.name, h.value])),
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      })
+      expect(resp.status).toBe(200)
+      const body = (await resp.json()) as any
+      const props = body.result.tools[0].inputSchema.properties
+      expect(props.reference_image.items).toEqual({ type: "string" })
+      expect(props.reference_video.items).toEqual({ type: "string" })
+      expect(props.reference_audio.items).toEqual({ type: "string" })
+    } finally {
+      await relay.stop()
+      await upstream.close()
+    }
+  })
 })
 
 describe("Authenticated loopback HTTP MCP sanitizing proxy", () => {

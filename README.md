@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.23-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.24-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -60,7 +60,7 @@ Control how OpenCode MCP servers (`local` stdio / `remote` HTTP) attach directly
 | `dedup` | Ideal for **CC Switch** and shared MCP setups. Discovers active `agy` global, workspace (`.agents`/`.agent`/`_agents`/`_agent`), and enabled-plugin MCP configs with tiered matching (normalized name → remote URL incl. cross-transport `mcp-remote <url>` → canonical stdio command/args). Auto-attaches non-duplicate OpenCode MCPs, skips duplicates, keeps `ctx.mcp` read-only, and filters duplicate `agy` and direct `<server>_*` tools out of the `oc` relay. |
 | `all` | Attaches all enabled OpenCode MCP servers directly regardless of `agy` duplicates (excluding them from the `oc` relay). |
 
-Remote HTTP MCP tool schemas (alongside `oc` relay schemas) are automatically sanitized for Gemini compatibility through the plugin's authenticated local loopback proxy, stripping invalid empty `enum` entries while streaming non-`tools/list` traffic transparently.
+Remote HTTP MCP tool schemas (alongside `oc` relay schemas) are automatically sanitized for Gemini compatibility through the plugin's authenticated local loopback proxy, stripping invalid empty `enum` entries and backfilling missing `items` on `type: "array"` parameters while streaming non-`tools/list` traffic transparently.
 
 > `agy acp` shares a ~20k-token eager schema budget across direct MCPs — prefer `dedup` or `manual` to avoid dropped tools.
 
