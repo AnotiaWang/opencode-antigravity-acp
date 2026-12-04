@@ -66,6 +66,7 @@ import {
 } from "./host-instructions.js"
 import {
   DEFAULT_CONTEXT_LIMIT,
+  DEFAULT_OUTPUT_LIMIT,
   normalizeExtraDirs,
   parseAcpMode,
   parseMcpPassthroughMode,
@@ -85,10 +86,13 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
+  hasCompactionCheckpointInPrompt,
   hasTrailingUserMessageAfterToolResults,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
+  isCompactionCheckpointOnlyPrompt,
   isSyntheticRestartAfterError,
+  type ExtractedToolResult,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
@@ -326,6 +330,21 @@ interface ActiveTurn {
    * auto-compaction on every tool call before deferred native `/compact` runs.
    */
   suppressContextOverflowUsage?: boolean
+  /**
+   * Latest intermediate step usage whose input occupancy was proactively
+   * suppressed on `finish: "tool-calls"` to prevent mid-turn auto-compaction.
+   * Restored on terminal `finish: "stop"` if no newer `gen_metadata` row lands.
+   */
+  lastSuppressedIntermediateUsage?: AcpPromptResult["usage"]
+  /**
+   * True when OpenCode invoked `compaction` while this turn was paused on
+   * relayed tool calls (`dispatchedCallIds`). Allows the immediately following
+   * `doStream()` to recover tool results flattened out of `options.prompt` by
+   * OpenCode v2's `<conversation-checkpoint>` wrapper.
+   */
+  midTurnCompacted?: boolean
+  /** Snapshot of completed/errored relayed tool results taken during mid-turn compaction. */
+  compactedToolResults?: Map<string, ExtractedToolResult>
 }
 
 interface AcpSessionOwner {
@@ -342,6 +361,7 @@ interface BridgeSession {
   acpSessionId?: string
   proc?: AcpProcess
   lastModelId?: string
+  lastOpenCodeModelId?: string
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
@@ -3156,9 +3176,14 @@ export class SessionBridgeManager {
 
     // Mid-turn (e.g. MCP relay tool-calls pause): cannot send a concurrent
     // `session/prompt` on the same `acpSessionId`. Defer native compaction to
-    // turn completion and suppress overflow occupancy for the rest of this turn.
+    // turn completion, suppress overflow occupancy for the rest of this turn,
+    // and snapshot any already-completed relayed tool results from OpenCode's
+    // session context in case OpenCode's `<conversation-checkpoint>` drops the
+    // `role: "tool"` parts from the next `doStream()` prompt.
     if (existing?.activeTurn) {
-      existing.activeTurn.suppressContextOverflowUsage = true
+      const activeTurn = existing.activeTurn
+      activeTurn.suppressContextOverflowUsage = true
+      activeTurn.midTurnCompacted = true
       if (existing.proc && !existing.proc.isClosed && existing.acpSessionId) {
         if (this.canRunNativeCompact(existing, existing.proc)) {
           if (!this.isNativeCompactInFailureBackoff(existing)) {
@@ -3166,6 +3191,19 @@ export class SessionBridgeManager {
           }
         } else {
           existing.pendingCompactHandoff = true
+        }
+      }
+      if (activeTurn.dispatchedCallIds.size > 0) {
+        const snapshotted = await this.snapshotDispatchedToolResultsFromContext(
+          sessionID,
+          activeTurn.dispatchedCallIds,
+        )
+        if (snapshotted.size > 0 && existing.activeTurn === activeTurn) {
+          const merged = new Map(activeTurn.compactedToolResults ?? [])
+          for (const [id, result] of snapshotted) {
+            merged.set(id, result)
+          }
+          activeTurn.compactedToolResults = merged
         }
       }
       return { summary: fallback, compactedNative: false, deferred: true }
@@ -5263,8 +5301,61 @@ export class SessionBridgeManager {
     turn.activeNativeTools.clear()
   }
 
-  private resolveContextWindowLimit(s: BridgeSession): number {
-    const modelId = s.lastModelId
+  private async snapshotDispatchedToolResultsFromContext(
+    sessionID: string,
+    expectedCallIds: ReadonlySet<string>,
+  ): Promise<Map<string, ExtractedToolResult>> {
+    const results = new Map<string, ExtractedToolResult>()
+    if (expectedCallIds.size === 0) return results
+    const contextMessages = await this.readSessionContext(sessionID)
+    if (!Array.isArray(contextMessages) || contextMessages.length === 0) return results
+
+    for (let i = contextMessages.length - 1; i >= 0; i--) {
+      const msg = contextMessages[i] as any
+      if (!msg || msg.type !== "assistant" || !Array.isArray(msg.content)) continue
+      for (const part of msg.content) {
+        if (!part || part.type !== "tool" || typeof part.id !== "string") continue
+        if (!expectedCallIds.has(part.id) || results.has(part.id)) continue
+        const state = part.state
+        if (!state || typeof state !== "object") continue
+        if (state.status !== "completed" && state.status !== "error") continue
+
+        const blocks: Array<{ readonly type: "text"; readonly text: string }> = []
+        if (Array.isArray(state.content)) {
+          for (const item of state.content) {
+            if (!item || typeof item !== "object") continue
+            if (item.type === "text" && typeof item.text === "string") {
+              blocks.push({ type: "text", text: item.text })
+            } else if (item.type === "file") {
+              const mime = typeof item.mime === "string" ? item.mime : "application/octet-stream"
+              const name = typeof item.name === "string" && item.name ? `: ${item.name}` : ""
+              blocks.push({ type: "text", text: `[Attachment ${mime}${name}]` })
+            }
+          }
+        }
+        if (blocks.length === 0) {
+          const fallbackText =
+            state.status === "error"
+              ? String(state.error?.message || "Tool execution failed")
+              : ""
+          blocks.push({ type: "text", text: fallbackText })
+        }
+        results.set(part.id, {
+          text: blocks.map((b) => b.text).join("\n"),
+          content: blocks,
+          isError: state.status === "error",
+        })
+      }
+      if (results.size >= expectedCallIds.size) break
+    }
+    return results
+  }
+
+  private resolveSessionTokenLimits(s: BridgeSession): {
+    readonly context: number
+    readonly output: number
+  } {
+    const modelId = s.lastOpenCodeModelId ?? s.lastModelId
     const matched = modelId
       ? this.catalog.find(
           (m) =>
@@ -5274,9 +5365,34 @@ export class SessionBridgeManager {
         )
       : undefined
     if (matched) {
-      return resolveModelLimits(matched, this.pluginConfig).context
+      return resolveModelLimits(matched, this.pluginConfig)
     }
-    return this.pluginConfig.contextLimit ?? DEFAULT_CONTEXT_LIMIT
+    if (modelId) {
+      return resolveModelLimits({ id: modelId }, this.pluginConfig)
+    }
+    return {
+      context: this.pluginConfig.contextLimit ?? DEFAULT_CONTEXT_LIMIT,
+      output: this.pluginConfig.outputLimit ?? DEFAULT_OUTPUT_LIMIT,
+    }
+  }
+
+  private resolveContextWindowLimit(s: BridgeSession): number {
+    return this.resolveSessionTokenLimits(s).context
+  }
+
+  /**
+   * Conservative token ceiling for intermediate `finish: "tool-calls"` relay
+   * steps. OpenCode checks auto-compaction overflow after every `tool-calls`
+   * step against `context - compaction.buffer` (or `context - output`), and a
+   * mid-turn compaction inserts a `<conversation-checkpoint>` that strips
+   * structured `tool-result` parts from the next `doStream()` call, killing the
+   * in-flight ACP turn. Suppressing input occupancy on intermediate steps once
+   * a step reaches this ceiling defers auto-compaction cleanly until `finish: "stop"`.
+   */
+  private midTurnSafeInputCeiling(s: BridgeSession): number {
+    const { context, output } = this.resolveSessionTokenLimits(s)
+    const reserve = Math.max(output, Math.round(context * 0.25))
+    return Math.max(0, context - reserve)
   }
 
   private handleUsageUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
@@ -5391,14 +5507,46 @@ export class SessionBridgeManager {
     }
     if (!delta || !hasPromptUsageMetrics(delta.usage)) return buildUsage()
     turn.usageDbCursorMaxIdx = delta.maxIdx
+    this.updateSessionContextFromGenMetadata(s, delta.usage, true)
+    const built = buildUsage(delta.usage)
+    const stepTotal = (built.inputTokens.total ?? 0) + (built.outputTokens.total ?? 0)
+    const suppressForMidTurnSafety =
+      turn.suppressContextOverflowUsage === true || stepTotal >= this.midTurnSafeInputCeiling(s)
+
+    if (suppressForMidTurnSafety) {
+      turn.lastSuppressedIntermediateUsage = delta.usage
+      const emittedOutputSlice: AcpPromptResult["usage"] = {
+        inputTokens: 0,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        outputTokens: delta.usage.outputTokens,
+        thoughtTokens: delta.usage.thoughtTokens,
+      }
+      const sumSource = delta.sumUsage ?? delta.usage
+      const emittedSumOutputSlice: AcpPromptResult["usage"] = {
+        inputTokens: 0,
+        cachedReadTokens: 0,
+        cachedWriteTokens: 0,
+        outputTokens: sumSource.outputTokens,
+        thoughtTokens: sumSource.thoughtTokens,
+      }
+      turn.emittedIntermediateUsage = mergePromptUsage(
+        turn.emittedIntermediateUsage,
+        emittedOutputSlice,
+      )
+      turn.emittedIntermediateSumUsage = sumPromptUsage(
+        turn.emittedIntermediateSumUsage,
+        emittedSumOutputSlice,
+      )
+      return this.suppressInputOccupancy(built)
+    }
+
     turn.emittedIntermediateUsage = mergePromptUsage(turn.emittedIntermediateUsage, delta.usage)
     turn.emittedIntermediateSumUsage = sumPromptUsage(
       turn.emittedIntermediateSumUsage,
       delta.sumUsage ?? delta.usage,
     )
-    this.updateSessionContextFromGenMetadata(s, delta.usage, true)
-    const built = buildUsage(delta.usage)
-    return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(built) : built
+    return built
   }
 
   private resolveTurnUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
@@ -5428,6 +5576,27 @@ export class SessionBridgeManager {
     }
 
     const rpcUsage = turn.promptResult?.usage
+    // If intermediate relay steps proactively suppressed high input occupancy
+    // and no newer `gen_metadata` row landed before turn stop, restore the real
+    // latest-step input occupancy here so `finish: "stop"` triggers clean idle
+    // compaction instead of reporting 0 or falling back to a multi-step RPC sum.
+    if (turn.lastSuppressedIntermediateUsage) {
+      const last = turn.lastSuppressedIntermediateUsage
+      const tailFromRpc =
+        turn.promptSettled && turn.allPromptsHadUsage && rpcUsage && hasPromptUsageMetrics(rpcUsage)
+          ? turn.emittedIntermediateSumUsage
+            ? subtractPromptUsage(rpcUsage, turn.emittedIntermediateSumUsage)
+            : rpcUsage
+          : undefined
+      return finishUsage({
+        inputTokens: last.inputTokens,
+        cachedReadTokens: last.cachedReadTokens,
+        cachedWriteTokens: last.cachedWriteTokens,
+        outputTokens: tailFromRpc?.outputTokens ?? 0,
+        thoughtTokens: tailFromRpc?.thoughtTokens ?? 0,
+      })
+    }
+
     if (turn.promptSettled && turn.allPromptsHadUsage && rpcUsage && hasPromptUsageMetrics(rpcUsage)) {
       let raw = turn.emittedIntermediateSumUsage
         ? subtractPromptUsage(rpcUsage, turn.emittedIntermediateSumUsage)
@@ -5956,20 +6125,51 @@ export class SessionBridgeManager {
         }
         const sessionID = rawSessionID
         const s = bridge.getOrCreateSession(sessionID)
+        s.lastOpenCodeModelId = modelID
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         let continuingSteerSameSession = false
         const existingTurn = s.activeTurn
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
-          const matchedResults = extractToolResultsFromPrompt(
+          let matchedResults = extractToolResultsFromPrompt(
             options.prompt,
             existingTurn.dispatchedCallIds,
           )
+          let recoveredFromMidTurnCompaction = false
+          if (
+            matchedResults.size === 0 &&
+            existingTurn.midTurnCompacted &&
+            hasCompactionCheckpointInPrompt(options.prompt)
+          ) {
+            const recovered = new Map(existingTurn.compactedToolResults ?? [])
+            if (recovered.size < existingTurn.dispatchedCallIds.size) {
+              const liveSnapshot = await bridge.snapshotDispatchedToolResultsFromContext(
+                sessionID,
+                existingTurn.dispatchedCallIds,
+              )
+              for (const [id, result] of liveSnapshot) {
+                if (!recovered.has(id)) recovered.set(id, result)
+              }
+            }
+            existingTurn.compactedToolResults = undefined
+            existingTurn.midTurnCompacted = false
+            options.abortSignal?.throwIfAborted()
+            if (
+              recovered.size > 0 &&
+              s.activeTurn === existingTurn &&
+              existingTurn.dispatchedCallIds.size > 0
+            ) {
+              matchedResults = recovered
+              recoveredFromMidTurnCompaction = true
+            }
+          }
           if (matchedResults.size > 0) {
-            const hasTrailingUser = hasTrailingUserMessageAfterToolResults(
-              options.prompt,
-              existingTurn.dispatchedCallIds,
-            )
+            const hasTrailingUser = recoveredFromMidTurnCompaction
+              ? !isCompactionCheckpointOnlyPrompt(options.prompt)
+              : hasTrailingUserMessageAfterToolResults(
+                  options.prompt,
+                  existingTurn.dispatchedCallIds,
+                )
             if (!hasTrailingUser) {
               const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
                 while (existingTurn.bufferedParts.length > 0) {

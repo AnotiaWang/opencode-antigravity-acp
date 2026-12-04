@@ -1152,6 +1152,73 @@ function stripLiveSessionCheckpointText(
   return trailingUserContent.length > 0 ? trailingUserContent.join("\n\n") : undefined
 }
 
+const SANITIZED_COMPACTION_SUMMARY_PREFIX = "[Prior conversation summary]"
+const SANITIZED_COMPACTION_CHECKPOINT_TEXT = "[Prior conversation checkpoint]"
+
+function isCompactionOnlyTextPart(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  if (
+    trimmed === SANITIZED_COMPACTION_CHECKPOINT_TEXT ||
+    trimmed.startsWith(`${SANITIZED_COMPACTION_SUMMARY_PREFIX}\n`) ||
+    trimmed === SANITIZED_COMPACTION_SUMMARY_PREFIX
+  ) {
+    return true
+  }
+  const cp = parseOpenCodeCheckpoint(trimmed)
+  if (!cp) return false
+  return cp.trailing.length === 0
+}
+
+/**
+ * Returns true when `prompt` represents a post-compaction continuation whose
+ * non-system messages contain only OpenCode's compaction checkpoint wrapper
+ * (`<conversation-checkpoint>` or `[Prior conversation summary]` /
+ * `[Prior conversation checkpoint]`) with no subsequent real user message or
+ * attachment outside the checkpoint.
+ */
+export function isCompactionCheckpointOnlyPrompt(prompt: LanguageModelV3Prompt): boolean {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  if (nonSystem.length === 0) return false
+  let sawCheckpoint = false
+  for (const msg of nonSystem) {
+    if (msg.role !== "user" || !Array.isArray(msg.content)) return false
+    for (const part of msg.content) {
+      if (part.type === "file") return false
+      if (part.type !== "text") return false
+      if (!part.text.trim()) continue
+      if (!isCompactionOnlyTextPart(part.text)) return false
+      sawCheckpoint = true
+    }
+  }
+  return sawCheckpoint
+}
+
+/**
+ * Returns true when `prompt` contains an OpenCode compaction checkpoint
+ * wrapper (`<conversation-checkpoint>` or `[Prior conversation summary]` /
+ * `[Prior conversation checkpoint]`) in any user message.
+ */
+export function hasCompactionCheckpointInPrompt(prompt: LanguageModelV3Prompt): boolean {
+  for (const msg of prompt) {
+    if (msg.role !== "user" || !Array.isArray(msg.content)) continue
+    for (const part of msg.content) {
+      if (part.type !== "text") continue
+      const trimmed = part.text.trim()
+      if (!trimmed) continue
+      if (
+        trimmed === SANITIZED_COMPACTION_CHECKPOINT_TEXT ||
+        trimmed === SANITIZED_COMPACTION_SUMMARY_PREFIX ||
+        trimmed.startsWith(`${SANITIZED_COMPACTION_SUMMARY_PREFIX}\n`) ||
+        parseOpenCodeCheckpoint(trimmed) !== undefined
+      ) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 function formatRecentContextForCheckpoint(raw: string): string[] {
   const entries = parseRecentContextEntries(raw).filter((entry) => entry.text.length > 0)
   if (entries.length === 0) {

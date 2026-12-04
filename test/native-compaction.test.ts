@@ -14,6 +14,11 @@ import {
   readAgyCheckpointStepBaseline,
   readAgyLatestCheckpointSummary,
 } from "../src/agy-usage-db.js"
+import { resolvePluginConfig } from "../src/config.js"
+import {
+  hasCompactionCheckpointInPrompt,
+  isCompactionCheckpointOnlyPrompt,
+} from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 function encodeVarint(value: number): number[] {
@@ -943,6 +948,530 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       expect(harness.prompts.some((p) => p.text === "/compact")).toBe(false)
       expect(harness.prompts.at(-1)?.sessionId).toBe("acp-sess-2")
       expect(harness.prompts.at(-1)?.text).toContain("Old agy mid-turn summary")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("proactively suppresses high input occupancy on intermediate tool-calls steps near contextLimit, while reporting real occupancy on finish=stop for clean idle /compact", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    let finishMainPrompt!: () => void
+    let dbStep = 0
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      pluginConfig: resolvePluginConfig({ contextLimit: "500k" }, {}),
+      readUsageDbBaseline: () => 0,
+      readCheckpointStepBaseline: () => 5,
+      readLatestCheckpointSummary: (_sid, minIdx) =>
+        minIdx === 5 ? "Real native /compact checkpoint summary" : undefined,
+      readUsageDbDeltaWithCursor: (_sid, cursor) => {
+        if (dbStep <= (cursor ?? 0)) return undefined
+        return {
+          maxIdx: dbStep,
+          usage: {
+            inputTokens: 485_687,
+            cachedReadTokens: 0,
+            outputTokens: 2_514,
+            thoughtTokens: 432,
+            totalTokens: 488_201,
+          },
+        }
+      },
+      readUsageDbDelta: (_sid, cursor) => {
+        if (dbStep <= (cursor ?? 0)) return undefined
+        return {
+          inputTokens: 3_200,
+          cachedReadTokens: 486_000,
+          outputTokens: 320,
+          thoughtTokens: 90,
+          totalTokens: 489_520,
+        }
+      },
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.23",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (sid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") {
+              return { stopReason: "end_turn" }
+            }
+            await new Promise((r) => setTimeout(r, 5))
+            dbStep = 1
+            const res = await (bridge as any).handleIncomingMcpCall(
+              "ses-proactive-500k",
+              "subagent",
+              { description: "Analyze thread 1" },
+              new AbortController().signal,
+            )
+            expect(res.isError).toBe(false)
+            expect(res.content[0]?.text).toBe("spawned child ses-1")
+            dbStep = 2
+            await new Promise<void>((r) => {
+              finishMainPrompt = r
+            })
+            h.emitUpdate(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Dispatched analysis cleanly." },
+            })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode("ses-proactive-500k", true)
+      bridge.updateContextSnapshot("ses-proactive-500k", {
+        systemText: "",
+        agent: "build",
+        tools: {
+          subagent: { description: "Spawn subagent", input: { type: "object", properties: {} } },
+        },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+
+      // Step 1: 485.7k / 500k exceeds the proactive mid-turn ceiling (375k), so
+      // finish=tool-calls reports inputTokens=0 (preventing mid-turn compaction),
+      // preserves output/reasoning tokens, and still updates live UI contextUsage.
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Analyze both JSON exports" }] }],
+        headers: { "x-opencode-session-id": "ses-proactive-500k" },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")
+      const fin1 = parts1.find((p) => p.type === "finish")
+      expect(tc1?.toolName).toBe("subagent")
+      expect(fin1.finishReason.unified).toBe("tool-calls")
+      expect(fin1.usage.inputTokens).toEqual({
+        total: 0,
+        noCache: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      })
+      expect(fin1.usage.outputTokens.total).toBe(2_514)
+      expect(fin1.usage.outputTokens.reasoning).toBe(432)
+      expect(bridge.getState("ses-proactive-500k").contextUsage?.used).toBe(485_687)
+
+      // Step 2: OpenCode feeds tool-result normally (no mid-turn compaction!) and turn finishes cleanly
+      const { stream: s2 } = await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Analyze both JSON exports" }] },
+          {
+            role: "assistant",
+            content: [{ type: "tool-call", toolCallId: tc1.toolCallId, toolName: "subagent", input: {} }],
+          },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: tc1.toolCallId,
+                toolName: "subagent",
+                output: { type: "text", value: "spawned child ses-1" },
+              },
+            ],
+          },
+        ],
+        headers: { "x-opencode-session-id": "ses-proactive-500k" },
+      } as any)
+      await new Promise((r) => setTimeout(r, 15))
+      finishMainPrompt()
+      const parts2 = await readAllParts(s2)
+      const fin2 = parts2.find((p) => p.type === "finish")
+      expect(fin2.finishReason.unified).toBe("stop")
+      // Real final-step context occupancy IS reported on finish=stop so OpenCode compacts while idle!
+      expect(fin2.usage.inputTokens.noCache).toBe(3_200)
+      expect(fin2.usage.inputTokens.cacheRead).toBe(486_000)
+      expect(fin2.usage.outputTokens.total).toBe(320)
+      expect(harness.cancelled).toEqual([])
+
+      // Idle post-turn compaction runs native /compact cleanly and returns real structured summary
+      const compactRes = await bridge.compactSession("ses-proactive-500k", {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "ugly local fallback",
+      })
+      expect(compactRes).toEqual({
+        summary: "Real native /compact checkpoint summary",
+        compactedNative: true,
+      })
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Analyze both JSON exports", "/compact"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("restores proactively suppressed input occupancy on finish=stop even when no newer gen_metadata row lands", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    let finishMainPrompt!: () => void
+    let dbStep = 0
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      pluginConfig: resolvePluginConfig({ contextLimit: "500k" }, {}),
+      readUsageDbBaseline: () => 0,
+      readUsageDbDeltaWithCursor: (_sid, cursor) => {
+        if (dbStep <= (cursor ?? 0)) return undefined
+        return {
+          maxIdx: dbStep,
+          usage: {
+            inputTokens: 485_000,
+            cachedReadTokens: 0,
+            outputTokens: 1_200,
+            thoughtTokens: 300,
+          },
+        }
+      },
+      // Simulate no new gen_metadata row after cursor=1
+      readUsageDbDelta: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.23",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (sid, _blocks, h) => {
+            await new Promise((r) => setTimeout(r, 5))
+            dbStep = 1
+            await (bridge as any).handleIncomingMcpCall(
+              "ses-proactive-empty-tail",
+              "execute",
+              { code: "1" },
+              new AbortController().signal,
+            )
+            await new Promise<void>((r) => {
+              finishMainPrompt = r
+            })
+            h.emitUpdate(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "done" },
+            })
+            // Multi-step RPC sum is intentionally inflated to verify we don't leak it
+            return {
+              stopReason: "end_turn",
+              usage: { inputTokens: 970_000, outputTokens: 1_350, thoughtTokens: 340 },
+            }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode("ses-proactive-empty-tail", true)
+      bridge.updateContextSnapshot("ses-proactive-empty-tail", {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Go" }] }],
+        headers: { "x-opencode-session-id": "ses-proactive-empty-tail" },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")
+      const fin1 = parts1.find((p) => p.type === "finish")
+      expect(fin1.usage.inputTokens.total).toBe(0)
+      expect(fin1.usage.outputTokens.total).toBe(1_200)
+
+      const { stream: s2 } = await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Go" }] },
+          {
+            role: "tool",
+            content: [{ type: "tool-result", toolCallId: tc1.toolCallId, toolName: "execute", output: { type: "text", value: "ok" } }],
+          },
+        ],
+        headers: { "x-opencode-session-id": "ses-proactive-empty-tail" },
+      } as any)
+      await new Promise((r) => setTimeout(r, 15))
+      finishMainPrompt()
+      const parts2 = await readAllParts(s2)
+      const fin2 = parts2.find((p) => p.type === "finish")
+      expect(fin2.finishReason.unified).toBe("stop")
+      expect(fin2.usage.inputTokens.noCache).toBe(485_000)
+      expect(fin2.usage.inputTokens.total).toBe(485_000)
+      // Only tail output beyond the already-emitted 1,200 is billed on finish=stop
+      expect(fin2.usage.outputTokens.total).toBe(150)
+      expect(fin2.usage.outputTokens.reasoning).toBe(40)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("recovers completed relayed tool results when OpenCode v2 mid-turn compaction flattens tool-result parts into <conversation-checkpoint>", async () => {
+    const fake = createFakeCtx()
+    let sessionContextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(sessionContextMessages)
+
+    let harness!: FakeProcHarness
+    let finishMainPrompt!: () => void
+    let receivedMcpResult: any
+    let compactStartedResolve!: () => void
+    const compactStarted = new Promise<void>((r) => {
+      compactStartedResolve = r
+    })
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.23",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (sid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") {
+              compactStartedResolve()
+              return { stopReason: "end_turn" }
+            }
+            await new Promise((r) => setTimeout(r, 5))
+            receivedMcpResult = await (bridge as any).handleIncomingMcpCall(
+              "ses-v2-midcompact",
+              "subagent",
+              { description: "Analyze thread" },
+              new AbortController().signal,
+            )
+            await new Promise<void>((r) => {
+              finishMainPrompt = r
+            })
+            h.emitUpdate(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Completed without duplicate spawn." },
+            })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode("ses-v2-midcompact", true)
+      bridge.updateContextSnapshot("ses-v2-midcompact", {
+        systemText: "",
+        agent: "build",
+        tools: {
+          subagent: { description: "Spawn subagent", input: { type: "object", properties: {} } },
+        },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+
+      // Step 1: emits relayed tool call
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Analyze exports" }] }],
+        headers: { "x-opencode-session-id": "ses-v2-midcompact" },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")
+      expect(tc1?.toolName).toBe("subagent")
+
+      // OpenCode executes the tool and persists its completed state before running compaction
+      sessionContextMessages = [
+        {
+          id: "msg_asst_1",
+          type: "assistant",
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "subagent",
+              state: {
+                status: "completed",
+                input: { description: "Analyze thread" },
+                content: [{ type: "text", text: "Subagent launched: ses_child_123" }],
+              },
+            },
+          ],
+        },
+      ]
+
+      // OpenCode runs mid-turn compaction (e.g. due to a large custom buffer)
+      const midCompact = await bridge.compactSession("ses-v2-midcompact", {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "mid-turn checkpoint",
+      })
+      expect(midCompact.deferred).toBe(true)
+
+      // OpenCode inserts the compaction boundary (hiding msg_asst_1 from later context)
+      // and calls doStream with ONLY a `<conversation-checkpoint>` user message (no role:"tool"!)
+      sessionContextMessages = []
+      const checkpointPrompt = [
+        {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: "<conversation-checkpoint>\n<summary>\nmid-turn checkpoint\n</summary>\n<recent-context>\n[User]: Analyze exports\n[Assistant tool call]: subagent\n[Tool result]: Subagent launched: ses_child_123\n</recent-context>\n</conversation-checkpoint>",
+            },
+          ],
+        },
+      ]
+      expect(hasCompactionCheckpointInPrompt(checkpointPrompt)).toBe(true)
+      expect(isCompactionCheckpointOnlyPrompt(checkpointPrompt)).toBe(true)
+
+      const { stream: s2 } = await model.doStream({
+        prompt: checkpointPrompt,
+        headers: { "x-opencode-session-id": "ses-v2-midcompact" },
+      } as any)
+      await new Promise((r) => setTimeout(r, 15))
+      finishMainPrompt()
+      const parts2 = await readAllParts(s2)
+
+      // Existing turn continued seamlessly: tool result delivered, zero cancel, zero "Continue."!
+      expect(receivedMcpResult).toEqual({
+        content: [{ type: "text", text: "Subagent launched: ses_child_123" }],
+        isError: false,
+      })
+      expect(harness.cancelled).toEqual([])
+      expect(parts2.some((p) => p.type === "text-delta" && p.delta === "Completed without duplicate spawn.")).toBe(true)
+
+      // Deferred native /compact now runs cleanly right after turn stop
+      await compactStarted
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Analyze exports", "/compact"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("delivers recovered mid-turn compaction tool result cleanly before steering when a new user message follows the checkpoint", async () => {
+    const fake = createFakeCtx()
+    let sessionContextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(sessionContextMessages)
+
+    let harness!: FakeProcHarness
+    let receivedMcpResult: any
+    let prompt1Cancelled = false
+    let releasePrompt1: (() => void) | undefined
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.23",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (sid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") {
+              return { stopReason: "end_turn" }
+            }
+            if (text === "Switch focus to file B") {
+              h.emitUpdate(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Switched to B." },
+              })
+              return { stopReason: "end_turn" }
+            }
+            await new Promise((r) => setTimeout(r, 5))
+            receivedMcpResult = await (bridge as any).handleIncomingMcpCall(
+              "ses-v2-midcompact-steer",
+              "execute",
+              { code: "return 42" },
+              new AbortController().signal,
+            )
+            if (!prompt1Cancelled) {
+              await new Promise<void>((r) => {
+                releasePrompt1 = r
+              })
+            }
+            return { stopReason: "cancelled" }
+          },
+        })
+        const origCancel = harness.proc.cancel
+        harness.proc.cancel = async (sid: string) => {
+          const ok = await origCancel(sid)
+          prompt1Cancelled = true
+          releasePrompt1?.()
+          return ok
+        }
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode("ses-v2-midcompact-steer", true)
+      bridge.updateContextSnapshot("ses-v2-midcompact-steer", {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Analyze file A" }] }],
+        headers: { "x-opencode-session-id": "ses-v2-midcompact-steer" },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")
+
+      sessionContextMessages = [
+        {
+          id: "msg_asst_1",
+          type: "assistant",
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "execute",
+              state: {
+                status: "completed",
+                input: { code: "return 42" },
+                content: [{ type: "text", text: "42" }],
+              },
+            },
+          ],
+        },
+      ]
+
+      await bridge.compactSession("ses-v2-midcompact-steer", {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "mid-turn checkpoint",
+      })
+      sessionContextMessages = []
+
+      const steerAfterCheckpointPrompt = [
+        {
+          role: "user" as const,
+          content: [
+            {
+              type: "text" as const,
+              text: "<conversation-checkpoint>\n<summary>\nmid-turn checkpoint\n</summary>\n</conversation-checkpoint>",
+            },
+          ],
+        },
+        {
+          role: "user" as const,
+          content: [{ type: "text" as const, text: "Switch focus to file B" }],
+        },
+      ]
+      expect(hasCompactionCheckpointInPrompt(steerAfterCheckpointPrompt)).toBe(true)
+      expect(isCompactionCheckpointOnlyPrompt(steerAfterCheckpointPrompt)).toBe(false)
+
+      const { stream: s2 } = await model.doStream({
+        prompt: steerAfterCheckpointPrompt,
+        headers: { "x-opencode-session-id": "ses-v2-midcompact-steer" },
+      } as any)
+      const parts2 = await readAllParts(s2)
+
+      // Recovered tool result was delivered cleanly (not failed with "Superseded by new prompt")
+      expect(receivedMcpResult).toEqual({
+        content: [{ type: "text", text: "42" }],
+        isError: false,
+      })
+      expect(parts2.some((p) => p.type === "text-delta" && p.delta === "Switched to B.")).toBe(true)
+      // Deferred /compact ran cleanly before the steered prompt, and only the steer text was sent
+      expect(harness.prompts.map((p) => p.text)).toEqual([
+        "Analyze file A",
+        "/compact",
+        "Switch focus to file B",
+      ])
     } finally {
       await bridge.disposeAll()
     }
