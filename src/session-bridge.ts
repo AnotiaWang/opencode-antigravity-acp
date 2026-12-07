@@ -200,10 +200,14 @@ const CODE_MODE_ONLY_TOOLS = new Set(["execute", "search", "subagent"])
 /**
  * Passive background wait native tools (`schedule` -> `acp_schedule`,
  * `swarm_wait` -> `acp_swarm_wait`) stay `in_progress` across the entire sleep
- * or wait window. They remain tracked in `turn.activeNativeTools` so
- * `finishUnconfirmedNativeTools` still emits a terminal `cancelled` tool-result
- * on steer/turn cancellation, but they must not block steer deferral or relayed
- * `mcp_oc_*` tool call flushing.
+ * or wait window. Within a single OpenCode step they remain in
+ * `turn.activeNativeTools` so `finishUnconfirmedNativeTools` still emits a
+ * terminal `cancelled` tool-result on steer/turn cancellation, while never
+ * blocking steer deferral or relayed `mcp_oc_*` tool call flushing. If a
+ * relayed flush closes the current OpenCode step while they are still open,
+ * `settleOpenNativeToolsBeforeStepClose` closes them in that step and ignores
+ * their late terminal `tool_call_update` in subsequent steps so OpenCode never
+ * throws `Tool result before call`.
  */
 const PASSIVE_WAIT_NATIVE_TOOLS = new Set(["acp_schedule", "acp_swarm_wait"])
 
@@ -4774,6 +4778,11 @@ export class SessionBridgeManager {
     // with no identifiable native call may still ask the user, so it is not dropped.
     if (hasBlockingNativeTools(turn) && !bypass) return
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
+    // OpenCode enforces per-step tool-call/tool-result pairing: close any native
+    // tools still open in this step (passive background waits or bypass-flushed
+    // calls) before ending the step stream, and ignore their late ACP updates
+    // so subsequent steps never receive an orphan tool-result ("Tool result before call").
+    this.settleOpenNativeToolsBeforeStepClose(turn)
 
     for (const call of unsent) {
       call.emittedToOpenCode = true
@@ -5321,6 +5330,9 @@ export class SessionBridgeManager {
     const toolName = turn.activeNativeTools.get(toolCallId)
     if (toolName === undefined) return
     turn.activeNativeTools.delete(toolCallId)
+    if (turn.activeNativeTools.size === 0) {
+      this.clearIdleTextFlushTimer(turn)
+    }
     turn.relayedUpdateIds.add(toolCallId)
     this.emitPart(turn, {
       type: "tool-result",
@@ -5330,6 +5342,42 @@ export class SessionBridgeManager {
       isError: false,
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
+  }
+
+  /**
+   * Reconciles any remaining open native ACP tools right before `tryFlushToolCalls`
+   * emits `finish: "tool-calls"` and detaches the current OpenCode step controller.
+   *
+   * - Passive background waits (`acp_schedule`, `acp_swarm_wait`) get a clean,
+   *   non-error transitional `tool-result` in the closing step so OpenCode does
+   *   not mark them `tool.result-missing`.
+   * - Any other open native tools (only reachable via `bypassNativeTools` when an
+   *   unidentified `ask_question` flushes early) are NOT given a fabricated result.
+   * - In both cases the `callId` is removed from `turn.activeNativeTools` and added
+   *   to `turn.relayedUpdateIds` so late `tool_call_update` events or turn-end
+   *   cleanup in subsequent OpenCode steps never emit an orphan `tool-result`
+   *   (`Error: Tool result before call`).
+   */
+  private settleOpenNativeToolsBeforeStepClose(turn: ActiveTurn): void {
+    if (turn.activeNativeTools.size === 0) return
+    for (const [toolCallId, toolName] of [...turn.activeNativeTools]) {
+      turn.activeNativeTools.delete(toolCallId)
+      turn.relayedUpdateIds.add(toolCallId)
+      if (PASSIVE_WAIT_NATIVE_TOOLS.has(toolName)) {
+        this.emitPart(turn, {
+          type: "tool-result",
+          toolCallId,
+          toolName,
+          result: {
+            status: "running_in_background",
+            message: "Background wait started in ACP; continues running across OpenCode steps.",
+          },
+          isError: false,
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        })
+      }
+    }
+    this.clearIdleTextFlushTimer(turn)
   }
 
   private finishUnconfirmedNativeTools(

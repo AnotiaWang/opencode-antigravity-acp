@@ -811,6 +811,23 @@ describe("SessionBridgeManager.handleSteer", () => {
       unified: "tool-calls",
       raw: "tool_calls",
     })
+    const schedCallIndex = parts1.findIndex(
+      (p) => p.type === "tool-call" && p.toolCallId === "sched-bg-flush",
+    )
+    const schedResultIndex = parts1.findIndex(
+      (p) => p.type === "tool-result" && p.toolCallId === "sched-bg-flush",
+    )
+    const finish1Index = parts1.findIndex((p) => p.type === "finish")
+    expect(schedCallIndex).toBeGreaterThanOrEqual(0)
+    expect(schedResultIndex).toBeGreaterThan(schedCallIndex)
+    expect(schedResultIndex).toBeLessThan(finish1Index)
+    expect(parts1[schedResultIndex]).toMatchObject({
+      type: "tool-result",
+      toolCallId: "sched-bg-flush",
+      toolName: "acp_schedule",
+      isError: false,
+      result: { status: "running_in_background" },
+    })
     const toolCallPart = parts1.find((p) => p.type === "tool-call" && p.toolName === "execute")
     expect(toolCallPart).toBeDefined()
 
@@ -856,6 +873,219 @@ describe("SessionBridgeManager.handleSteer", () => {
       unified: "stop",
       raw: "end_turn",
     })
+    // OpenCode throws "Tool result before call" if a continuation step emits a
+    // tool-result for a toolCallId whose tool-call was emitted in an earlier step.
+    expect(parts2.filter((p) => p.type === "tool-result")).toEqual([])
+    await bridge.disposeAll()
+  })
+
+  test("steer during continuation step after acp_schedule crossed tryFlushToolCalls emits no orphan cancelled tool-result", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+    })
+    const sid = "sess-steer-after-schedule-flush"
+    bridge.updateContextSnapshot(sid, {
+      systemText: "",
+      agent: "build",
+      tools: {
+        execute: {
+          description: "Run JS code",
+          input: { type: "object", properties: { code: { type: "string" } } },
+        },
+      },
+    })
+
+    const lm = bridge.createLanguageModel("gemini-3-flash")
+    const turn1 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Schedule and report" }] }],
+    } as any)
+    const parts1Promise = readAllParts(turn1.stream)
+
+    await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+    const handle = handles[0]
+
+    handle.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "sched-steer-cross-step",
+      name: "schedule",
+      status: "in_progress",
+      rawInput: { DurationSeconds: 90, Prompt: "check CI" },
+    })
+    handle.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "acp-mcp-report",
+      name: "mcp_oc_execute",
+      status: "in_progress",
+    })
+    const mcpCallPromise = (bridge as any).handleIncomingMcpCall(
+      sid,
+      "execute",
+      { code: "return 'ok'" },
+      new AbortController().signal,
+    )
+
+    const parts1 = await parts1Promise
+    const toolCallPart = parts1.find((p) => p.type === "tool-call" && p.toolName === "execute")
+    expect(toolCallPart).toBeDefined()
+    expect(
+      parts1.find((p) => p.type === "tool-result" && p.toolCallId === "sched-steer-cross-step"),
+    ).toMatchObject({
+      isError: false,
+      result: { status: "running_in_background" },
+    })
+
+    const turn2 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Schedule and report" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: toolCallPart.toolCallId,
+              toolName: "execute",
+              output: { type: "text", value: "ok" },
+            },
+          ],
+        },
+      ],
+    } as any)
+    const parts2Promise = readAllParts(turn2.stream)
+
+    expect(await mcpCallPromise).toEqual({
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+    })
+    handle.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "acp-mcp-report",
+      status: "completed",
+    })
+
+    // User steers while agy is still sleeping on the 90s schedule timer in step 2.
+    await bridge.handleSteer(sid)
+    await waitUntil(() => handle.cancelCalls.length === 1)
+    handle.promptCalls[0].settle.resolve({ stopReason: "cancelled" })
+
+    const parts2 = await parts2Promise
+    expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "steered",
+    })
+    // Must not emit an orphan cancelled tool-result for Step 1's sched-steer-cross-step
+    expect(parts2.filter((p) => p.type === "tool-result")).toEqual([])
+    await bridge.disposeAll()
+  })
+
+  test("bypassNativeTools question flush drops open native tool from Step 2 updates without fabricating Step 1 result", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+    })
+    const sid = "sess-bypass-question-cross-step"
+    bridge.updateContextSnapshot(sid, {
+      systemText: "",
+      agent: "build",
+      tools: {
+        question: {
+          description: "Ask the user",
+          input: { type: "object", properties: { questions: { type: "array" } } },
+        },
+      },
+    })
+
+    const lm = bridge.createLanguageModel("gemini-3-flash")
+    const turn1 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid },
+      prompt: [{ role: "user", content: [{ type: "text", text: "Run command and ask" }] }],
+    } as any)
+    const parts1Promise = readAllParts(turn1.stream)
+
+    await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+    const handle = handles[0]
+
+    // Unrelated blocking native tool is open when ask_question elicitation arrives first.
+    handle.emitUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "bg-bash-bypass",
+      name: "run_command",
+      status: "in_progress",
+      rawInput: { CommandLine: "echo hi" },
+    })
+
+    const elicitationPromise = handle.requestElicitation({
+      mode: "form",
+      message: "Proceed?",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q0: {
+            type: "string",
+            title: "Proceed?",
+            oneOf: [
+              { const: "yes", title: "Yes" },
+              { const: "no", title: "No" },
+            ],
+          },
+        },
+        required: ["q0"],
+      },
+    })
+
+    const parts1 = await parts1Promise
+    const questionCall = parts1.find((p) => p.type === "tool-call" && p.toolName === "question")
+    expect(questionCall).toBeDefined()
+    // Must NOT fabricate a result for the unrelated blocking native tool in Step 1.
+    expect(
+      parts1.find((p) => p.type === "tool-result" && p.toolCallId === "bg-bash-bypass"),
+    ).toBeUndefined()
+
+    const turn2 = await lm.doStream({
+      headers: { "x-opencode-session-id": sid },
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "Run command and ask" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: questionCall.toolCallId,
+              toolName: "question",
+              output: {
+                type: "text",
+                value:
+                  'User has answered your questions: "Proceed?"="Yes". You can now continue with the user\'s answers in mind.',
+              },
+            },
+          ],
+        },
+      ],
+    } as any)
+    const parts2Promise = readAllParts(turn2.stream)
+
+    expect(await elicitationPromise).toEqual({ action: "accept", content: { q0: "yes" } })
+    // Late terminal update for Step 1's unrelated tool arrives in Step 2: must be ignored.
+    handle.emitUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "bg-bash-bypass",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "hi" } }],
+    })
+    handle.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+
+    const parts2 = await parts2Promise
+    expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    })
+    expect(parts2.filter((p) => p.type === "tool-result")).toEqual([])
     await bridge.disposeAll()
   })
 })
