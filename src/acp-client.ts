@@ -131,8 +131,12 @@ export interface AcpPermissionRequestParams {
     readonly rawInput?: unknown
     readonly locations?: ReadonlyArray<{ readonly path?: string; readonly line?: number }>
     readonly content?: ReadonlyArray<unknown>
+    readonly _meta?: Readonly<Record<string, unknown>>
+    readonly [key: string]: unknown
   }
   readonly options?: ReadonlyArray<AcpPermissionOption>
+  readonly _meta?: Readonly<Record<string, unknown>>
+  readonly [key: string]: unknown
 }
 
 export interface AcpElicitationRequestParams {
@@ -188,6 +192,7 @@ export interface AcpSessionUpdate {
     readonly name?: string
     readonly description?: string
   }>
+  readonly _meta?: Readonly<Record<string, unknown>>
   readonly [key: string]: unknown
 }
 
@@ -609,6 +614,135 @@ export function supportsAcpSystemPromptAppend(
   return (systemPrompt as { readonly append?: unknown }).append === true
 }
 
+export interface AcpAutoReviewMetadata {
+  /** Whether `agy` escalated this tool call (`true`) or auto-approved it (`false`). */
+  readonly escalated?: boolean
+  /** Decision/outcome string reported by `agy`, if any (e.g. "auto_approved", "escalated"). */
+  readonly decision?: string
+  /** Escalation trigger category/source, if any (e.g. "sensitive_path", "ask_rule", "force_ask"). */
+  readonly trigger?: string
+  /** Human-readable escalation reason/detail, if any. */
+  readonly reason?: string
+  /** Original raw `autoReview` metadata payload from ACP. */
+  readonly raw: Readonly<Record<string, unknown>>
+}
+
+function asPlainRecord(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  return value as Readonly<Record<string, unknown>>
+}
+
+function firstNonEmptyString(
+  obj: Readonly<Record<string, unknown>>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const val = obj[key]
+    if (typeof val === "string") {
+      const trimmed = val.trim()
+      if (trimmed.length > 0) return trimmed
+    }
+  }
+  return undefined
+}
+
+/**
+ * Returns true when `agentCapabilities` advertises `agy 1.5.25+`
+ * `_meta.antigravity.autoReview` support in `initialize`.
+ */
+export function supportsAcpAutoReview(
+  capabilities: AcpAgentCapabilities | undefined,
+): boolean {
+  const meta = asPlainRecord(capabilities?._meta)
+  const agy = asPlainRecord(meta?.antigravity)
+  const autoReview = agy?.autoReview
+  if (autoReview === true) return true
+  const obj = asPlainRecord(autoReview)
+  if (!obj) return false
+  if (obj.supported === false || obj.enabled === false) return false
+  return true
+}
+
+/**
+ * Extracts normalized `autoReview` metadata from an ACP `tool_call` /
+ * `tool_call_update` notification or `session/request_permission` payload.
+ * Preserves the original payload in `raw` while normalizing common fields.
+ */
+export function extractAcpAutoReview(source: unknown): AcpAutoReviewMetadata | undefined {
+  const root = asPlainRecord(source)
+  if (!root) return undefined
+
+  const rootMeta = asPlainRecord(root._meta)
+  const rootAgy = asPlainRecord(rootMeta?.antigravity)
+  const toolCall = asPlainRecord(root.toolCall)
+  const toolCallMeta = asPlainRecord(toolCall?._meta)
+  const toolCallAgy = asPlainRecord(toolCallMeta?.antigravity)
+
+  const raw =
+    asPlainRecord(rootAgy?.autoReview) ??
+    asPlainRecord(toolCallAgy?.autoReview) ??
+    asPlainRecord(rootMeta?.autoReview) ??
+    asPlainRecord(toolCallMeta?.autoReview) ??
+    asPlainRecord(root.autoReview) ??
+    asPlainRecord(toolCall?.autoReview)
+
+  if (!raw) return undefined
+
+  const decision = firstNonEmptyString(raw, ["decision", "outcome", "status", "action", "disposition"])
+  const trigger = firstNonEmptyString(raw, [
+    "trigger",
+    "escalationTrigger",
+    "escalation_trigger",
+    "rule",
+    "source",
+    "kind",
+    "category",
+  ])
+  const reason = firstNonEmptyString(raw, ["reason", "message", "explanation", "detail", "description"])
+
+  let escalated: boolean | undefined
+  if (typeof raw.escalated === "boolean") {
+    escalated = raw.escalated
+  } else if (typeof raw.autoApproved === "boolean") {
+    escalated = !raw.autoApproved
+  } else if (typeof raw.auto_approved === "boolean") {
+    escalated = !raw.auto_approved
+  } else if (decision) {
+    if (/escalat|ask|prompt|review|manual|require/i.test(decision)) {
+      escalated = true
+    } else if (/auto.?approv|allow|bypass|proceed/i.test(decision)) {
+      escalated = false
+    }
+  } else if (trigger) {
+    escalated = true
+  }
+
+  return {
+    ...(typeof escalated === "boolean" ? { escalated } : {}),
+    ...(decision ? { decision } : {}),
+    ...(trigger ? { trigger } : {}),
+    ...(reason ? { reason } : {}),
+    raw,
+  }
+}
+
+/**
+ * Formats a concise human-readable note describing why `agy` escalated an
+ * `autoReview` permission request for display in approval cards.
+ */
+export function formatAcpAutoReviewNote(autoReview: AcpAutoReviewMetadata): string | undefined {
+  const parts: string[] = []
+  if (autoReview.trigger) parts.push(autoReview.trigger)
+  if (autoReview.reason && autoReview.reason !== autoReview.trigger) {
+    parts.push(autoReview.reason)
+  }
+  if (parts.length === 0 && autoReview.decision) {
+    parts.push(autoReview.decision)
+  }
+  if (parts.length === 0) return undefined
+  return `Auto-review escalation (${parts.join(": ")})`
+}
+
 export const MIN_AGY_NATIVE_COMPACT_VERSION = "1.3.5"
 
 /**
@@ -768,6 +902,10 @@ export class AcpProcess {
 
   supportsSystemPromptAppend(): boolean {
     return supportsAcpSystemPromptAppend(this._agentCapabilities)
+  }
+
+  supportsAutoReview(): boolean {
+    return supportsAcpAutoReview(this._agentCapabilities)
   }
 
   supportsSessionFork(): boolean {

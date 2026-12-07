@@ -20,13 +20,222 @@ export const OPENCODE_TOOL_MEDIA_PLACEHOLDER = "Media attached in the following 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
 export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
+  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|5-hour usage limit|\busage limit reached\b|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 
 export const TRANSIENT_NOT_FOUND_404_PATTERN =
   /NOT_FOUND\s*\(code\s*404\):\s*Requested entity was not found/i
 
 export const TRAJECTORY_DESYNC_ERROR_PATTERN =
   /agent executor error:.*expected (?:pending )?tool step at index \d+/i
+
+/**
+ * `agy acp` emits synthetic upstream/executor error notices into
+ * `agent_message_chunk` as standalone column-0 `\n⚠ %s\n` lines (or, in older
+ * builds/fixtures, a standalone `API error (attempt N): ...` chunk). Normal LLM
+ * prose/code/tables often discuss `(code 403)`, `PERMISSION_DENIED`,
+ * `RESOURCE_EXHAUSTED`, etc., so streaming chunks must NOT be matched with an
+ * unanchored substring regex.
+ */
+const AGY_WARNING_LINE_RE = /^⚠\uFE0F?\s+(.+)$/
+const AGY_BARE_API_ERROR_PREFIX_RE = /^API error \(attempt \d+\):/i
+const CODE_FENCE_LINE_RE = /^[ \t]{0,3}(`{3,}|~{3,})/
+const MAX_TRACKED_LINE_PREFIX = 64
+
+export interface StreamTextState {
+  midLine: boolean
+  inCodeFence: boolean
+  fenceChar: string
+  fenceLen: number
+  linePrefix: string
+}
+
+export function createStreamTextState(): StreamTextState {
+  return {
+    midLine: false,
+    inCodeFence: false,
+    fenceChar: "",
+    fenceLen: 0,
+    linePrefix: "",
+  }
+}
+
+function updateFenceForLine(
+  line: string,
+  state: { inCodeFence: boolean; fenceChar: string; fenceLen: number },
+): boolean {
+  const match = CODE_FENCE_LINE_RE.exec(line)
+  if (!match) return false
+  const marker = match[1]
+  if (!state.inCodeFence) {
+    // CommonMark: backtick fence info strings cannot contain backticks.
+    if (marker[0] === "`" && line.slice(match[0].length).includes("`")) {
+      return false
+    }
+    state.inCodeFence = true
+    state.fenceChar = marker[0]
+    state.fenceLen = marker.length
+    return true
+  }
+  if (
+    (!state.fenceChar || (marker[0] === state.fenceChar && marker.length >= state.fenceLen)) &&
+    /^\s*$/.test(line.slice(match[0].length))
+  ) {
+    state.inCodeFence = false
+    state.fenceChar = ""
+    state.fenceLen = 0
+    return true
+  }
+  return false
+}
+
+export function advanceStreamTextState(state: StreamTextState, text: string): void {
+  if (!text) return
+  const parts = text.split(/\r?\n/)
+  if (parts.length === 1) {
+    if (state.linePrefix.length < MAX_TRACKED_LINE_PREFIX) {
+      state.linePrefix = (state.linePrefix + parts[0]).slice(0, MAX_TRACKED_LINE_PREFIX)
+    }
+    state.midLine = true
+    return
+  }
+
+  const firstCompleted = state.midLine ? state.linePrefix + parts[0] : parts[0]
+  updateFenceForLine(firstCompleted, state)
+
+  for (let i = 1; i < parts.length - 1; i++) {
+    updateFenceForLine(parts[i], state)
+  }
+
+  const tail = parts[parts.length - 1]
+  if (tail.length === 0) {
+    state.midLine = false
+    state.linePrefix = ""
+  } else {
+    state.midLine = true
+    state.linePrefix = tail.slice(0, MAX_TRACKED_LINE_PREFIX)
+  }
+}
+
+function findAgyWarningLine(
+  text: string,
+  pattern: RegExp,
+  ctx?: Readonly<StreamTextState>,
+): string | undefined {
+  if (!text) return undefined
+  const lines = text.split(/\r?\n/)
+  const wasInFenceBeforeChunk = Boolean(ctx?.inCodeFence)
+  const fenceState = {
+    inCodeFence: wasInFenceBeforeChunk,
+    fenceChar: ctx?.fenceChar ?? "",
+    fenceLen: ctx?.fenceLen ?? 0,
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]
+    const isMidLine = i === 0 && Boolean(ctx?.midLine)
+    const effectiveLine = isMidLine ? (ctx?.linePrefix ?? "") + rawLine : rawLine
+
+    // Only treat the last segment as a completed fence line when followed by a newline,
+    // or when checking standalone non-midLine lines.
+    const isCompletedLine = i < lines.length - 1 || !isMidLine
+    if (isCompletedLine && updateFenceForLine(effectiveLine, fenceState)) {
+      continue
+    }
+
+    if (isMidLine) continue
+
+    // Inside an unclosed code fence, only accept `agy`'s exact leading-newline
+    // synthetic injection (`\n⚠ ...` where the chunk starts with a newline
+    // immediately before `⚠ ` and carries no subsequent fence line). Normal code
+    // lines streamed after an opening fence (`"```\n"` then `"⚠ ...\n"`) are
+    // ignored.
+    const isLeadingNewlineAgyNotice =
+      wasInFenceBeforeChunk &&
+      i === 1 &&
+      lines[0] === "" &&
+      lines.slice(i + 1).every((l) => !CODE_FENCE_LINE_RE.test(l))
+    if (fenceState.inCodeFence && !isLeadingNewlineAgyNotice) continue
+
+    const warnMatch = AGY_WARNING_LINE_RE.exec(rawLine)
+    if (warnMatch && pattern.test(warnMatch[1])) {
+      return rawLine.trim()
+    }
+  }
+  return undefined
+}
+
+/**
+ * Extracts an `agy`-injected upstream API/quota error notice from a streaming
+ * `agent_message_chunk` (or stored assistant message) while ignoring normal
+ * LLM prose, code blocks, tables, or inline quotes that merely mention error
+ * codes such as `(code 403)` or `PERMISSION_DENIED`.
+ */
+export function extractUpstreamApiErrorChunk(
+  text: string,
+  ctx?: Readonly<StreamTextState>,
+): string | undefined {
+  const warnLine = findAgyWarningLine(text, API_ERROR_ABORT_PATTERN, ctx)
+  if (warnLine) return warnLine
+
+  // Compatibility for standalone `API error (attempt N): ...` notices without
+  // a `⚠` prefix (older `agy` builds or test fixtures).
+  const startsMidLine = Boolean(ctx?.midLine) && !/^\r?\n/.test(text)
+  if (ctx?.inCodeFence || startsMidLine) return undefined
+  const trimmed = text.trim()
+  if (
+    trimmed.length > 0 &&
+    !trimmed.includes("```") &&
+    !trimmed.includes("\n\n") &&
+    AGY_BARE_API_ERROR_PREFIX_RE.test(trimmed) &&
+    API_ERROR_ABORT_PATTERN.test(trimmed)
+  ) {
+    return trimmed
+  }
+  return undefined
+}
+
+const AGY_BARE_NOT_FOUND_404_RE =
+  /^NOT_FOUND\s*\(code\s*404\):\s*Requested entity was not found\.?$/i
+const AGY_BARE_TRAJECTORY_DESYNC_RE =
+  /^agent executor error:.*expected (?:pending )?tool step at index \d+/i
+
+/**
+ * Detects an `agy`-injected transient `NOT_FOUND (code 404)` warning chunk
+ * without matching model prose/code discussing 404 errors.
+ */
+export function isTransientNotFound404Chunk(
+  text: string,
+  ctx?: Readonly<StreamTextState>,
+): boolean {
+  if (findAgyWarningLine(text, TRANSIENT_NOT_FOUND_404_PATTERN, ctx)) return true
+  const startsMidLine = Boolean(ctx?.midLine) && !/^\r?\n/.test(text)
+  if (ctx?.inCodeFence || startsMidLine) return false
+  return AGY_BARE_NOT_FOUND_404_RE.test(text.trim())
+}
+
+/**
+ * Extracts an `agy`-injected trajectory desync warning chunk without matching
+ * model prose/code discussing executor errors.
+ */
+export function extractTrajectoryDesyncChunk(
+  text: string,
+  ctx?: Readonly<StreamTextState>,
+): string | undefined {
+  const warnLine = findAgyWarningLine(text, TRAJECTORY_DESYNC_ERROR_PATTERN, ctx)
+  if (warnLine) return warnLine
+  const startsMidLine = Boolean(ctx?.midLine) && !/^\r?\n/.test(text)
+  if (ctx?.inCodeFence || startsMidLine) return undefined
+  const trimmed = text.trim()
+  if (
+    trimmed.length > 0 &&
+    !trimmed.includes("```") &&
+    !trimmed.includes("\n\n") &&
+    AGY_BARE_TRAJECTORY_DESYNC_RE.test(trimmed)
+  ) {
+    return trimmed
+  }
+  return undefined
+}
 
 function truncateText(text: string, maxLen = 6000): string {
   if (text.length <= maxLen) return text
@@ -989,7 +1198,7 @@ export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boo
       .join("\n")
     return (
       assistantText.includes("Antigravity ACP halted") ||
-      API_ERROR_ABORT_PATTERN.test(assistantText)
+      Boolean(extractUpstreamApiErrorChunk(assistantText))
     )
   }
 
@@ -1424,7 +1633,7 @@ export function isNonRetryableAcpError(error: unknown): boolean {
   return (
     API_ERROR_ABORT_PATTERN.test(combined) ||
     /\(ACP code -32002\)/.test(combined) ||
-    /AgyNotFoundError|PluginDisposedError|not found.*agy|ENOENT|quota|rate.?limit|\b429\b|\b403\b|unauthorized|unauthenticated/i.test(
+    /AgyNotFoundError|PluginDisposedError|not found.*agy|ENOENT|quota|rate.?limit|usage.?limit|\b429\b|\b403\b|unauthorized|unauthenticated/i.test(
       combined,
     )
   )

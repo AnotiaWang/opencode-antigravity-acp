@@ -12,6 +12,13 @@ import {
   TEXT_ONLY_HANDOFF_HEADER,
   TRAJECTORY_DESYNC_ERROR_PATTERN,
   TRANSIENT_NOT_FOUND_404_PATTERN,
+  advanceStreamTextState,
+  createStreamTextState,
+  extractTrajectoryDesyncChunk,
+  extractUpstreamApiErrorChunk,
+  isNonRetryableAcpError,
+  isSyntheticRestartAfterError,
+  isTransientNotFound404Chunk,
 } from "../src/history-sanitizer.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
@@ -932,6 +939,318 @@ describe("self-healing next-turn reset on trajectory desync error", () => {
     expect(handles[0].closeSessionCalls).toEqual(["acp-sess-1"])
     expect(handles[0].newSessionIds).toEqual(["acp-sess-1", "acp-sess-2"])
     expect(handles[0].promptCalls[1].sid).toBe("acp-sess-2")
+    await bridge.disposeAll()
+  })
+})
+
+describe("streaming agent_message_chunk error false-positive protection", () => {
+  test("extractUpstreamApiErrorChunk ignores prose, tables, inline quotes, and code-fence lines while catching real agy notices", () => {
+    // Exact chunk from the incident where openui-lang output discussed (code 403) / PERMISSION_DENIED.
+    expect(
+      extractUpstreamApiErrorChunk(
+        '"isGlobalBreakerError 仅匹配 (code 403) / PERMISSION_DENIED，且首块命中',
+      ),
+    ).toBeUndefined()
+
+    // Bare token-boundary chunks mentioning error codes must never trip the breaker.
+    expect(extractUpstreamApiErrorChunk("(code 403)")).toBeUndefined()
+    expect(extractUpstreamApiErrorChunk("PERMISSION_DENIED")).toBeUndefined()
+    expect(extractUpstreamApiErrorChunk("RESOURCE_EXHAUSTED (code 429)")).toBeUndefined()
+    expect(extractUpstreamApiErrorChunk("Individual quota reached")).toBeUndefined()
+
+    // Quoted, bulleted, blockquoted, or indented examples of agy warning lines are prose/code.
+    expect(
+      extractUpstreamApiErrorChunk('- ⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)'),
+    ).toBeUndefined()
+    expect(
+      extractUpstreamApiErrorChunk('> ⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)'),
+    ).toBeUndefined()
+    expect(
+      extractUpstreamApiErrorChunk('  ⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)'),
+    ).toBeUndefined()
+    expect(
+      extractUpstreamApiErrorChunk(
+        'expect(API_ERROR_ABORT_PATTERN.test("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")).toBe(true)',
+      ),
+    ).toBeUndefined()
+
+    // Mid-line continuation without a leading newline must not trigger even if the token starts with the warning prefix.
+    const midLineState = createStreamTextState()
+    advanceStreamTextState(midLineState, "For example, agy logs ")
+    expect(
+      extractUpstreamApiErrorChunk(
+        "API error (attempt 1): RESOURCE_EXHAUSTED (code 429)",
+        midLineState,
+      ),
+    ).toBeUndefined()
+    expect(
+      extractUpstreamApiErrorChunk(
+        "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)",
+        midLineState,
+      ),
+    ).toBeUndefined()
+
+    // Real agy mid-stream notice (with leading newline) right after unfinished prose STILL triggers.
+    expect(
+      extractUpstreamApiErrorChunk(
+        "\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n",
+        midLineState,
+      ),
+    ).toBe("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")
+
+    // Inside an open fenced code block, streamed code lines starting with `⚠ ` do not trigger.
+    const fenceState = createStreamTextState()
+    advanceStreamTextState(fenceState, "```text\n")
+    expect(fenceState.inCodeFence).toBe(true)
+    expect(
+      extractUpstreamApiErrorChunk(
+        "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n",
+        fenceState,
+      ),
+    ).toBeUndefined()
+    // But a genuine agy `\n⚠ ...` injection (starting with a newline and containing no closing fence) still triggers.
+    expect(
+      extractUpstreamApiErrorChunk(
+        "\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n",
+        fenceState,
+      ),
+    ).toBe("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")
+    // Whereas a chunk with a closing code fence is model output, not an agy injection.
+    expect(
+      extractUpstreamApiErrorChunk(
+        "\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n```\n",
+        fenceState,
+      ),
+    ).toBeUndefined()
+
+    // Real standalone agy notices at block start still trigger.
+    expect(
+      extractUpstreamApiErrorChunk("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)"),
+    ).toBe("⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")
+    expect(
+      extractUpstreamApiErrorChunk("API error (attempt 1): RESOURCE_EXHAUSTED (code 429)"),
+    ).toBe("API error (attempt 1): RESOURCE_EXHAUSTED (code 429)")
+    expect(
+      extractUpstreamApiErrorChunk("\n⚠ PERMISSION_DENIED (code 403): Account suspended\n"),
+    ).toBe("⚠ PERMISSION_DENIED (code 403): Account suspended")
+
+    // 404 and trajectory desync chunk detectors also ignore prose references.
+    expect(
+      isTransientNotFound404Chunk("We handle NOT_FOUND (code 404): Requested entity was not found in recovery."),
+    ).toBe(false)
+    expect(
+      isTransientNotFound404Chunk("\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"),
+    ).toBe(true)
+    expect(
+      extractTrajectoryDesyncChunk("The regex matches agent executor error: expected pending tool step at index 140."),
+    ).toBeUndefined()
+    expect(
+      extractTrajectoryDesyncChunk(
+        "\n⚠ agent executor error: expected pending tool step at index 140, got status CORTEX_STEP_STATUS_RUNNING\n",
+      ),
+    ).toContain("agent executor error: expected pending tool step at index 140")
+
+    // isSyntheticRestartAfterError does not falsely suppress restart resume when the previous assistant turn only discussed 403/PERMISSION_DENIED.
+    expect(
+      isSyntheticRestartAfterError([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "text",
+              text: 'isGlobalBreakerError currently checks `(code 403)` and `PERMISSION_DENIED`.',
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "text", text: "The server restarted while you were working. Continue." }],
+        },
+      ] as any),
+    ).toBe(false)
+    expect(
+      isSyntheticRestartAfterError([
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "text",
+              text: "Partial work\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n",
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [{ type: "text", text: "The server restarted while you were working. Continue." }],
+        },
+      ] as any),
+    ).toBe(true)
+  })
+
+  test("primary doStream does not halt, trip breaker, retry 404, or schedule desync reset when model prose/openui-lang discusses error strings", async () => {
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory({
+      onPrompt(handle, _callIndex, sid, _blocks, settle) {
+        queueMicrotask(() => {
+          const chunks = [
+            "```openui-lang\n",
+            'root = Stack([table])\n',
+            'table = Table(["P", "Detail"], [\n',
+            '  ["P2", ',
+            '"isGlobalBreakerError 仅匹配 (code 403) / PERMISSION_DENIED，且首块命中"],\n',
+            '  ["P3", "Also covers ',
+            '(code 429) and RESOURCE_EXHAUSTED and Individual quota reached"]\n',
+            "])\n",
+            "```\n\n",
+            "```text\n",
+            "⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n",
+            "```\n",
+            "Note: NOT_FOUND (code 404): Requested entity was not found and agent executor error: expected pending tool step at index 140 are also handled.",
+          ]
+          for (const chunk of chunks) {
+            handle.emitUpdate(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: chunk },
+            })
+          }
+          settle.resolve({ stopReason: "end_turn" })
+        })
+      },
+    })
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const sessionID = "ses-prose-error-codes"
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Summarize agy changes" }] }],
+      headers: { "x-opencode-session-id": sessionID },
+    } as any)
+
+    const parts = await readAllParts(res.stream)
+    const fullText = collectText(parts)
+    expect(fullText).toContain("isGlobalBreakerError 仅匹配 (code 403) / PERMISSION_DENIED")
+    expect(fullText).toContain("```\n\n```text\n⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429)\n```")
+    expect(fullText).not.toContain("Antigravity ACP halted")
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(handles[0].promptCalls).toHaveLength(1)
+    expect(handles[0].proc.isClosed).toBe(false)
+    expect(bridge.isCircuitOpenForModel("gemini-4-neon")).toBe(false)
+    expect((bridge as any).sessions.get(sessionID)?.pendingDesyncReset).toBeFalsy()
+    await bridge.disposeAll()
+  })
+
+  test("primary doStream still halts and trips global breaker on real mid-stream 403 warning notice", async () => {
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory({ autoSettleOnCancel: true })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Start work" }] }],
+      headers: { "x-opencode-session-id": "ses-real-midstream-403" },
+    } as any)
+
+    const readerPromise = readAllParts(res.stream)
+    await waitUntil(() => handles[0]?.promptCalls.length === 1)
+    const h = handles[0]
+    const sid = h.promptCalls[0].sid
+
+    h.emitUpdate(sid, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Working on your request..." },
+    })
+    h.emitUpdate(sid, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "\n⚠ PERMISSION_DENIED (code 403): Account suspended\n" },
+    })
+
+    const parts = await readerPromise
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("api_error_halted")
+    expect(collectText(parts)).toContain("Antigravity ACP halted immediately after 1st upstream error")
+    expect(bridge.isCircuitOpenForModel("gemini-4-neon")).toBe(true)
+    expect(h.proc.isClosed).toBe(true)
+    await bridge.disposeAll()
+  })
+
+  test("isolated generate does not falsely halt when output mentions (code 403) or PERMISSION_DENIED", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc } = createFakeProcFactory({
+      onPrompt(handle, _callIndex, sid, _blocks, settle) {
+        queueMicrotask(() => {
+          handle.emitUpdate(sid, {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "Fix (code 403) / PERMISSION_DENIED false positive",
+            },
+          })
+          settle.resolve({ stopReason: "end_turn" })
+        })
+      },
+    })
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const out = await lm.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Generate title" }] }],
+      headers: { "x-opencode-session-id": "ses-gen-title", "x-opencode-request-kind": "title" },
+    } as any)
+
+    expect(out.content).toEqual([
+      { type: "text", text: "Fix (code 403) / PERMISSION_DENIED false positive" },
+    ])
+    expect(bridge.isCircuitOpenForModel("gemini-4-neon")).toBe(false)
+    await bridge.disposeAll()
+  })
+
+  test("5-hour rolling usage limit errors trip single-pool cooldown, block outer retry, and do not false-trigger on prose", async () => {
+    expect(API_ERROR_ABORT_PATTERN.test("5-hour usage limit reached")).toBe(true)
+    expect(API_ERROR_ABORT_PATTERN.test("Usage limit reached. Select another model.")).toBe(true)
+    expect(isNonRetryableAcpError(new Error("5-hour usage limit reached"))).toBe(true)
+    expect(isNonRetryableAcpError({ data: { message: "Usage limit reached" } })).toBe(true)
+    expect(
+      extractUpstreamApiErrorChunk("\n⚠ 5-hour usage limit reached. Select another model.\n"),
+    ).toBe("⚠ 5-hour usage limit reached. Select another model.")
+    // Normal prose discussing the new 1.5.25 message must NOT trip the stream abort.
+    expect(
+      extractUpstreamApiErrorChunk('1.5.25 returns "5-hour usage limit reached" instead of retrying.'),
+    ).toBeUndefined()
+
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory({ autoSettleOnCancel: true })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Run task" }] }],
+      headers: { "x-opencode-session-id": "ses-5h-limit" },
+    } as any)
+
+    const readerPromise = readAllParts(res.stream)
+    await waitUntil(() => handles[0]?.promptCalls.length === 1)
+    handles[0].promptCalls[0].settle.reject(new Error("5-hour usage limit reached"))
+
+    const parts = await readerPromise
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("quota_cooldown")
+    expect(collectText(parts)).toContain("5-hour usage limit reached")
+    // Trips only the current model pool (gemini), preserving the live proc and leaving claude unaffected.
+    expect(bridge.isCircuitOpenForModel("gemini-4-neon")).toBe(true)
+    expect(bridge.isCircuitOpenForModel("claude-sonnet-4-6")).toBe(false)
+    expect(handles[0].proc.isClosed).toBe(false)
     await bridge.disposeAll()
   })
 })

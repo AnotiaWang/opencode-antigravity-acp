@@ -1,7 +1,17 @@
 import { expect, spyOn, test } from "bun:test"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Effect } from "effect"
-import type { AcpPermissionOption, AcpProcess, AcpProcessOptions, AcpPromptResult, AcpSessionUpdate } from "../src/acp-client.js"
+import {
+  extractAcpAutoReview,
+  formatAcpAutoReviewNote,
+  supportsAcpAutoReview,
+  type AcpPermissionOption,
+  type AcpPermissionRequestParams,
+  type AcpProcess,
+  type AcpProcessOptions,
+  type AcpPromptResult,
+  type AcpSessionUpdate,
+} from "../src/acp-client.js"
 import { resolvePluginConfig } from "../src/config.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
@@ -36,6 +46,7 @@ async function startTurn(options: {
   const acpSessionID = `${sessionID}-acp`
   const storage = new Map<string, unknown>()
   const approvals: string[] = []
+  const approvalInputs: Array<Record<string, any>> = []
   const prompt = deferred<AcpPromptResult>()
   const cancelEntered = deferred<void>()
   const cancelGate = deferred<void>()
@@ -65,8 +76,9 @@ async function startTurn(options: {
       remove: (key: string) => Effect.sync(() => { storage.delete(key) }),
     },
     permission: {
-      assert: ({ metadata }: { metadata: { tool: string } }) => {
-        approvals.push(metadata.tool)
+      assert: (input: { metadata: { tool: string } }) => {
+        approvals.push(input.metadata.tool)
+        approvalInputs.push(input)
         return options.permissionAssert?.() ?? Effect.void
       },
     },
@@ -104,11 +116,17 @@ async function startTurn(options: {
     const { stream } = await model.doStream({ headers, prompt: [user] })
     const session = bridge["sessions"].get(sessionID)!
     return {
-      bridge, sessionID, session, turn: session.activeTurn!, proc, storage, approvals,
+      bridge, sessionID, session, turn: session.activeTurn!, proc, storage, approvals, approvalInputs,
       stream, model, headers, user, prompt, cancelEntered, cancelGate, cleanup,
       emit: (update: AcpSessionUpdate) => callbacks.onUpdate!(acpSessionID, update),
-      permission: (name: string, options?: readonly AcpPermissionOption[]) => callbacks.onPermissionRequest!({
-        sessionId: acpSessionID, toolCall: { name },
+      permission: (
+        name: string,
+        options?: readonly AcpPermissionOption[],
+        extra?: Partial<AcpPermissionRequestParams>,
+      ) => callbacks.onPermissionRequest!({
+        sessionId: acpSessionID,
+        ...extra,
+        toolCall: { name, ...(extra?.toolCall ?? {}) },
         options: options ?? [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }],
       }),
       elicit: (toolCallId?: string) => callbacks.onElicitation!({
@@ -497,6 +515,248 @@ test("closes open interim text block before emitting tool-result when a backgrou
     expect(firstTextEndIdx).toBeGreaterThan(-1)
     expect(toolResultIdx).toBeGreaterThan(firstTextEndIdx)
     expect(secondTextStartIdx).toBeGreaterThan(toolResultIdx)
+  } finally {
+    await run.cleanup()
+  }
+})
+
+test("supportsAcpAutoReview and extractAcpAutoReview parse agy 1.5.25 autoReview capabilities and metadata", () => {
+  expect(supportsAcpAutoReview(undefined)).toBe(false)
+  expect(supportsAcpAutoReview({ _meta: { antigravity: {} } })).toBe(false)
+  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: false } } })).toBe(false)
+  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: { supported: false } } } })).toBe(false)
+  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: true } } })).toBe(true)
+  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: { enabled: true } } } })).toBe(true)
+  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: {} } } })).toBe(true)
+
+  const escalated = extractAcpAutoReview({
+    _meta: {
+      antigravity: {
+        autoReview: {
+          decision: "escalated",
+          trigger: "sensitive_path",
+          reason: "Editing .env requires explicit approval",
+        },
+      },
+    },
+  })
+  expect(escalated).toEqual({
+    escalated: true,
+    decision: "escalated",
+    trigger: "sensitive_path",
+    reason: "Editing .env requires explicit approval",
+    raw: {
+      decision: "escalated",
+      trigger: "sensitive_path",
+      reason: "Editing .env requires explicit approval",
+    },
+  })
+  expect(formatAcpAutoReviewNote(escalated!)).toBe(
+    "Auto-review escalation (sensitive_path: Editing .env requires explicit approval)",
+  )
+
+  const autoApproved = extractAcpAutoReview({
+    _meta: {
+      antigravity: {
+        autoReview: {
+          autoApproved: true,
+          decision: "auto_approved",
+        },
+      },
+    },
+  })
+  expect(autoApproved).toEqual({
+    escalated: false,
+    decision: "auto_approved",
+    raw: {
+      autoApproved: true,
+      decision: "auto_approved",
+    },
+  })
+
+  // Also supports toolCall._meta.antigravity.autoReview nesting on permission requests.
+  const nested = extractAcpAutoReview({
+    toolCall: {
+      name: "write_file",
+      _meta: {
+        antigravity: {
+          autoReview: {
+            escalationTrigger: "ask_rule",
+            message: "Matched user Ask rule for .git/config",
+          },
+        },
+      },
+    },
+  })
+  expect(nested).toMatchObject({
+    escalated: true,
+    trigger: "ask_rule",
+    reason: "Matched user Ask rule for .git/config",
+  })
+})
+
+test("auto mode forwards escalated session/request_permission to OpenCode approval with autoReview details and respects denial", async () => {
+  const denied = await startTurn({ mode: "auto", permissionAssert: () => Effect.fail("denied") })
+  try {
+    // Registered OpenCode relay tool still bypasses ACP-side prompt because OpenCode enforces its own policy.
+    expect(await denied.permission("mcp_oc_execute")).toEqual({ outcome: "selected", optionId: "allow" })
+    expect(denied.approvals).toEqual([])
+
+    // Escalated native tool in auto mode MUST reach ctx.permission.assert and return deny when rejected.
+    const outcome = await denied.permission("edit_file", undefined, {
+      toolCall: {
+        name: "edit_file",
+        kind: "edit",
+        locations: [{ path: "/repo/.env" }],
+        rawInput: { Path: "/repo/.env" },
+      },
+      _meta: {
+        antigravity: {
+          autoReview: {
+            decision: "escalated",
+            trigger: "sensitive_path",
+            reason: "Sensitive file .env requires user approval",
+          },
+        },
+      },
+    })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "deny" })
+    expect(denied.approvals).toEqual(["edit_file"])
+    expect(denied.approvalInputs[0].resources).toEqual(["/repo/.env"])
+    expect(denied.approvalInputs[0].metadata).toMatchObject({
+      tool: "edit_file",
+      autoReviewTrigger: "sensitive_path",
+      autoReviewReason: "Sensitive file .env requires user approval",
+      autoReviewDecision: "escalated",
+      autoReviewEscalated: true,
+      description: "Auto-review escalation (sensitive_path: Sensitive file .env requires user approval)",
+      content: "Auto-review escalation (sensitive_path: Sensitive file .env requires user approval)",
+      autoReview: {
+        decision: "escalated",
+        trigger: "sensitive_path",
+        reason: "Sensitive file .env requires user approval",
+      },
+    })
+
+    // Even without 1.5.25 autoReview metadata (e.g. agy 1.5.24 sensitive path / Ask rule),
+    // auto mode still forwards session/request_permission instead of silently approving.
+    const legacyOutcome = await denied.permission("write_file")
+    expect(legacyOutcome).toEqual({ outcome: "selected", optionId: "deny" })
+    expect(denied.approvals).toEqual(["edit_file", "write_file"])
+  } finally {
+    await denied.cleanup()
+  }
+
+  // Turbo mode still auto-approves without hitting ctx.permission.assert.
+  const turbo = await startTurn({ mode: "turbo", permissionAssert: () => Effect.fail("denied") })
+  try {
+    expect(
+      await turbo.permission("edit_file", undefined, {
+        _meta: { antigravity: { autoReview: { decision: "escalated", trigger: "sensitive_path" } } },
+      }),
+    ).toEqual({ outcome: "selected", optionId: "allow" })
+    expect(turbo.approvals).toEqual([])
+  } finally {
+    await turbo.cleanup()
+  }
+})
+
+test("tool_call notifications propagate autoReview metadata to stream parts without polluting non-autoReview calls", async () => {
+  const run = await startTurn({ mode: "auto" })
+  try {
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-auto",
+      name: "read_file",
+      kind: "read",
+      status: "in_progress",
+      rawInput: { Path: "/repo/README.md" },
+      _meta: {
+        antigravity: {
+          autoReview: {
+            autoApproved: true,
+            decision: "auto_approved",
+          },
+        },
+      },
+    })
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-auto",
+      status: "completed",
+      rawOutput: { content: "ok" },
+    })
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-escalated",
+      name: "edit_file",
+      kind: "edit",
+      status: "in_progress",
+      rawInput: { Path: "/repo/.env" },
+      _meta: {
+        antigravity: {
+          autoReview: {
+            decision: "escalated",
+            trigger: "sensitive_path",
+            reason: "Protected path .env",
+          },
+        },
+      },
+    })
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-escalated",
+      status: "completed",
+      rawOutput: { content: "done" },
+    })
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-plain",
+      name: "list_dir",
+      kind: "read",
+      status: "in_progress",
+      rawInput: { Path: "/repo" },
+    })
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-plain",
+      status: "completed",
+      rawOutput: { content: "entries" },
+    })
+    run.prompt.resolve({ stopReason: "end_turn" })
+
+    const parts = await readParts(run.stream)
+    const toolCalls = parts.filter((p): p is Extract<LanguageModelV3StreamPart, { type: "tool-call" }> => p.type === "tool-call")
+    expect(toolCalls).toHaveLength(3)
+    expect(toolCalls[0].providerMetadata).toEqual({
+      "antigravity-acp": {
+        acp: true,
+        autoReview: {
+          escalated: false,
+          decision: "auto_approved",
+          raw: { autoApproved: true, decision: "auto_approved" },
+        },
+      },
+    })
+    expect(toolCalls[1].providerMetadata).toEqual({
+      "antigravity-acp": {
+        acp: true,
+        autoReview: {
+          escalated: true,
+          decision: "escalated",
+          trigger: "sensitive_path",
+          reason: "Protected path .env",
+          raw: {
+            decision: "escalated",
+            trigger: "sensitive_path",
+            reason: "Protected path .env",
+          },
+        },
+      },
+    })
+    expect(toolCalls[2].providerMetadata).toEqual({
+      "antigravity-acp": { acp: true },
+    })
   } finally {
     await run.cleanup()
   }

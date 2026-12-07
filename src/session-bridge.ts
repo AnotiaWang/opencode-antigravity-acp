@@ -1,4 +1,5 @@
 import type {
+  JSONObject,
   LanguageModelV3,
   LanguageModelV3CallOptions,
   LanguageModelV3FinishReason,
@@ -17,7 +18,9 @@ import {
   MIN_AGY_NATIVE_COMPACT_VERSION,
   buildModelCatalog,
   discoverAcpModels,
+  extractAcpAutoReview,
   extractAcpPlanTier,
+  formatAcpAutoReviewNote,
   isAcpSessionNotFound,
   isAgyVersionAtLeast,
   resolveAcpModelTarget,
@@ -83,16 +86,22 @@ import {
   API_ERROR_ABORT_PATTERN,
   TRAJECTORY_DESYNC_ERROR_PATTERN,
   TRANSIENT_NOT_FOUND_404_PATTERN,
+  advanceStreamTextState,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  createStreamTextState,
   extractToolResultsFromPrompt,
+  extractTrajectoryDesyncChunk,
+  extractUpstreamApiErrorChunk,
   hasCompactionCheckpointInPrompt,
   hasTrailingUserMessageAfterToolResults,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
   isCompactionCheckpointOnlyPrompt,
   isSyntheticRestartAfterError,
+  isTransientNotFound404Chunk,
   type ExtractedToolResult,
+  type StreamTextState,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
@@ -260,6 +269,7 @@ interface ActiveTurn {
   controllerCleanup?: () => void
   readonly bufferedParts: LanguageModelV3StreamPart[]
   openTextId?: string
+  textStreamState?: StreamTextState
   openReasoningId?: string
   partSeq: number
   readonly activeNativeTools: Map<string, string>
@@ -4458,12 +4468,20 @@ export class SessionBridgeManager {
 
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // OpenCode enforces permissions when it runs a registered relay tool.
-    if (this.isOcRelayToolName(s, toolName) || s.mode === "auto" || s.mode === "turbo") {
+    // Turbo mode explicitly opts into skipping all permission prompts.
+    // In `auto` mode, `agy` already auto-approves safe edits/commands internally
+    // and only sends `session/request_permission` when escalating a sensitive
+    // path (`.env`, `.git`, `.vscode`, `~/.gemini`), explicit `Ask` rule,
+    // `force_ask` hook, or `autoReview` trigger — so those requests must reach
+    // the user via OpenCode's approval dialog.
+    if (this.isOcRelayToolName(s, toolName) || s.mode === "turbo") {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
     }
 
+    const autoReview = extractAcpAutoReview(params)
+    const autoReviewNote = autoReview ? formatAcpAutoReviewNote(autoReview) : undefined
     const title = String(params.toolCall?.title ?? toolName)
     const resources: string[] = []
     if (Array.isArray(params.toolCall?.locations)) {
@@ -4503,6 +4521,17 @@ export class SessionBridgeManager {
               tool: toolName,
               title,
               rawInput: params.toolCall?.rawInput,
+              ...(autoReview && {
+                autoReview: autoReview.raw,
+                ...(autoReview.trigger ? { autoReviewTrigger: autoReview.trigger } : {}),
+                ...(autoReview.reason ? { autoReviewReason: autoReview.reason } : {}),
+                ...(autoReview.decision ? { autoReviewDecision: autoReview.decision } : {}),
+                ...(typeof autoReview.escalated === "boolean"
+                  ? { autoReviewEscalated: autoReview.escalated }
+                  : {}),
+                ...(autoReviewNote ? { description: autoReviewNote } : {}),
+                ...(!preview && autoReviewNote ? { content: autoReviewNote } : {}),
+              }),
               ...(preview && {
                 ...(files.length === edits.length && { files }),
                 // The permission action stays namespaced. Generic approval
@@ -4861,6 +4890,7 @@ export class SessionBridgeManager {
 
   private closeOpenTextBlock(turn: ActiveTurn): void {
     this.clearIdleTextFlushTimer(turn)
+    turn.textStreamState = undefined
     if (turn.openTextId) {
       const id = turn.openTextId
       turn.openTextId = undefined
@@ -4998,11 +5028,12 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
 
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
+      const apiErrorText = extractUpstreamApiErrorChunk(text, turn.textStreamState)
+      if (apiErrorText) {
         turn.abortedOnApiError = true
-        if (isGlobalBreakerError(text)) {
+        if (isGlobalBreakerError(apiErrorText)) {
           // Fatal/auth-level: trip the global breaker and tear the session down.
-          const rec = this.tripCircuitBreaker(text, "global")
+          const rec = this.tripCircuitBreaker(apiErrorText, "global")
           s.lastError = rec.reason
           void this.runStorageRemove(s.sessionID)
 
@@ -5026,7 +5057,7 @@ export class SessionBridgeManager {
           this.finishTurnCleanStop(
             s,
             turn,
-            `Antigravity ACP halted immediately after 1st upstream error to prevent retry loops:\n${text.trim()}`,
+            `Antigravity ACP halted immediately after 1st upstream error to prevent retry loops:\n${apiErrorText}`,
             "api_error_halted",
             false,
             API_ERROR_TOOL_FALLBACK,
@@ -5036,7 +5067,7 @@ export class SessionBridgeManager {
           // session intact (proc, acpSessionId, and storage all preserved) so
           // switching to a healthy model in another pool resumes seamlessly.
           const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.tripCircuitBreaker(text, bucket)
+          const rec = this.tripCircuitBreaker(apiErrorText, bucket)
           s.lastError = rec.reason
           if (s.proc && !s.proc.isClosed && s.acpSessionId) {
             s.proc.notifyCancel(s.acpSessionId)
@@ -5045,7 +5076,7 @@ export class SessionBridgeManager {
           this.finishTurnCleanStop(
             s,
             turn,
-            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${text.trim()}`,
+            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${apiErrorText}`,
             "quota_cooldown",
             false,
             API_ERROR_TOOL_FALLBACK,
@@ -5055,14 +5086,15 @@ export class SessionBridgeManager {
         return
       }
 
-      if (TRANSIENT_NOT_FOUND_404_PATTERN.test(text)) {
+      if (isTransientNotFound404Chunk(text, turn.textStreamState)) {
         turn.sawTransientNotFound404 = true
       }
 
-      if (TRAJECTORY_DESYNC_ERROR_PATTERN.test(text)) {
+      const desyncErrorText = extractTrajectoryDesyncChunk(text, turn.textStreamState)
+      if (desyncErrorText) {
         turn.sawTrajectoryDesyncError = true
         s.pendingDesyncReset = true
-        s.lastError = `Trajectory desync detected on ACP session ${s.acpSessionId ?? "(none)"} (possible concurrent writer): ${text.trim()}`
+        s.lastError = `Trajectory desync detected on ACP session ${s.acpSessionId ?? "(none)"} (possible concurrent writer): ${desyncErrorText}`
         this.notifyChanged(s.sessionID)
       }
 
@@ -5077,12 +5109,15 @@ export class SessionBridgeManager {
       }
       if (!turn.openTextId) {
         turn.openTextId = `t_${++turn.partSeq}`
+        turn.textStreamState = createStreamTextState()
         this.emitPart(turn, {
           type: "text-start",
           id: turn.openTextId,
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
       }
+      turn.textStreamState ??= createStreamTextState()
+      advanceStreamTextState(turn.textStreamState, text)
       this.emitPart(turn, {
         type: "text-delta",
         id: turn.openTextId,
@@ -5142,12 +5177,31 @@ export class SessionBridgeManager {
             ;(turn.nativeSubagentRoles ??= new Map()).set(callId, role.trim())
           }
         }
+        const autoReview = extractAcpAutoReview(update)
+        const toolProviderMetadata: Record<string, JSONObject> = {
+          [ACP_PROVIDER_ID]: {
+            acp: true,
+            ...(autoReview
+              ? {
+                  autoReview: {
+                    ...(typeof autoReview.escalated === "boolean"
+                      ? { escalated: autoReview.escalated }
+                      : {}),
+                    ...(autoReview.decision ? { decision: autoReview.decision } : {}),
+                    ...(autoReview.trigger ? { trigger: autoReview.trigger } : {}),
+                    ...(autoReview.reason ? { reason: autoReview.reason } : {}),
+                    raw: autoReview.raw as JSONObject,
+                  },
+                }
+              : {}),
+          },
+        }
         this.emitPart(turn, {
           type: "tool-input-start",
           id: callId,
           toolName: displayName,
           providerExecuted: true,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: toolProviderMetadata,
         })
         this.emitPart(turn, {
           type: "tool-input-delta",
@@ -5164,7 +5218,7 @@ export class SessionBridgeManager {
           toolName: displayName,
           input: jsonInput,
           providerExecuted: true,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: toolProviderMetadata,
         })
       }
 
@@ -5748,6 +5802,7 @@ export class SessionBridgeManager {
 
     let streamController: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
     let openTextId: string | undefined
+    let textStreamState: StreamTextState | undefined
     let openReasoningId: string | undefined
     let partSeq = 0
     let finished = false
@@ -5768,6 +5823,7 @@ export class SessionBridgeManager {
         } catch {}
         openTextId = undefined
       }
+      textStreamState = undefined
     }
 
     const proc = this.createProcFn({
@@ -5791,6 +5847,7 @@ export class SessionBridgeManager {
               streamController.enqueue({ type: "text-end", id: openTextId })
             } catch {}
             openTextId = undefined
+            textStreamState = undefined
           }
           if (!openReasoningId) {
             openReasoningId = `r_${++partSeq}`
@@ -5810,11 +5867,12 @@ export class SessionBridgeManager {
               ? ((content as { readonly text: string }).text)
               : ""
           if (!text) return
-          if (API_ERROR_ABORT_PATTERN.test(text)) {
+          const apiErrorText = extractUpstreamApiErrorChunk(text, textStreamState)
+          if (apiErrorText) {
             abortedOnApiError = true
             finished = true
-            const bucket = isGlobalBreakerError(text) ? "global" : quotaBucketForModel(modelID)
-            const rec = this.tripCircuitBreaker(text, bucket)
+            const bucket = isGlobalBreakerError(apiErrorText) ? "global" : quotaBucketForModel(modelID)
+            const rec = this.tripCircuitBreaker(apiErrorText, bucket)
             if (acpSessionId && !proc.isClosed) {
               try {
                 proc.notifyCancel(acpSessionId)
@@ -5849,10 +5907,13 @@ export class SessionBridgeManager {
           }
           if (!openTextId) {
             openTextId = `t_${++partSeq}`
+            textStreamState = createStreamTextState()
             try {
               streamController.enqueue({ type: "text-start", id: openTextId })
             } catch {}
           }
+          textStreamState ??= createStreamTextState()
+          advanceStreamTextState(textStreamState, text)
           try {
             streamController.enqueue({ type: "text-delta", id: openTextId, delta: text })
           } catch {}
