@@ -5,6 +5,40 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.8 - 2026-12-07
+
+### 更新内容
+
+- **修复 `agent_message_chunk` 误将模型正常正文识别为上游错误导致自我熔断与渲染截断**：
+  - 修复此前桥接层对每一段流式文本块执行无锚点正则 `API_ERROR_ABORT_PATTERN.test(text)`，导致模型在正文、表格、代码或 `openui-lang` 块中提及 `(code 403)`、`PERMISSION_DENIED`、`RESOURCE_EXHAUSTED` 等词时被误判为上游 403/429 错误、立刻触发全局熔断并截断流输出的问题；
+  - 在 `src/history-sanitizer.ts` 新增带围栏与行中状态感知的流式文本跟踪器（`StreamTextState` / `advanceStreamTextState`）以及严格面向 `agent_message_chunk` 的分类器 `extractUpstreamApiErrorChunk`、`isTransientNotFound404Chunk` 与 `extractTrajectoryDesyncChunk`：仅识别 `agy acp` 注入的列首 `⚠ ` 警告行（及非围栏/非行中的独立 `API error (attempt N):` / 404 / executor 完整错误行），同步加固 `isSyntheticRestartAfterError` 并接入主流程与隔离 `doGenerate` 流。
+- **适配 `agy 1.5.25` `autoReview` 元数据与 `auto` 模式提权审批保护**：
+  - `src/acp-client.ts` 新增 `supportsAcpAutoReview()`、`AcpProcess.supportsAutoReview()`、`extractAcpAutoReview()` 与 `formatAcpAutoReviewNote()`，探测 `initialize` 声明的 `agentCapabilities._meta.antigravity.autoReview`，并归一化提取 `tool_call` 与 `session/request_permission` 上的 `autoReview` 元数据（保留原始 `raw` 负载）；
+  - `src/session-bridge.ts` 移除 `s.mode === "auto"` 对 `session/request_permission` 的无条件静默放行（仅 OpenCode relay 工具与 `turbo` 模式保持自动放行）：`auto` 模式下 `agy` 提权拦截的敏感路径（`.env`、`.git`、`.vscode`、`~/.gemini`）、`Ask` 规则、`force_ask` hook 及 `autoReview` 触发审批现会完整转发到 OpenCode 审批弹窗并透出触发原因，同时在 `tool-call` 流事件 `providerMetadata["antigravity-acp"].autoReview` 中区分自动放行与提权调用。
+- **适配 `agy 1.5.25` 5 小时滚动限额错误语义（`"5-hour usage limit reached"`）**：
+  - 扩展 `API_ERROR_ABORT_PATTERN` 与 `isNonRetryableAcpError` 覆盖 `5-hour usage limit` / `usage limit reached` / `usage.?limit`，命中时仅触发当前模型池 60s 冷却（保留活跃 ACP 会话且不影响其他模型池，方便立即切换模型），并阻止 OpenCode 外层无效重试；
+  - 同步更新 `README.md` 与 `README.zh-CN.md` 顶部 `agy CLI` 徽章至 `1.5.25`。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（469 项 / 32 文件，新增 8 组覆盖 `openui-lang`/正文/代码围栏误触发防护、真实 mid-stream 403/5 小时限额熔断、`autoReview` 能力/元数据解析、`auto` 提权审批拒审及 `tool_call` 元数据透传的回归测试）、`vite build` 全部通过。
+
+---
+
+### What's Changed
+
+- **Fix False-Positive Circuit Breaker & Stream Truncation on Model Prose in `agent_message_chunk`**:
+  - Fixes a bug where matching streaming `agent_message_chunk` deltas with the unanchored `API_ERROR_ABORT_PATTERN` caused normal assistant prose, tables, code snippets, or `openui-lang` blocks mentioning `(code 403)`, `PERMISSION_DENIED`, or `RESOURCE_EXHAUSTED` to falsely trip the global breaker, kill the ACP process, and inject halt text mid-block;
+  - Adds line/code-fence-aware stream state tracking (`StreamTextState`, `advanceStreamTextState`) and strict chunk-level classifiers (`extractUpstreamApiErrorChunk`, `isTransientNotFound404Chunk`, `extractTrajectoryDesyncChunk`) in `src/history-sanitizer.ts` wired into both primary streaming and isolated `doGenerate`, matching only column-0 `agy` `⚠ ` warning notices (and standalone non-fenced/non-mid-line `API error (attempt N):` / 404 / executor error chunks) while also hardening `isSyntheticRestartAfterError`.
+- **Support `agy 1.5.25` `autoReview` Metadata & Preserve Escalated Approvals in `auto` Mode**:
+  - Adds `supportsAcpAutoReview()`, `AcpProcess.supportsAutoReview()`, `extractAcpAutoReview()`, and `formatAcpAutoReviewNote()` in `src/acp-client.ts` to detect `agentCapabilities._meta.antigravity.autoReview` during `initialize` and extract normalized `autoReview` fields (`escalated`, `decision`, `trigger`, `reason`, plus verbatim `raw`) from `tool_call` and `session/request_permission` payloads;
+  - Stops silently auto-allowing `session/request_permission` when `s.mode === "auto"` in `src/session-bridge.ts` (keeping silent auto-allow only for registered OpenCode relay tools and explicit `turbo` mode): escalated requests in `auto` mode (such as `.env`/`.git`/`.vscode`/`~/.gemini` sensitive paths, explicit `Ask` rules, `force_ask` hooks, and `autoReview` escalations) now forward to OpenCode's approval dialog with escalation details, and `tool_call` stream parts propagate `providerMetadata["antigravity-acp"].autoReview`.
+- **Support `agy 1.5.25` Rolling 5-Hour Usage Limit Errors (`"5-hour usage limit reached"`)**:
+  - Extends `API_ERROR_ABORT_PATTERN` and `isNonRetryableAcpError` to recognize `5-hour usage limit` / `usage limit reached`, tripping only the affected model pool's 60s cooldown (keeping the live session and other model pools ready for immediate model switching) while preventing outer OpenCode retry loops;
+  - Updates the `agy CLI` badge in `README.md` and `README.zh-CN.md` to `1.5.25`.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (469 tests / 32 files, including 8 new regression tests covering prose/`openui-lang`/code-fence false-positive protection, real mid-stream 403 and 5-hour usage limit handling, `autoReview` parsing, escalated `auto` mode approval/denial, and `tool_call` metadata propagation), and `vite build` all pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.7...v0.5.8
+
 ## v0.5.7 - 2026-12-04
 
 ### 更新内容
