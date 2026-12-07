@@ -5,6 +5,34 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.9 - 2026-12-07
+
+### 更新内容
+
+- **修复跨 OpenCode step 的原生工具（`acp_schedule` / `acp_swarm_wait` 及 `ask_question` bypass 场景）触发 `Error: Tool result before call` 导致会话崩溃**：
+  - 修复此前当 `acp_schedule` / `acp_swarm_wait` 处于后台等待（或未识别的 `ask_question` 触发 `bypassNativeTools` 提前 flush）时，`tryFlushToolCalls` 关闭当前 OpenCode step 流（`finish: "tool-calls"`）但仍将对应 `callId` 留在 `turn.activeNativeTools` 中，导致当前 step 报 `tool.result-missing`、且后续续跑 step 在定时器到期或用户 steer 触发 `finishUnconfirmedNativeTools` 时发出孤立 `tool-result`，引发 OpenCode 抛出 `Error: Tool result before call: <callId>` 并中止整场会话的问题；
+  - 在 `src/session-bridge.ts` 新增 `settleOpenNativeToolsBeforeStepClose()` 并在 `tryFlushToolCalls` 关闭 step 流前调用：
+    - 对被动后台等待工具（`acp_schedule` / `acp_swarm_wait`），在当前 step 内补发一条诚实的非错误过渡 `tool-result`（`status: "running_in_background"`），避免误报 `tool.result-missing`；
+    - 对 `bypassNativeTools` 场景下残留的非被动阻塞原生工具，保持不伪造其 Step 1 结果；
+    - 统一将上述 `callId` 从 `turn.activeNativeTools` 移除并加入 `turn.relayedUpdateIds`（同时在 `activeNativeTools` 清空时清理 `idleTextFlushTimer`），防止后续 step 收到延迟 `tool_call_update` 或 steer 清理时再发出无配对 `tool-call` 的孤立 `tool-result`。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（471 项 / 32 文件，在 `test/steer.test.ts` 强化跨 step `acp_schedule` 闭环校验，并新增 2 项覆盖“续跑 step 中用户 steer 不发孤立 `cancelled` `tool-result`”与“`bypassNativeTools` 续跑 step 忽略延迟 `tool_call_update`”的回归测试）、`vite build` 全部通过。
+
+---
+
+### What's Changed
+
+- **Fix `Error: Tool result before call` Session Crashes When Native Tools Cross OpenCode Step Boundaries (`acp_schedule` / `acp_swarm_wait` & `bypassNativeTools`)**:
+  - Fixes a crash where `tryFlushToolCalls` closed an OpenCode step stream (`finish: "tool-calls"`) while a passive background wait tool (`acp_schedule` / `acp_swarm_wait`) or a `bypassNativeTools`-flushed native tool remained in `turn.activeNativeTools`: the closing step failed with `tool.result-missing`, and when the timer later fired (or a user steer invoked `finishUnconfirmedNativeTools`) during the continuation step, emitting an orphan `tool-result` for the previous step's `callId` caused OpenCode to throw `Error: Tool result before call: <callId>` and fail `SessionRunner.drain`;
+  - Adds `settleOpenNativeToolsBeforeStepClose()` in `src/session-bridge.ts`, called right before `tryFlushToolCalls` closes the current OpenCode step:
+    - Emits a clean non-error transitional `tool-result` (`status: "running_in_background"`) in the closing step for passive wait tools (`acp_schedule` / `acp_swarm_wait`) so they do not fail with `tool.result-missing`;
+    - Leaves unrelated blocking native tools under `bypassNativeTools` without fabricating a Step 1 result;
+    - Moves all such `callId`s from `turn.activeNativeTools` into `turn.relayedUpdateIds` (and clears `idleTextFlushTimer` when empty) so late `tool_call_update` events or steer cleanup in subsequent OpenCode steps never emit an orphan `tool-result`.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (471 tests / 32 files, strengthening cross-step `acp_schedule` pairing assertions and adding 2 new regression tests in `test/steer.test.ts` for steer during continuation and `bypassNativeTools` late terminal updates), and `vite build` all pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.8...v0.5.9
+
 ## v0.5.8 - 2026-12-07
 
 ### 更新内容
