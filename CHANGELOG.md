@@ -5,6 +5,40 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.11 - 2026-12-08
+
+### 更新内容
+
+- **修复 `oc` Relay 中 Lazy MCP 工具（如 `openchamber_render`、`openchamber_secret`、`openchamber_workflow`、`skill`）经由 `call_mcp_tool` 调用时的循环死锁与 3 分钟超时**：
+  - 修复此前 `src/session-bridge.ts` 中的 `isOcRelayToolName()` 仅识别急切加载的 `mcp_oc_*` 前缀，未识别 `agy` 通过内置元工具 `call_mcp_tool(ServerName: "oc", ToolName: "<tool>")` 发起的 Lazy `oc` Relay 工具调用，导致 `call_mcp_tool` 被误计入 `turn.activeNativeTools`（显示为 `acp_call_mcp_tool`），进而阻塞 `tryFlushToolCalls()` 下发对应的 OpenCode 工具调用并死锁至 3 分钟超时（例如 OpenChamber 渲染页面无法弹出）的问题；
+  - 新增 `isOcRelayToolCall()` 统一识别 `mcp_oc_<tool>` 与指向 `oc` 已注册工具的 `call_mcp_tool`（同时覆盖 `tool_call` 事件过滤与非 Turbo 模式下的权限自动放行），避免重复原生工具卡片与死锁，同时保持非 `oc` 外部 MCP 与未注册工具仍走正常原生工具与审批流。
+- **修复 OpenCode 延迟采纳后台预压缩缓存引发的“接连两次 compact”失步问题**：
+  - 修复此前 OpenCode 后台预压缩调用 `compaction` hook 时，插件立即在底层 `agy` 执行 `/compact` 并将摘要返回给 OpenCode 缓存；若后续经历多轮对话上下文再次涨满后 OpenCode 直接 3ms 采纳该陈旧缓存（不再调 `compaction` hook），导致 `agy` 底层未执行 `/compact`、下一轮结束仍上报满载占用并立刻触发第二次自动压缩的问题；
+  - 在 `src/history-sanitizer.ts` 新增 `hashCompactionSummary()` 与 `extractCompactionCheckpointFingerprints()`（仅对静态摘要正文做 SHA-256 指纹，不受 `<recent-context>` / `<subagents>` / `<background-work>` 变化影响），并在 `src/session-bridge.ts` 记录最近一次空闲 `compactSession()` 返回但尚未在 prompt 中出现的摘要指纹 `unobservedCompactionSummaryFp`；当该缓存摘要在经历新的对话轮次后被 OpenCode 延迟采纳时，在派发本轮 prompt 前自动同步执行一次底层 `/compact`（旧版 `agy < 1.3.5` 自动走 `softResetForHandoff` 轮换），同时确保紧邻压缩后的正常续跑与重启恢复会话绝不重复压缩。
+- **过滤 Thin ACP 越权 `core/*` 指令更新并去除新文本块前导换行**：
+  - 在 `src/index.ts` 新增 `stripDisallowedAcpInstructionMessages()`，过滤 OpenCode 会话中途注入且全部来源均不在 Thin ACP 白名单（Code Mode 下仅保留 `core/codemode` 与 `api/*`，Pure ACP 下全部过滤）内的 `notice: "instructions"` 消息；
+  - 在 `src/session-bridge.ts` 中仅在开启新文本块前（且位于上游错误识别之后）剥离 `agy acp` 附带的前导换行符，保留块内段落换行与缩进。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（484 项 / 32 文件，新增 Lazy `call_mcp_tool` 端到端中继与外部 MCP 隔离测试、checkpoint 摘要指纹稳定性测试，以及延迟采纳后台预压缩缓存/紧邻续跑防重/重启恢复/旧版 `agy` 轮换等回归测试）、`vite build` 全部通过。
+
+---
+
+### What's Changed
+
+- **Fix Circular Deadlock & 3-Minute Timeout for Lazy `oc` Relay MCP Tools Invoked via `call_mcp_tool` (e.g. `openchamber_render`, `openchamber_secret`, `openchamber_workflow`, `skill`)**:
+  - Fixes a deadlock in `src/session-bridge.ts` where `isOcRelayToolName()` only matched eager `mcp_oc_*` tool names and missed lazy `oc` relay calls invoked through `agy`'s meta-tool `call_mcp_tool(ServerName: "oc", ToolName: "<tool>")`: `call_mcp_tool` was tracked as a blocking native tool (`acp_call_mcp_tool`) in `turn.activeNativeTools`, causing `tryFlushToolCalls()` to block dispatching the relayed OpenCode tool until `agy`'s 3-minute MCP client timeout expired (preventing inline OpenChamber rendered UI from appearing);
+  - Adds `isOcRelayToolCall()` across both `tool_call` filtering and permission auto-approval so lazy `call_mcp_tool` calls targeting registered `oc` relay tools flush immediately to OpenCode without emitting duplicate `acp_call_mcp_tool` cards, while external non-`oc` MCP servers and unregistered tool names continue through normal native tool tracking and approval.
+- **Prevent Back-to-Back Double Compaction When OpenCode Belatedly Adopts a Cached Background Pre-Compaction**:
+  - Fixes a state desync where OpenCode's background pre-compaction invoked the `compaction` hook (running native `/compact` on `agy` and caching the summary), subsequent turns grew `agy`'s context back up without committing the checkpoint, and OpenCode later adopted the stale cached summary in milliseconds without calling the `compaction` hook again — leaving `agy` uncompacted and immediately triggering a second compaction on the following turn;
+  - Adds `hashCompactionSummary()` and `extractCompactionCheckpointFingerprints()` in `src/history-sanitizer.ts` (hashing only the static summary body so `<recent-context>`, `<subagents>`, and `<background-work>` changes never cause false mismatches) and tracks `unobservedCompactionSummaryFp` on idle `compactSession()` in `src/session-bridge.ts`: if that cached summary is later adopted after intervening prompts (`hasPromptSinceLastCompact === true`), the bridge automatically syncs a native `/compact` (or `softResetForHandoff` rotation on `agy < 1.3.5`) before dispatching the prompt, while immediate post-compaction turns and restarted/resumed sessions never double-compact.
+- **Filter Disallowed Thin ACP `core/*` Instruction Updates & Trim Leading Newlines on Fresh Text Blocks**:
+  - Adds `stripDisallowedAcpInstructionMessages()` in `src/index.ts` to drop mid-session `notice: "instructions"` messages whose `instructionSources` are outside the Thin ACP allowlist (`core/codemode` and `api/*` in Code Mode; none in Pure ACP);
+  - Strips leading line breaks when opening a fresh text block in `src/session-bridge.ts` (after upstream warning detection) while preserving internal paragraph breaks and indentation.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (484 tests / 32 files, adding regression coverage in `test/turn-and-permission.test.ts`, `test/compaction-checkpoint.test.ts`, and `test/native-compaction.test.ts` for lazy `oc` `call_mcp_tool` end-to-end relay and external MCP isolation, checkpoint fingerprint stability, belatedly adopted background compaction sync, immediate post-compaction non-duplication, resumed-session safety, and older-`agy` rotation), and `vite build` all pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.10...v0.5.11
+
 ## v0.5.10 - 2026-12-08
 
 ### 更新内容
