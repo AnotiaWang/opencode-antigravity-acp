@@ -7,6 +7,7 @@ export interface AcpMcpDuplicateInfo {
   readonly agyName: string
   readonly matchBy: "name" | "url" | "command"
   readonly source: "global" | "workspace" | "plugin"
+  readonly disabledInAgy?: boolean
 }
 
 export interface AcpMcpServerSummary {
@@ -99,6 +100,7 @@ const mcpDuplicateInfoSchema = {
     agyName: { type: "string" },
     matchBy: { type: "string", enum: ["name", "url", "command"] },
     source: { type: "string", enum: ["global", "workspace", "plugin"] },
+    disabledInAgy: { type: "boolean" },
   },
   required: ["agyName", "matchBy", "source"],
   additionalProperties: false,

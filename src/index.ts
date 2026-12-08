@@ -182,14 +182,18 @@ export function formatMcpStatusNotice(
       const flag = srv.disabled
         ? "disabled in OpenCode"
         : srv.skippedByDedup
-          ? "skipped"
+          ? srv.duplicateOf?.disabledInAgy && state.codeModeEnabled
+            ? "skipped (via Code Mode)"
+            : "skipped"
           : srv.enabled
             ? "DIRECT ON"
             : state.codeModeEnabled
               ? "off (via Code Mode)"
               : "off"
       const dupBadge = srv.duplicateOf
-        ? ` [in agy: "${srv.duplicateOf.agyName}" via ${srv.duplicateOf.matchBy}/${srv.duplicateOf.source}]`
+        ? srv.duplicateOf.disabledInAgy
+          ? ` [disabled in agy: "${srv.duplicateOf.agyName}" via ${srv.duplicateOf.matchBy}/${srv.duplicateOf.source}]`
+          : ` [in agy: "${srv.duplicateOf.agyName}" via ${srv.duplicateOf.matchBy}/${srv.duplicateOf.source}]`
         : ""
       const authNote = srv.authRequired
         ? " (401 auth required — OpenCode OAuth not forwarded; use Code Mode or sign in via agy)"
@@ -198,7 +202,7 @@ export function formatMcpStatusNotice(
     }
   }
   lines.push(
-    "Note: agy acp enforces a shared ~20k-token eager schema budget across direct MCP servers (excess tools are dropped). Use `dedup` to auto-skip servers already active in agy, or `manual` for high-frequency servers only.",
+    "Note: agy acp enforces a shared ~20k-token eager schema budget across direct MCP servers (excess tools are dropped). Use `dedup` to auto-skip servers already active or explicitly disabled in agy, or `manual` for high-frequency servers only.",
     "Usage: /agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]",
   )
   return lines.join("\n")

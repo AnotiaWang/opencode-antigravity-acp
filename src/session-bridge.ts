@@ -39,10 +39,11 @@ import {
 } from "./acp-client.js"
 import { AcpSessionLeaseManager } from "./acp-session-lease.js"
 import {
-  discoverActiveAgyMcpServers,
+  discoverAgyMcpServers,
   findDuplicateAgyMcp,
   type AgyMcpDuplicateMatch,
   type AgyMcpServerDescriptor,
+  type DiscoveredAgyMcpServers,
 } from "./agy-mcp-discovery.js"
 import {
   AgySubagentProgressWatcher,
@@ -1033,7 +1034,7 @@ export class SessionBridgeManager {
   private readonly nativeCompactTimeoutMs: number
   private readonly nativeCompactRetryCooldownMs: number
   private readonly pluginConfig: ResolvedPluginConfig
-  private readonly discoverAgyMcpsFn: (cwd: string) => readonly AgyMcpServerDescriptor[]
+  private readonly discoverAgyMcpsOverride?: (cwd: string) => readonly AgyMcpServerDescriptor[]
   private readonly relayedToolDrainTimeoutMs: number
   private readonly backgroundTextIdleFlushMs: number
   private readonly sessionLease: AcpSessionLeaseManager
@@ -1055,7 +1056,7 @@ export class SessionBridgeManager {
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
       readonly pluginConfig?: ResolvedPluginConfig
-      /** Injectable `agy` MCP discoverer for tests; defaults to `discoverActiveAgyMcpServers`. */
+      /** Injectable `agy` MCP discoverer for tests; defaults to `discoverAgyMcpServers`. */
       readonly discoverAgyMcps?: (cwd: string) => readonly AgyMcpServerDescriptor[]
       readonly relayedToolDrainTimeoutMs?: number
       /** Idle delay before closing an open text block while native background tools are still running. */
@@ -1120,8 +1121,7 @@ export class SessionBridgeManager {
       options?.nativeCompactRetryCooldownMs ?? NATIVE_COMPACT_RETRY_COOLDOWN_MS
     this.pluginConfig =
       options?.pluginConfig ?? resolvePluginConfig((ctx as any)?.options as Record<string, unknown> | undefined)
-    this.discoverAgyMcpsFn =
-      options?.discoverAgyMcps ?? ((cwd) => discoverActiveAgyMcpServers({ cwd }))
+    this.discoverAgyMcpsOverride = options?.discoverAgyMcps
     this.mcpPassthroughMode = this.pluginConfig.mcpPassthroughMode
     this.relayedToolDrainTimeoutMs =
       options?.relayedToolDrainTimeoutMs ?? RELAYED_TOOL_DRAIN_TIMEOUT_MS
@@ -1914,12 +1914,22 @@ export class SessionBridgeManager {
     }
   }
 
-  private safeDiscoverAgyMcps(cwd: string): readonly AgyMcpServerDescriptor[] {
+  private safeDiscoverAgyMcps(cwd: string): DiscoveredAgyMcpServers {
     try {
-      const discovered = this.discoverAgyMcpsFn(cwd)
-      return Array.isArray(discovered) ? discovered : []
+      if (this.discoverAgyMcpsOverride) {
+        const discovered = this.discoverAgyMcpsOverride(cwd)
+        if (!Array.isArray(discovered)) return { active: [], disabled: [] }
+        const active: AgyMcpServerDescriptor[] = []
+        const disabled: AgyMcpServerDescriptor[] = []
+        for (const srv of discovered) {
+          if (srv.disabled === true) disabled.push(srv)
+          else active.push(srv)
+        }
+        return { active, disabled }
+      }
+      return discoverAgyMcpServers({ cwd })
     } catch {
-      return []
+      return { active: [], disabled: [] }
     }
   }
 
@@ -2043,7 +2053,9 @@ export class SessionBridgeManager {
     readonly duplicateServerNames: ReadonlySet<string>
   } {
     const mode = this.mcpPassthroughMode
-    const agyServers = this.safeDiscoverAgyMcps(cwd)
+    const discoveredAgy = this.safeDiscoverAgyMcps(cwd)
+    const agyServers = discoveredAgy.active
+    const agyDisabledServers = discoveredAgy.disabled
     const entries: Array<{
       readonly name: string
       readonly config: OpenCodeMcpServerConfig
@@ -2062,8 +2074,14 @@ export class SessionBridgeManager {
       a.localeCompare(b),
     )) {
       const disabled = config.disabled === true
-      const duplicateOf = findDuplicateAgyMcp(name, config, agyServers)
-      if (!disabled && duplicateOf) {
+      const duplicateOf =
+        findDuplicateAgyMcp(name, config, agyServers) ??
+        findDuplicateAgyMcp(name, config, agyDisabledServers)
+      // Only exclude servers actively running in `agy` from Code Mode / `oc`
+      // relay; servers explicitly disabled in `agy` are skipped from direct
+      // passthrough in `dedup` mode (preventing backflow/budget blowup) while
+      // staying reachable on demand inside Code Mode `execute`.
+      if (!disabled && duplicateOf && !duplicateOf.disabledInAgy) {
         duplicateServerNames.add(name)
       }
       const manualSelected = this.passthroughMcpNames.has(name)

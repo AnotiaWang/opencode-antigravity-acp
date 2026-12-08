@@ -94,7 +94,7 @@ const MCP_MODE_OPTIONS: ReadonlyArray<{
     id: "dedup",
     label: "Dedup",
     detail:
-      "Auto-attaches enabled OpenCode MCPs except those already active in agy (also skips duplicate top-level tools in the oc relay).",
+      "Auto-attaches enabled OpenCode MCPs except those already active or explicitly disabled in agy (keeps Code Mode access for agy-disabled servers, skips active duplicates in the oc relay).",
   },
   {
     id: "all",
@@ -1517,7 +1517,9 @@ export default Plugin.define({
                       const saving = () => mcpSaving() === srv.name
                       const dupTitle = () =>
                         srv.duplicateOf
-                          ? `Already active in agy as "${srv.duplicateOf.agyName}" (matched by ${srv.duplicateOf.matchBy}, ${srv.duplicateOf.source})`
+                          ? srv.duplicateOf.disabledInAgy
+                            ? `Explicitly disabled in agy as "${srv.duplicateOf.agyName}" (matched by ${srv.duplicateOf.matchBy}, ${srv.duplicateOf.source}); skipped in dedup mode`
+                            : `Already active in agy as "${srv.duplicateOf.agyName}" (matched by ${srv.duplicateOf.matchBy}, ${srv.duplicateOf.source})`
                           : undefined
                       const authTitle = () =>
                         srv.authRequired
@@ -1550,8 +1552,12 @@ export default Plugin.define({
                               </span>
                             </Show>
                             <Show when={srv.duplicateOf}>
-                              <span class="agy-mcp-badge" data-tone="agy" title={dupTitle()}>
-                                in agy
+                              <span
+                                class="agy-mcp-badge"
+                                data-tone={srv.duplicateOf?.disabledInAgy ? "skipped" : "agy"}
+                                title={dupTitle()}
+                              >
+                                {srv.duplicateOf?.disabledInAgy ? "disabled in agy" : "in agy"}
                               </span>
                             </Show>
                             <Show when={srv.skippedByDedup}>

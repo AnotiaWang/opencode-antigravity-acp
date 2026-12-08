@@ -5,6 +5,7 @@ import path from "node:path"
 import {
   clearAgyMcpDiscoveryCache,
   discoverActiveAgyMcpServers,
+  discoverAgyMcpServers,
   extractMcpRemoteUrl,
   findDuplicateAgyMcp,
   normalizeMcpServerName,
@@ -497,5 +498,113 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
     const future2 = new Date(Date.now() + 10000)
     fs.utimesSync(configPath, future2, future2)
     expect(discoverActiveAgyMcpServers({ homeDir: home })).toEqual([])
+  })
+
+  test("discoverAgyMcpServers separates active and explicitly disabled entries (including workspace overrides) and prioritizes active matches", () => {
+    const home = makeTempDir("agy-home-disabled-")
+    const repo = makeTempDir("agy-repo-disabled-")
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true })
+
+    writeJson(path.join(home, ".gemini", "config", "mcp_config.json"), {
+      mcpServers: {
+        active_srv: { url: "https://active.example.com/mcp" },
+        disabled_http: {
+          url: "https://disabled-http.example.com/mcp",
+          disabled: true,
+          headers: { Authorization: "Bearer must-not-leak" },
+        },
+        disabled_stdio: {
+          command: "npx",
+          args: ["-y", "@org/gongfeng-mcp"],
+          enabled: false,
+          env: { TOKEN: "secret-stdio-token" },
+        },
+        ws_disabled_global: { url: "https://ws-disabled.example.com/mcp" },
+        ws_reenabled: { url: "https://ws-reenabled.example.com/mcp", disabled: true },
+        // Same URL as active_srv under a legacy disabled alias to test active-first priority
+        legacy_active_alias: { url: "https://active.example.com/mcp", disabled: true },
+      },
+    })
+
+    writeJson(path.join(repo, ".agents", "mcp_config.json"), {
+      mcpServers: {
+        ws_disabled_global: { disabled: true },
+        ws_reenabled: { enabled: true },
+        // Workspace name-only disable override with no global entry or transport
+        ws_name_only_disabled: { disabled: true },
+      },
+    })
+
+    const discovered = discoverAgyMcpServers({ homeDir: home, cwd: repo })
+    expect(discovered.active.map((s) => s.name)).toEqual(["active_srv", "ws_reenabled"])
+    expect(discovered.disabled.map((s) => s.name)).toEqual([
+      "disabled_http",
+      "disabled_stdio",
+      "legacy_active_alias",
+      "ws_disabled_global",
+      "ws_name_only_disabled",
+    ])
+
+    // Cache hit returns identical references for both discoverAgyMcpServers and discoverActiveAgyMcpServers
+    expect(discoverAgyMcpServers({ homeDir: home, cwd: repo })).toBe(discovered)
+    expect(discoverActiveAgyMcpServers({ homeDir: home, cwd: repo })).toBe(discovered.active)
+
+    // Verify metadata and zero secret leaks on disabled descriptors
+    const byDisabledName = new Map(discovered.disabled.map((s) => [s.name, s]))
+    expect(byDisabledName.get("disabled_http")?.disabled).toBe(true)
+    expect(byDisabledName.get("disabled_http")?.normalizedUrl).toBe("https://disabled-http.example.com/mcp")
+    expect(byDisabledName.get("ws_disabled_global")?.source).toBe("workspace")
+    expect(byDisabledName.get("ws_disabled_global")?.normalizedUrl).toBe("https://ws-disabled.example.com/mcp")
+    expect(byDisabledName.get("ws_name_only_disabled")?.transport).toBeUndefined()
+    expect(byDisabledName.get("ws_name_only_disabled")?.disabled).toBe(true)
+
+    const serialized = JSON.stringify(discovered)
+    expect(serialized).not.toContain("must-not-leak")
+    expect(serialized).not.toContain("secret-stdio-token")
+
+    const combined = [...discovered.active, ...discovered.disabled]
+
+    // Disabled matches by name, URL, stdio command, and workspace name-only override carry disabledInAgy: true
+    expect(
+      findDuplicateAgyMcp("disabled-http", { type: "remote", url: "https://other.example.com/mcp" }, combined),
+    ).toEqual({
+      agyName: "disabled_http",
+      matchBy: "name",
+      source: "global",
+      disabledInAgy: true,
+    })
+    expect(
+      findDuplicateAgyMcp("renamed_ws_srv", { type: "remote", url: "https://ws-disabled.example.com/mcp" }, combined),
+    ).toEqual({
+      agyName: "ws_disabled_global",
+      matchBy: "url",
+      source: "workspace",
+      disabledInAgy: true,
+    })
+    expect(
+      findDuplicateAgyMcp("renamed_stdio", { type: "local", command: ["npx", "@org/gongfeng-mcp"] }, combined),
+    ).toEqual({
+      agyName: "disabled_stdio",
+      matchBy: "command",
+      source: "global",
+      disabledInAgy: true,
+    })
+    expect(
+      findDuplicateAgyMcp("ws-name-only-disabled", { type: "remote", url: "https://any.example.com/mcp" }, combined),
+    ).toEqual({
+      agyName: "ws_name_only_disabled",
+      matchBy: "name",
+      source: "workspace",
+      disabledInAgy: true,
+    })
+
+    // Active match ALWAYS beats disabled match even when disabled entry matches by name and active matches by URL
+    expect(
+      findDuplicateAgyMcp("legacy_active_alias", { type: "remote", url: "https://active.example.com/mcp" }, combined),
+    ).toEqual({
+      agyName: "active_srv",
+      matchBy: "url",
+      source: "global",
+    })
   })
 })

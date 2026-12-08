@@ -1907,4 +1907,174 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       await bridge.disposeAll()
     }
   })
+
+  test("dedup skips MCPs explicitly disabled in agy without backflowing them into ACP, while keeping them available in Code Mode", async () => {
+    const procs: any[] = []
+    let agyMcps: AgyMcpServerDescriptor[] = [
+      {
+        name: "tapd",
+        normalizedName: "tapd",
+        transport: "http",
+        normalizedUrl: normalizeMcpUrl("https://mcp.example.com/tapd"),
+        source: "global",
+        sourcePath: "/mock/mcp_config.json",
+      },
+      {
+        name: "gongfeng",
+        normalizedName: "gongfeng",
+        transport: "http",
+        normalizedUrl: normalizeMcpUrl("https://git.example.com/mcp"),
+        source: "global",
+        sourcePath: "/mock/mcp_config.json",
+        disabled: true,
+      },
+    ]
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}),
+      discoverAgyMcps: () => agyMcps,
+      createProc: () => {
+        const p = makeFakeProc()
+        p.supportsSystemPromptAppend = () => true
+        p.initialize = async () => ({
+          agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+        })
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      bridge.updateAvailableMcpServers([
+        ["tapd", { type: "remote", url: "https://mcp.example.com/tapd" }],
+        ["gongfeng", { type: "remote", url: "https://git.example.com/mcp" }],
+        ["linear", { type: "remote", url: "https://mcp.linear.app/mcp" }],
+      ])
+
+      const sid = "ses-dedup-disabled-in-agy"
+      const rawCatalog = [
+        "# Code Mode",
+        "## Code Mode tools (call only inside `execute`)",
+        "- gongfeng (93 tools, none shown)",
+        "- linear (10 tools, none shown)",
+        "- tapd (4 tools, none shown)",
+      ].join("\n")
+
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        codeModeCatalog: rawCatalog,
+        tools: {
+          execute: { description: "Run JS", input: { type: "object" } },
+          subagent: { description: "Spawn subagent", input: { type: "object" } },
+          tapd_list: { description: "TAPD list", input: { type: "object" } },
+          gongfeng_list_mr: { description: "Gongfeng MR", input: { type: "object" } },
+          linear_list: { description: "Linear list", input: { type: "object" } },
+        },
+      })
+
+      // 1. State reports agyMcpCount = 1 (active only), gongfeng skipped with disabledInAgy: true
+      const state1 = bridge.getState(sid)
+      expect(state1.agyMcpCount).toBe(1)
+      const byName1 = new Map(state1.availableMcpServers.map((s) => [s.name, s]))
+      expect(byName1.get("tapd")).toMatchObject({
+        enabled: false,
+        skippedByDedup: true,
+        duplicateOf: { agyName: "tapd", matchBy: "name", source: "global" },
+      })
+      expect(byName1.get("tapd")?.duplicateOf?.disabledInAgy).toBeUndefined()
+      expect(byName1.get("gongfeng")).toMatchObject({
+        enabled: false,
+        skippedByDedup: true,
+        duplicateOf: { agyName: "gongfeng", matchBy: "name", source: "global", disabledInAgy: true },
+      })
+      expect(byName1.get("linear")).toMatchObject({
+        enabled: true,
+      })
+      expect(byName1.get("linear")?.skippedByDedup).toBeUndefined()
+      expect(byName1.get("linear")?.duplicateOf).toBeUndefined()
+
+      // Status notice distinguishes disabled in agy from active in agy
+      const notice = formatMcpStatusNotice(state1)
+      expect(notice).toContain('gongfeng (remote): skipped (via Code Mode) [disabled in agy: "gongfeng" via name/global]')
+      expect(notice).toContain('tapd (remote): skipped [in agy: "tapd" via name/global]')
+      expect(notice).toContain("linear (remote): DIRECT ON")
+
+      // 2. Code Mode retains gongfeng (on demand inside execute, zero agy eager budget cost),
+      // while excluding active agy duplicate `tapd` and direct passthrough `linear`.
+      expect(bridge.getRelayedToolNames(sid).sort()).toEqual([
+        "execute",
+        "gongfeng_list_mr",
+        "subagent",
+      ])
+
+      const lm = bridge.createLanguageModel("MODEL_A")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": sid },
+            prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      // ACP session/new only mounts `oc` + `linear` — `gongfeng` is NOT backflowed!
+      expect(procs[0].newSessionCalls[0].mcpServers.map((s: any) => s.name)).toEqual([
+        "oc",
+        "linear",
+      ])
+      // Code Mode catalog forwarded to agy still advertises `gongfeng` while filtering `tapd` & `linear`.
+      const append1 = String(procs[0].newSessionCalls[0].systemPromptAppend ?? "")
+      expect(append1).toContain("- gongfeng (93 tools, none shown)")
+      expect(append1).not.toContain("- tapd")
+      expect(append1).not.toContain("- linear")
+
+      // 3. Removing `gongfeng` completely from agy (not active and not disabled) restores dedup passthrough.
+      agyMcps = agyMcps.filter((s) => s.name !== "gongfeng")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": sid },
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "done" }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "turn 2" }] },
+            ],
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(2)
+      expect(procs[0].newSessionCalls[1].mcpServers.map((s: any) => s.name)).toEqual([
+        "oc",
+        "gongfeng",
+        "linear",
+      ])
+
+      // 4. Manual mode still lets users explicitly opt in to a server that is disabled in agy.
+      agyMcps = [
+        {
+          name: "gongfeng",
+          normalizedName: "gongfeng",
+          transport: "http",
+          normalizedUrl: normalizeMcpUrl("https://git.example.com/mcp"),
+          source: "global",
+          sourcePath: "/mock/mcp_config.json",
+          disabled: true,
+        },
+      ]
+      await bridge.setMcpPassthroughMode(sid, "manual")
+      await bridge.setPassthroughMcp(sid, "gongfeng", true)
+      const manualState = bridge.getState(sid)
+      expect(manualState.availableMcpServers.find((s) => s.name === "gongfeng")).toMatchObject({
+        enabled: true,
+        duplicateOf: { agyName: "gongfeng", matchBy: "name", source: "global", disabledInAgy: true },
+      })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })

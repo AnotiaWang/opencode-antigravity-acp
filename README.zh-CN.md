@@ -57,7 +57,7 @@ opencode service restart
 | :--- | :--- |
 | `off` | 不向 `agy acp` 直连任何 OpenCode MCP 服务。 |
 | `manual` *（默认）* | 仅直连手动勾选的服务（自动从 `oc` 中转中排除以防重复注入），并对 `agy` 中已启用的服务标出 `in agy` 标识。 |
-| `dedup` | 适用于 **CC Switch** 或共享 MCP 配置场景。自动发现 `agy` 全局、工作区（`.agents`/`.agent`/`_agents`/`_agent`）及已启用插件的 MCP 配置，按层级匹配去重（归一化名称 → 远程 URL，含跨传输 `mcp-remote <url>` → 规范化 stdio 命令与参数）。自动直连非重复的 OpenCode MCP，跳过重复项，保持 `ctx.mcp` 只读，并在 `oc` 中转中过滤重复的 `agy` 与直连 `<server>_*` 工具。 |
+| `dedup` | 适用于 **CC Switch** 或共享 MCP 配置场景。自动发现 `agy` 全局、工作区（`.agents`/`.agent`/`_agents`/`_agent`）及已启用插件中已启用与显式禁用的 MCP 配置，按层级匹配去重（归一化名称 → 远程 URL，含跨传输 `mcp-remote <url>` → 规范化 stdio 命令与参数）。自动直连未在 `agy` 配置的 OpenCode MCP，同时跳过 `agy` 已启用及显式禁用的服务（防止把 `agy` 侧关掉的大体积 MCP 倒灌进 ~20k token 急切 schema 预算，同时保留 `agy` 禁用项在 Code Mode 中按需调用），保持 `ctx.mcp` 只读，并在 `oc` 中转中过滤 `agy` 已启用重复项与直连 `<server>_*` 工具。 |
 | `all` | 无论 `agy` 是否重复，均直连全部已启用的 OpenCode MCP 服务（并从 `oc` 中转中排除）。 |
 
 远程 HTTP MCP 工具 schema（连同 `oc` 中转 schema）会经由插件的认证本地回环代理自动做 Gemini 兼容性清理，自动移除非法空 `enum` 条目并补齐 `type: "array"` 缺失的 `items` 定义，并对非 `tools/list` 流量保持透明流式透传。

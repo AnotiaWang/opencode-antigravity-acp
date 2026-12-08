@@ -9,7 +9,8 @@ export type AgyMcpMatchBy = "name" | "url" | "command"
 export interface AgyMcpServerDescriptor {
   readonly name: string
   readonly normalizedName: string
-  readonly transport: "stdio" | "http"
+  /** Omitted for name-only workspace disable overrides with no inherited transport. */
+  readonly transport?: "stdio" | "http"
   /** Normalized remote endpoint URL (also populated for stdio `mcp-remote <url>`). */
   readonly normalizedUrl?: string
   /** Normalized stdio command + args signature (excludes env). */
@@ -17,12 +18,21 @@ export interface AgyMcpServerDescriptor {
   readonly source: AgyMcpSource
   readonly sourcePath: string
   readonly pluginName?: string
+  /** True when explicitly disabled in `agy` config (`disabled: true` or `enabled: false`). */
+  readonly disabled?: boolean
+}
+
+export interface DiscoveredAgyMcpServers {
+  readonly active: readonly AgyMcpServerDescriptor[]
+  readonly disabled: readonly AgyMcpServerDescriptor[]
 }
 
 export interface AgyMcpDuplicateMatch {
   readonly agyName: string
   readonly matchBy: AgyMcpMatchBy
   readonly source: AgyMcpSource
+  /** True when the matched server is explicitly disabled in `agy` config. */
+  readonly disabledInAgy?: boolean
 }
 
 export interface DiscoverAgyMcpOptions {
@@ -51,7 +61,7 @@ interface MergedEntry {
 interface CacheEntry {
   readonly watchedPaths: readonly string[]
   readonly fingerprints: readonly string[]
-  readonly servers: readonly AgyMcpServerDescriptor[]
+  readonly result: DiscoveredAgyMcpServers
 }
 
 const discoveryCache = new Map<string, CacheEntry>()
@@ -618,7 +628,7 @@ function findWorkspaceChain(cwd: string): { readonly repoRoot?: string; readonly
 
 function toDescriptor(entry: MergedEntry): AgyMcpServerDescriptor | undefined {
   const { raw } = entry
-  if (raw.disabled === true || raw.enabled === false) return undefined
+  const isDisabled = raw.disabled === true || raw.enabled === false
 
   const rawUrl =
     typeof raw.url === "string" && raw.url.trim().length > 0
@@ -636,6 +646,7 @@ function toDescriptor(entry: MergedEntry): AgyMcpServerDescriptor | undefined {
       source: entry.source,
       sourcePath: entry.sourcePath,
       ...(entry.pluginName ? { pluginName: entry.pluginName } : {}),
+      ...(isDisabled ? { disabled: true } : {}),
     }
   }
 
@@ -655,6 +666,18 @@ function toDescriptor(entry: MergedEntry): AgyMcpServerDescriptor | undefined {
       source: entry.source,
       sourcePath: entry.sourcePath,
       ...(entry.pluginName ? { pluginName: entry.pluginName } : {}),
+      ...(isDisabled ? { disabled: true } : {}),
+    }
+  }
+
+  if (isDisabled) {
+    return {
+      name: entry.name,
+      normalizedName: normalizeMcpServerName(entry.name),
+      source: entry.source,
+      sourcePath: entry.sourcePath,
+      ...(entry.pluginName ? { pluginName: entry.pluginName } : {}),
+      disabled: true,
     }
   }
 
@@ -662,20 +685,22 @@ function toDescriptor(entry: MergedEntry): AgyMcpServerDescriptor | undefined {
 }
 
 /**
- * Discovers active `agy` MCP servers in precedence order:
+ * Discovers `agy` MCP servers (both `active` and explicitly `disabled`) in
+ * precedence order:
  * 1. Global enabled plugins (`~/.gemini/config/plugins/` & `plugins.json`)
  * 2. Global `~/.gemini/config/mcp_config.json`
  * 3. Ancestor-to-cwd workspace (walking up to `.git` root, or just `cwd` if none):
  *    enabled plugins & `.agents/`, `.agent/`, `_agents/`, `_agent/` `mcp_config.json`
  *
  * Higher precedence overrides lower (including workspace `disabled: true`
- * overriding a globally enabled server). Fails open to `[]` on missing or
- * malformed files, caches results using `mtimeMs`/size fingerprints, and never
- * reads stale `~/.gemini/antigravity*\/mcp/` tool-schema caches.
+ * overriding a globally enabled server, or workspace `enabled: true` re-enabling
+ * a globally disabled server). Fails open to empty lists on missing or malformed
+ * files, caches results using `mtimeMs`/size fingerprints, and never reads stale
+ * `~/.gemini/antigravity*\/mcp/` tool-schema caches.
  */
-export function discoverActiveAgyMcpServers(
+export function discoverAgyMcpServers(
   options?: DiscoverAgyMcpOptions,
-): readonly AgyMcpServerDescriptor[] {
+): DiscoveredAgyMcpServers {
   const homeDir = path.resolve(options?.homeDir ?? os.homedir())
   const cwd = options?.cwd ? path.resolve(options.cwd) : undefined
   const useCache = options?.useCache !== false
@@ -691,7 +716,7 @@ export function discoverActiveAgyMcpServers(
           break
         }
       }
-      if (fresh) return cached.servers
+      if (fresh) return cached.result
     }
   }
 
@@ -758,25 +783,94 @@ export function discoverActiveAgyMcpServers(
     }
   }
 
-  const servers: AgyMcpServerDescriptor[] = []
+  const active: AgyMcpServerDescriptor[] = []
+  const disabled: AgyMcpServerDescriptor[] = []
   for (const entry of merged.values()) {
     const desc = toDescriptor(entry)
-    if (desc) servers.push(desc)
+    if (!desc) continue
+    if (desc.disabled) disabled.push(desc)
+    else active.push(desc)
   }
-  servers.sort((a, b) => a.name.localeCompare(b.name))
+  active.sort((a, b) => a.name.localeCompare(b.name))
+  disabled.sort((a, b) => a.name.localeCompare(b.name))
+
+  const result: DiscoveredAgyMcpServers = { active, disabled }
 
   if (useCache) {
     const watchedPaths = [...watched]
     const fingerprints = watchedPaths.map((p) => statFingerprint(p))
-    discoveryCache.set(cacheKey, { watchedPaths, fingerprints, servers })
+    discoveryCache.set(cacheKey, { watchedPaths, fingerprints, result })
   }
 
-  return servers
+  return result
+}
+
+/**
+ * Discovers active (non-disabled) `agy` MCP servers.
+ * Backwards-compatible wrapper around {@link discoverAgyMcpServers}.
+ */
+export function discoverActiveAgyMcpServers(
+  options?: DiscoverAgyMcpOptions,
+): readonly AgyMcpServerDescriptor[] {
+  return discoverAgyMcpServers(options).active
+}
+
+function matchAgyMcpTiered(
+  serverName: string,
+  normalizedName: string,
+  ocUrl: string | undefined,
+  ocCmd: string | undefined,
+  candidates: readonly AgyMcpServerDescriptor[],
+): AgyMcpDuplicateMatch | undefined {
+  if (candidates.length === 0) return undefined
+
+  // Tier 1: Normalized server name
+  for (const srv of candidates) {
+    if (srv.name === serverName || (normalizedName.length > 0 && srv.normalizedName === normalizedName)) {
+      return {
+        agyName: srv.name,
+        matchBy: "name",
+        source: srv.source,
+        ...(srv.disabled ? { disabledInAgy: true } : {}),
+      }
+    }
+  }
+
+  // Tier 2: Normalized remote URL (including cross-transport stdio `mcp-remote <url>`)
+  if (ocUrl) {
+    for (const srv of candidates) {
+      if (srv.normalizedUrl && srv.normalizedUrl === ocUrl) {
+        return {
+          agyName: srv.name,
+          matchBy: "url",
+          source: srv.source,
+          ...(srv.disabled ? { disabledInAgy: true } : {}),
+        }
+      }
+    }
+  }
+
+  // Tier 3: Normalized stdio command + args
+  if (ocCmd) {
+    for (const srv of candidates) {
+      if (srv.normalizedCommand && srv.normalizedCommand === ocCmd) {
+        return {
+          agyName: srv.name,
+          matchBy: "command",
+          source: srv.source,
+          ...(srv.disabled ? { disabledInAgy: true } : {}),
+        }
+      }
+    }
+  }
+
+  return undefined
 }
 
 /**
  * Tiered deduplication matcher checking whether an OpenCode MCP server
- * duplicates any active `agy` MCP server:
+ * matches any `agy` MCP server (active servers always take priority over
+ * explicitly disabled entries):
  * 1. Normalized server name
  * 2. Normalized remote URL (including cross-transport `mcp-remote <url>`)
  * 3. Normalized stdio command + args
@@ -788,40 +882,34 @@ export function findDuplicateAgyMcp(
 ): AgyMcpDuplicateMatch | undefined {
   if (!serverName || !config || agyServers.length === 0) return undefined
 
-  // Tier 1: Normalized server name
   const normalizedName = normalizeMcpServerName(serverName)
-  for (const srv of agyServers) {
-    if (srv.name === serverName || (normalizedName.length > 0 && srv.normalizedName === normalizedName)) {
-      return { agyName: srv.name, matchBy: "name", source: srv.source }
-    }
-  }
-
-  // Tier 2: Normalized remote URL (including cross-transport stdio `mcp-remote <url>`)
   const ocUrl =
     config.type === "remote"
       ? normalizeMcpUrl(config.url)
       : config.type === "local" && Array.isArray(config.command)
         ? extractMcpRemoteUrl(config.command)
         : undefined
-  if (ocUrl) {
-    for (const srv of agyServers) {
-      if (srv.normalizedUrl && srv.normalizedUrl === ocUrl) {
-        return { agyName: srv.name, matchBy: "url", source: srv.source }
-      }
-    }
+  const ocCmd =
+    config.type === "local" && Array.isArray(config.command)
+      ? normalizeStdioSignature(config.command)
+      : undefined
+
+  let hasActive = false
+  let hasDisabled = false
+  for (const srv of agyServers) {
+    if (srv.disabled) hasDisabled = true
+    else hasActive = true
+    if (hasActive && hasDisabled) break
   }
 
-  // Tier 3: Normalized stdio command + args
-  if (config.type === "local" && Array.isArray(config.command)) {
-    const ocCmd = normalizeStdioSignature(config.command)
-    if (ocCmd) {
-      for (const srv of agyServers) {
-        if (srv.normalizedCommand && srv.normalizedCommand === ocCmd) {
-          return { agyName: srv.name, matchBy: "command", source: srv.source }
-        }
-      }
-    }
+  if (hasActive && hasDisabled) {
+    const active = agyServers.filter((s) => !s.disabled)
+    const disabled = agyServers.filter((s) => s.disabled)
+    return (
+      matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, active) ??
+      matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, disabled)
+    )
   }
 
-  return undefined
+  return matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, agyServers)
 }
