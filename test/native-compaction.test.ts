@@ -1476,4 +1476,291 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       await bridge.disposeAll()
     }
   })
+
+  test("syncs native /compact once when OpenCode belatedly adopts a cached background compaction checkpoint after intervening prompts", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp/test-adopted-compact", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readUsageDbBaseline: () => undefined,
+      readCheckpointStepBaseline: () => 10,
+      readLatestCheckpointSummary: () => "Cached 21:10 summary",
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.25",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSessionId, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") {
+              h.emitUpdate(acpSessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Compacted." } })
+              return { stopReason: "end_turn" }
+            }
+            h.emitUpdate(acpSessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Reply:${text}` } })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": "ses-adopted-bg-compact" }
+
+      // Turn 1: normal prompt
+      const t1 = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+        headers,
+      } as any)
+      await readAllParts(t1.stream)
+
+      // OpenCode runs background pre-compaction while idle -> agy runs /compact #1,
+      // but OpenCode only caches the summary and does NOT inject <conversation-checkpoint> yet.
+      const bgCompact = await bridge.compactSession("ses-adopted-bg-compact", {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "fallback",
+      })
+      expect(bgCompact.compactedNative).toBe(true)
+
+      // Turn 2: intervening prompt WITHOUT <conversation-checkpoint> (context grows back up)
+      const t2 = await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+          { role: "assistant", content: [{ type: "text", text: "Reply:Turn 1" }], providerOptions: { "antigravity-acp": { acp: true } } },
+          { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+        ],
+        headers,
+      } as any)
+      await readAllParts(t2.stream)
+
+      // Turn 3: OpenCode hits overflow later and belatedly adopts the cached 21:10 summary
+      // WITHOUT calling compactSession again. Bridge must sync native /compact BEFORE Turn 3
+      // so agy does not stay at high occupancy and trigger a second back-to-back compaction.
+      const t3 = await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: "<conversation-checkpoint>\n<summary>\nCached 21:10 summary\n</summary>\n</conversation-checkpoint>",
+            }],
+          },
+          { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+        ],
+        headers,
+      } as any)
+      await readAllParts(t3.stream)
+
+      // Turn 4: same compaction boundary (even with updated recent-context) must NOT re-compact
+      const t4 = await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [{
+              type: "text",
+              text: "<conversation-checkpoint>\n<summary>\nCached 21:10 summary\n</summary>\n<recent-context>[User]: Turn 3</recent-context>\n</conversation-checkpoint>",
+            }],
+          },
+          { role: "assistant", content: [{ type: "text", text: "Reply:Turn 3" }], providerOptions: { "antigravity-acp": { acp: true } } },
+          { role: "user", content: [{ type: "text", text: "Turn 4" }] },
+        ],
+        headers,
+      } as any)
+      await readAllParts(t4.stream)
+
+      expect(harness.prompts.map((p) => p.text)).toEqual([
+        "Turn 1",
+        "/compact",
+        "Turn 2",
+        "/compact",
+        "Turn 3",
+        "Turn 4",
+      ])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("normal immediate post-compaction turn and resumed persisted session with prior checkpoint do NOT double-compact", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp/test-normal-compact", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readUsageDbBaseline: () => undefined,
+      readCheckpointStepBaseline: () => 5,
+      readLatestCheckpointSummary: () => "Fresh summary",
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.25",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSessionId, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            h.emitUpdate(acpSessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Ok:${text}` } })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": "ses-normal-compact" }
+
+      // Turn 1 -> idle compact -> immediate Turn 2 with checkpoint -> Turn 3 with same checkpoint
+      await readAllParts((await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+        headers,
+      } as any)).stream)
+
+      await bridge.compactSession("ses-normal-compact", {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "fallback",
+      })
+
+      await readAllParts((await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "<conversation-checkpoint><summary>Fresh summary</summary></conversation-checkpoint>" }],
+          },
+          { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+        ],
+        headers,
+      } as any)).stream)
+
+      await readAllParts((await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "<conversation-checkpoint><summary>Fresh summary</summary></conversation-checkpoint>" }],
+          },
+          { role: "assistant", content: [{ type: "text", text: "Ok:Turn 2" }], providerOptions: { "antigravity-acp": { acp: true } } },
+          { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+        ],
+        headers,
+      } as any)).stream)
+
+      expect(harness.prompts.map((p) => p.text)).toEqual([
+        "Turn 1",
+        "/compact",
+        "Turn 2",
+        "Turn 3",
+      ])
+    } finally {
+      await bridge.disposeAll()
+    }
+
+    // Resumed persisted session after restart whose history already has an older checkpoint
+    // must NOT spuriously trigger /compact on its first turn.
+    const resumeFake = createFakeCtx()
+    resumeFake.store.set("antigravity-acp:session:ses-resumed-cp", "persisted-acp-1")
+    let resumeHarness!: FakeProcHarness
+    const resumeBridge = new SessionBridgeManager(resumeFake.ctx, "/tmp/test-resumed-compact", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readUsageDbBaseline: () => undefined,
+      createProc: (opts) => {
+        resumeHarness = createFakeProc(opts, {
+          agentVersion: "1.5.25",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSessionId, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            h.emitUpdate(acpSessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Resumed:${text}` } })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return resumeHarness.proc
+      },
+    })
+
+    try {
+      const model = resumeBridge.createLanguageModel("gemini-4-neon")
+      await readAllParts((await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "<conversation-checkpoint><summary>Old persisted summary</summary></conversation-checkpoint>" }],
+          },
+          { role: "user", content: [{ type: "text", text: "After restart" }] },
+        ],
+        headers: { "x-opencode-session-id": "ses-resumed-cp" },
+      } as any)).stream)
+
+      expect(resumeHarness.prompts.map((p) => p.text)).toEqual(["After restart"])
+    } finally {
+      await resumeBridge.disposeAll()
+    }
+  })
+
+  test("belatedly adopted compaction checkpoint on older agy (< 1.3.5) rotates cleanly via softResetForHandoff", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp/test-old-adopted", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readUsageDbBaseline: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.3.4",
+          onPrompt: async (acpSessionId, blocks, h) => {
+            h.emitUpdate(acpSessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Ok:${acpSessionId}` } })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": "ses-old-adopted" }
+
+      // Turn 1
+      await readAllParts((await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+        headers,
+      } as any)).stream)
+
+      // Idle background compaction on older agy rotates to fresh session #2 and records summary fp
+      const bg = await bridge.compactSession("ses-old-adopted", {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "Adopted summary",
+      })
+      expect(bg.compactedNative).toBe(false)
+
+      // Turn 2: intervening prompt WITHOUT the cached checkpoint yet
+      await readAllParts((await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+          { role: "assistant", content: [{ type: "text", text: "Ok" }], providerOptions: { "antigravity-acp": { acp: true } } },
+          { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+        ],
+        headers,
+      } as any)).stream)
+      const secondAcpId = harness.prompts[1].sessionId
+
+      // Turn 3: OpenCode belatedly adopts the cached summary -> rotates to fresh session #3
+      await readAllParts((await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [{ type: "text", text: "<conversation-checkpoint><summary>Adopted summary</summary></conversation-checkpoint>" }],
+          },
+          { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+        ],
+        headers,
+      } as any)).stream)
+
+      expect(harness.prompts.some((p) => p.text === "/compact")).toBe(false)
+      expect(harness.prompts).toHaveLength(3)
+      expect(harness.prompts[2].sessionId).not.toBe(secondAcpId)
+      expect(harness.prompts[2].text).toContain("Adopted summary")
+      expect(harness.prompts[2].text).toContain("Turn 3")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })

@@ -108,6 +108,7 @@ async function startTurn(options: {
       tools: options.pure ? {} : {
         execute: { description: "Run code", input: { type: "object" } },
         question: { description: "Ask a question", input: { type: "object" } },
+        openchamber_render: { description: "Render inline HTML page", input: { type: "object" } },
       },
     })
     const model = bridge.createLanguageModel("gemini-4-neon")
@@ -143,8 +144,8 @@ async function startTurn(options: {
           required: ["q0"],
         },
       }),
-      relay: (signal = new AbortController().signal) =>
-        bridge["handleIncomingMcpCall"](sessionID, "execute", {}, signal),
+      relay: (signal = new AbortController().signal, toolName = "execute", args: unknown = {}) =>
+        bridge["handleIncomingMcpCall"](sessionID, toolName, args, signal),
     }
   } catch (error) {
     await cleanup()
@@ -820,5 +821,140 @@ test("trims leading newlines when opening a fresh text block while preserving in
     expect(finish?.finishReason.raw).toBe("quota_cooldown")
   } finally {
     await errRun.cleanup()
+  }
+})
+
+test("lazy oc MCP tool via call_mcp_tool (e.g. openchamber_render) does not deadlock tryFlushToolCalls and auto-approves relay permission", async () => {
+  const run = await startTurn() // default ask mode
+  try {
+    const renderArgs = {
+      action: "render.page",
+      parameters: { html: "<h1>Preview</h1>" },
+    }
+    const callMcpInput = {
+      ServerName: "oc",
+      ToolName: "openchamber_render",
+      Arguments: renderArgs,
+    }
+
+    // 1. Permission request for call_mcp_tool targeting oc/openchamber_render auto-approves without prompting OpenCode
+    const permOutcome = await run.permission("call_mcp_tool", undefined, {
+      toolCall: { toolCallId: "tc-lazy-render", name: "call_mcp_tool", rawInput: callMcpInput },
+    })
+    expect(permOutcome).toEqual({ outcome: "selected", optionId: "allow" })
+    expect(run.approvals).toEqual([])
+
+    // 2. agy emits native tool_call for call_mcp_tool, then dispatches tools/call to mcp-relay
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-lazy-render",
+      name: "call_mcp_tool",
+      kind: "other",
+      status: "in_progress",
+      rawInput: callMcpInput,
+    })
+    expect(run.turn.activeNativeTools.size).toBe(0)
+    expect(run.turn.relayedUpdateIds.has("tc-lazy-render")).toBe(true)
+    expect(run.turn.activeRelayedTools.has("tc-lazy-render")).toBe(true)
+
+    const relayResultPromise = run.relay(new AbortController().signal, "openchamber_render", renderArgs)
+
+    // 3. Step 1 must flush openchamber_render cleanly without deadlocking on activeNativeTools
+    const step1Parts = await readParts(run.stream)
+    expect(step1Parts.some((p) => p.type === "tool-call" && p.toolName === "acp_call_mcp_tool")).toBe(false)
+    const renderCall = step1Parts.find(
+      (p): p is Extract<LanguageModelV3StreamPart, { type: "tool-call" }> =>
+        p.type === "tool-call" && p.toolName === "openchamber_render",
+    )
+    expect(renderCall).toBeDefined()
+    expect(renderCall?.providerExecuted).toBe(false)
+    expect(JSON.parse(renderCall!.input)).toEqual(renderArgs)
+
+    // 4. OpenCode executes openchamber_render and feeds the tool-result back on Step 2
+    const step2 = await run.model.doStream({
+      headers: run.headers,
+      prompt: [
+        run.user,
+        {
+          role: "assistant",
+          content: [{ type: "tool-call", toolCallId: renderCall!.toolCallId, toolName: "openchamber_render", input: renderArgs }],
+        },
+        {
+          role: "tool",
+          content: [{
+            type: "tool-result",
+            toolCallId: renderCall!.toolCallId,
+            toolName: "openchamber_render",
+            output: { type: "text", value: "{\"ok\":true,\"rendered\":true}" },
+          }],
+        },
+      ],
+    })
+
+    const relayResult = await relayResultPromise
+    expect(relayResult).toEqual({
+      content: [{ type: "text", text: "{\"ok\":true,\"rendered\":true}" }],
+      isError: false,
+    })
+
+    // 5. agy completes call_mcp_tool (suppressed, no orphan tool-result) and replies
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-lazy-render",
+      status: "completed",
+      rawOutput: { ok: true },
+    })
+    expect(run.turn.activeRelayedTools.has("tc-lazy-render")).toBe(false)
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "UI 已渲染完成。" } })
+    run.prompt.resolve({ stopReason: "end_turn" })
+
+    const step2Parts = await readParts(step2.stream)
+    expect(step2Parts.some((p) => p.type === "tool-result" && p.toolCallId === "tc-lazy-render")).toBe(false)
+    expect(step2Parts.some((p) => p.type === "text-delta" && p.delta === "UI 已渲染完成。")).toBe(true)
+  } finally {
+    await run.cleanup()
+  }
+})
+
+test("call_mcp_tool targeting a non-oc MCP server or unregistered oc tool remains a normal native tool", async () => {
+  const run = await startTurn() // default ask mode
+  try {
+    const externalInput = { ServerName: "tapd", ToolName: "create_bug", Arguments: { title: "x" } }
+    const extPerm = await run.permission("call_mcp_tool", undefined, {
+      toolCall: { toolCallId: "tc-ext-mcp", name: "call_mcp_tool", rawInput: externalInput },
+    })
+    expect(extPerm).toEqual({ outcome: "selected", optionId: "allow" })
+    expect(run.approvals).toEqual(["call_mcp_tool"])
+
+    const unknownOcInput = { ServerName: "oc", ToolName: "nonexistent_tool", Arguments: {} }
+    const unknownPerm = await run.permission("call_mcp_tool", undefined, {
+      toolCall: { toolCallId: "tc-unknown-oc", name: "call_mcp_tool", rawInput: unknownOcInput },
+    })
+    expect(unknownPerm).toEqual({ outcome: "selected", optionId: "allow" })
+    expect(run.approvals).toEqual(["call_mcp_tool", "call_mcp_tool"])
+
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-ext-mcp",
+      name: "call_mcp_tool",
+      kind: "other",
+      status: "in_progress",
+      rawInput: externalInput,
+    })
+    expect(run.turn.activeNativeTools.get("tc-ext-mcp")).toBe("acp_call_mcp_tool")
+
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-ext-mcp",
+      status: "completed",
+      rawOutput: { id: "bug-1" },
+    })
+    run.prompt.resolve({ stopReason: "end_turn" })
+
+    const parts = await readParts(run.stream)
+    expect(parts.some((p) => p.type === "tool-call" && p.toolName === "acp_call_mcp_tool" && p.providerExecuted === true)).toBe(true)
+    expect(parts.some((p) => p.type === "tool-result" && p.toolCallId === "tc-ext-mcp" && p.isError === false)).toBe(true)
+  } finally {
+    await run.cleanup()
   }
 })

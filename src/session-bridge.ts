@@ -91,6 +91,7 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   createStreamTextState,
+  extractCompactionCheckpointFingerprints,
   extractToolResultsFromPrompt,
   extractTrajectoryDesyncChunk,
   extractUpstreamApiErrorChunk,
@@ -98,6 +99,7 @@ import {
   hasTrailingUserMessageAfterToolResults,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
+  hashCompactionSummary,
   isCompactionCheckpointOnlyPrompt,
   isSyntheticRestartAfterError,
   isTransientNotFound404Chunk,
@@ -474,6 +476,15 @@ interface BridgeSession {
    * dispatched, preventing redundant back-to-back `/compact` RPCs.
    */
   hasPromptSinceLastCompact?: boolean
+  /**
+   * Fingerprint of the summary returned by the latest idle `compactSession()`
+   * call that has not yet appeared in an incoming OpenCode prompt. When
+   * OpenCode caches a background pre-compaction, runs intervening prompts
+   * (setting `hasPromptSinceLastCompact = true`), and only later adopts that
+   * cached summary without calling the `compaction` hook again, matching this
+   * fingerprint tells us `agy` needs a fresh `/compact` before the prompt runs.
+   */
+  unobservedCompactionSummaryFp?: string
   /** Timestamp of the last failed native `/compact` attempt (for backoff). */
   lastNativeCompactFailedAt?: number
 }
@@ -1994,6 +2005,40 @@ export class SessionBridgeManager {
       s.contextSnapshot?.mcpSafeToOriginal.has(toolName.slice(prefix.length)) === true
   }
 
+  /**
+   * Returns true when an ACP tool call targets our loopback `oc` MCP relay —
+   * either directly via an eager `mcp_oc_<tool>` declaration or via `agy`'s
+   * lazy MCP meta-tool `call_mcp_tool(ServerName: "oc", ToolName: "<tool>")`.
+   *
+   * Recognizing the lazy `call_mcp_tool` form is essential to avoid a circular
+   * deadlock where `acp_call_mcp_tool` sits in `turn.activeNativeTools` while
+   * `tryFlushToolCalls` waits for blocking native tools to settle before
+   * dispatching the relayed tool call (`openchamber_render`, `openchamber_secret`,
+   * `openchamber_workflow`, `skill`, etc.) to OpenCode.
+   */
+  private isOcRelayToolCall(
+    s: BridgeSession,
+    toolName: string,
+    rawInput?: unknown,
+  ): boolean {
+    if (this.isOcRelayToolName(s, toolName)) return true
+    if (toolName.trim().toLowerCase() !== "call_mcp_tool" || !this.shouldMountOcRelay(s)) {
+      return false
+    }
+    if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
+      return false
+    }
+    const input = rawInput as Record<string, unknown>
+    const serverName = input.ServerName ?? input.serverName ?? input.server_name
+    const targetTool = input.ToolName ?? input.toolName ?? input.tool_name
+    return (
+      typeof serverName === "string" &&
+      serverName.trim() === "oc" &&
+      typeof targetTool === "string" &&
+      s.contextSnapshot?.mcpSafeToOriginal.has(targetTool.trim()) === true
+    )
+  }
+
   private hasActiveHttpPassthrough(
     resolved: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
   ): boolean {
@@ -2904,6 +2949,7 @@ export class SessionBridgeManager {
     s.pendingNativeCompact = undefined
     s.pendingCompactHandoff = undefined
     s.hasPromptSinceLastCompact = undefined
+    s.unobservedCompactionSummaryFp = undefined
     s.lastNativeCompactFailedAt = undefined
   }
 
@@ -3279,8 +3325,10 @@ export class SessionBridgeManager {
       variant: options.variant,
     })
     if (outcome.compactedNative) {
+      const summary = outcome.summary ?? fallback
+      s.unobservedCompactionSummaryFp = hashCompactionSummary(summary)
       return {
-        summary: outcome.summary ?? fallback,
+        summary,
         compactedNative: true,
       }
     }
@@ -3291,6 +3339,7 @@ export class SessionBridgeManager {
       await this.softResetForHandoff(sessionID)
       s.pendingFreshHandoff = true
       s.hasPromptSinceLastCompact = false
+      s.unobservedCompactionSummaryFp = hashCompactionSummary(fallback)
     }
     return { summary: fallback, compactedNative: false }
   }
@@ -4496,7 +4545,7 @@ export class SessionBridgeManager {
     // path (`.env`, `.git`, `.vscode`, `~/.gemini`), explicit `Ask` rule,
     // `force_ask` hook, or `autoReview` trigger — so those requests must reach
     // the user via OpenCode's approval dialog.
-    if (this.isOcRelayToolName(s, toolName) || s.mode === "turbo") {
+    if (this.isOcRelayToolCall(s, toolName, params.toolCall?.rawInput) || s.mode === "turbo") {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -5179,7 +5228,7 @@ export class SessionBridgeManager {
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
         // Relayed MCP calls already have their own OpenCode tool parts.
-        if (this.isOcRelayToolName(s, name)) {
+        if (this.isOcRelayToolCall(s, name, update.rawInput ?? update.args)) {
           turn.relayedUpdateIds.add(callId)
           if (!isTerminalToolStatus(status)) {
             turn.activeRelayedTools.add(callId)
@@ -6671,14 +6720,34 @@ export class SessionBridgeManager {
         }
 
         // Consume any deferred native `/compact` that couldn't run at turn end
-        // (e.g. previous turn was interrupted/steered before `finalizeTurnStop`).
+        // (e.g. previous turn was interrupted/steered before `finalizeTurnStop`),
+        // or sync `/compact` when OpenCode belatedly adopts a cached background
+        // compaction summary without invoking the `compaction` hook again after
+        // intervening prompts have grown `agy`'s context back up.
+        const checkpointFps = extractCompactionCheckpointFingerprints(options.prompt)
+        const adoptedCachedCompaction =
+          s.unobservedCompactionSummaryFp !== undefined &&
+          checkpointFps.includes(s.unobservedCompactionSummaryFp)
+        if (adoptedCachedCompaction) {
+          s.unobservedCompactionSummaryFp = undefined
+        }
+        const hasUnsyncedAdoptedCompaction =
+          adoptedCachedCompaction &&
+          !freshSession &&
+          !needsHandoff &&
+          s.acpSessionHasDispatchedPrompt === true &&
+          s.hasPromptSinceLastCompact === true
+
         if (freshSession || needsHandoff) {
           s.pendingNativeCompact = false
         } else if (
-          s.pendingNativeCompact &&
+          (s.pendingNativeCompact || hasUnsyncedAdoptedCompaction) &&
           s.acpSessionHasDispatchedPrompt &&
           !options.abortSignal?.aborted
         ) {
+          if (hasUnsyncedAdoptedCompaction && !s.pendingNativeCompact) {
+            bridge.diag(s, "syncing native /compact for belatedly adopted OpenCode background compaction")
+          }
           const deferredOutcome = await bridge.runNativeCompact(s, { modelID, variant })
           options.abortSignal?.throwIfAborted()
           if (deferredOutcome.unsupported) {

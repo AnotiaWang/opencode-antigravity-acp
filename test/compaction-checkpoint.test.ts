@@ -3,6 +3,8 @@ import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import {
   buildLocalCompactionSummary,
   buildThinAcpPromptBlocks,
+  extractCompactionCheckpointFingerprints,
+  hashCompactionSummary,
   isNonRetryableAcpError,
 } from "../src/history-sanitizer.js"
 
@@ -160,5 +162,41 @@ describe("non-retryable ACP Error metadata", () => {
 
   test("does not block retry for a plain transient Error", () => {
     expect(isNonRetryableAcpError(new Error("transient socket reset"))).toBe(false)
+  })
+})
+
+describe("extractCompactionCheckpointFingerprints", () => {
+  test("returns empty array for prompts without a compaction checkpoint", () => {
+    expect(extractCompactionCheckpointFingerprints([user("Hello"), user("Next turn")])).toEqual([])
+  })
+
+  test("stays stable across turns with identical summary even when recent-context, lists, or trailing text change", () => {
+    const turn1 = [
+      user(checkpoint("[User]: Turn A", "<subagents>child-1</subagents>") + "\nFollow-up 1"),
+    ]
+    const turn2 = [
+      user(checkpoint("[User]: Turn A\n[Assistant]: Reply A\n[User]: Turn B", "<background-work>job-2</background-work>")),
+      user("Follow-up 2"),
+    ]
+    const fp1 = extractCompactionCheckpointFingerprints(turn1)
+    const fp2 = extractCompactionCheckpointFingerprints(turn2)
+    expect(fp1).toEqual([hashCompactionSummary("Old summary")])
+    expect(fp2).toEqual(fp1)
+  })
+
+  test("changes when a new compaction summary is committed and matches legacy summary markers", () => {
+    const fpA = extractCompactionCheckpointFingerprints([
+      user("<conversation-checkpoint><summary>Summary A</summary></conversation-checkpoint>"),
+    ])
+    const fpB = extractCompactionCheckpointFingerprints([
+      user("<conversation-checkpoint><summary>Summary B</summary></conversation-checkpoint>"),
+    ])
+    const fpLegacy = extractCompactionCheckpointFingerprints([
+      user("[Prior conversation summary]\nSummary A"),
+    ])
+    expect(fpA).toEqual([hashCompactionSummary("Summary A")])
+    expect(fpB).toEqual([hashCompactionSummary("Summary B")])
+    expect(fpLegacy).toEqual(fpA)
+    expect(fpA).not.toEqual(fpB)
   })
 })

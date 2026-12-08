@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
@@ -1409,23 +1410,49 @@ export function isCompactionCheckpointOnlyPrompt(prompt: LanguageModelV3Prompt):
  * `[Prior conversation checkpoint]`) in any user message.
  */
 export function hasCompactionCheckpointInPrompt(prompt: LanguageModelV3Prompt): boolean {
+  return extractCompactionCheckpointFingerprints(prompt).length > 0
+}
+
+/**
+ * Returns a stable SHA-256 fingerprint for a compaction summary string so the
+ * bridge can match a summary previously returned by the `compaction` hook
+ * against a `<conversation-checkpoint>` or `[Prior conversation summary]`
+ * later injected into an incoming prompt.
+ */
+export function hashCompactionSummary(summary: string): string {
+  return createHash("sha256").update(`v2:${summary.trim()}`).digest("hex")
+}
+
+/**
+ * Returns stable fingerprints for all compaction checkpoints present in
+ * `prompt` (ignoring `<recent-context>`, `<subagents>`, `<background-work>`,
+ * and trailing user text), or an empty array when none are present.
+ */
+export function extractCompactionCheckpointFingerprints(
+  prompt: LanguageModelV3Prompt,
+): string[] {
+  const fingerprints: string[] = []
   for (const msg of prompt) {
     if (msg.role !== "user" || !Array.isArray(msg.content)) continue
     for (const part of msg.content) {
       if (part.type !== "text") continue
       const trimmed = part.text.trim()
       if (!trimmed) continue
-      if (
-        trimmed === SANITIZED_COMPACTION_CHECKPOINT_TEXT ||
+      const cp = parseOpenCodeCheckpoint(trimmed)
+      if (cp !== undefined) {
+        fingerprints.push(hashCompactionSummary(cp.summary))
+      } else if (trimmed === SANITIZED_COMPACTION_CHECKPOINT_TEXT) {
+        fingerprints.push(createHash("sha256").update("legacy:checkpoint").digest("hex"))
+      } else if (
         trimmed === SANITIZED_COMPACTION_SUMMARY_PREFIX ||
-        trimmed.startsWith(`${SANITIZED_COMPACTION_SUMMARY_PREFIX}\n`) ||
-        parseOpenCodeCheckpoint(trimmed) !== undefined
+        trimmed.startsWith(`${SANITIZED_COMPACTION_SUMMARY_PREFIX}\n`)
       ) {
-        return true
+        const body = trimmed.slice(SANITIZED_COMPACTION_SUMMARY_PREFIX.length).trim()
+        fingerprints.push(hashCompactionSummary(body))
       }
     }
   }
-  return false
+  return fingerprints
 }
 
 function formatRecentContextForCheckpoint(raw: string): string[] {
