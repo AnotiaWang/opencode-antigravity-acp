@@ -761,3 +761,64 @@ test("tool_call notifications propagate autoReview metadata to stream parts with
     await run.cleanup()
   }
 })
+
+test("trims leading newlines when opening a fresh text block while preserving internal paragraphs, indentation, and upstream error detection", async () => {
+  const run = await startTurn({ mode: "auto" })
+  try {
+    // Reasoning stays open if an all-newline text chunk arrives first
+    run.emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking..." } })
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\n" } })
+    run.emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: " still thinking." } })
+    // First real text chunk strips leading CRLF/LF but preserves leading spaces
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\r\n\n  - Item 1" } })
+    // Subsequent chunks in the same open text block keep their leading paragraph breaks
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\nSecond paragraph." } })
+
+    // A tool call closes the open text block; the next text block again trims leading newlines
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "tc-nl-1",
+      name: "read_file",
+      kind: "read",
+      status: "in_progress",
+      rawInput: { Path: "/repo/README.md" },
+    })
+    run.emit({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-nl-1",
+      status: "completed",
+      rawOutput: { content: "ok" },
+    })
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\nMR 已建好。" } })
+    run.prompt.resolve({ stopReason: "end_turn" })
+
+    const parts = await readParts(run.stream)
+    // Reasoning was not split by the pure-newline chunk
+    expect(parts.filter((p) => p.type === "reasoning-start")).toHaveLength(1)
+    expect(parts.filter((p) => p.type === "reasoning-end")).toHaveLength(1)
+
+    const textDeltas = parts
+      .filter((p): p is Extract<LanguageModelV3StreamPart, { type: "text-delta" }> => p.type === "text-delta")
+      .map((p) => p.delta)
+    expect(textDeltas).toEqual(["  - Item 1", "\n\nSecond paragraph.", "MR 已建好。"])
+  } finally {
+    await run.cleanup()
+  }
+
+  // Upstream agy synthetic warning prefixed with leading newline must still trigger fast halt
+  const errRun = await startTurn({ mode: "auto" })
+  try {
+    errRun.emit({
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "\n⚠ API error (attempt 1): (code 429) RESOURCE_EXHAUSTED",
+      },
+    })
+    const parts = await readParts(errRun.stream)
+    const finish = parts.find((p): p is Extract<LanguageModelV3StreamPart, { type: "finish" }> => p.type === "finish")
+    expect(finish?.finishReason.raw).toBe("quota_cooldown")
+  } finally {
+    await errRun.cleanup()
+  }
+})

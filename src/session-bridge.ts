@@ -5125,6 +5125,13 @@ export class SessionBridgeManager {
         this.notifyChanged(s.sessionID)
       }
 
+      // `agy acp` often prefixes the first `agent_message_chunk` after a tool call
+      // or across a relay step with leading `\n\n`. Strip leading line breaks only
+      // before opening a fresh text block (and after upstream error detection above)
+      // so paragraph breaks inside a block and leading indentation stay intact.
+      const emittedText = !turn.openTextId ? text.replace(/^(?:\r?\n)+/, "") : text
+      if (emittedText.length === 0) return
+
       if (turn.openReasoningId) {
         const rid = turn.openReasoningId
         turn.openReasoningId = undefined
@@ -5144,11 +5151,11 @@ export class SessionBridgeManager {
         })
       }
       turn.textStreamState ??= createStreamTextState()
-      advanceStreamTextState(turn.textStreamState, text)
+      advanceStreamTextState(turn.textStreamState, emittedText)
       this.emitPart(turn, {
         type: "text-delta",
         id: turn.openTextId,
-        delta: text,
+        delta: emittedText,
       })
       this.scheduleIdleTextFlush(s, turn)
       return

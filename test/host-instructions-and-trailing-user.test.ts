@@ -16,7 +16,7 @@ import {
   renderApiInstructionBlock,
   renderApiInstructionsAppend,
 } from "../src/host-instructions.js"
-import plugin from "../src/index.js"
+import plugin, { stripDisallowedAcpInstructionMessages } from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
 const SAMPLE_CODEMODE_CATALOG = `# Code Mode
@@ -1064,5 +1064,176 @@ describe("Trailing consecutive role:user messages (multi-quote / synthetic + use
     } finally {
       await bridge.disposeAll()
     }
+  })
+})
+
+describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
+  test("stripDisallowedAcpInstructionMessages strips disallowed core/* notices while respecting Code Mode allowlist and non-empty fallback", () => {
+    const mkNotice = (id: string, instructionSources?: unknown) => ({
+      id,
+      role: "user",
+      content: [{ type: "text", text: `notice:${id}` }],
+      metadata: {
+        notice: "instructions",
+        ...(instructionSources !== undefined ? { instructionSources } : {}),
+      },
+    })
+    const userMsg = { id: "u1", role: "user", content: [{ type: "text", text: "可以" }] }
+
+    // Code Mode ON: strips core/mcp-guidance, core/instructions, core/date, etc.; keeps core/codemode & api/*
+    const codeModeMsgs: any[] = [
+      mkNotice("mcp", ["core/mcp-guidance"]),
+      mkNotice("multi-core", ["core/mcp-guidance", "core/instructions", "core/date"]),
+      mkNotice("codemode", ["core/codemode"]),
+      mkNotice("api", ["api/openchamber.memory"]),
+      mkNotice("mixed", ["core/date", "api/openchamber.checkout"]),
+      mkNotice("unknown-empty", []),
+      mkNotice("unknown-missing"),
+      userMsg,
+    ]
+    stripDisallowedAcpInstructionMessages(codeModeMsgs, true)
+    expect(codeModeMsgs.map((m) => m.id)).toEqual([
+      "codemode",
+      "api",
+      "mixed",
+      "unknown-empty",
+      "unknown-missing",
+      "u1",
+    ])
+
+    // Pure ACP (Code Mode OFF): strips core/codemode and api/* notices too
+    const pureAcpMsgs: any[] = [
+      mkNotice("mcp", ["core/mcp-guidance"]),
+      mkNotice("codemode", ["core/codemode"]),
+      mkNotice("api", ["api/openchamber.memory"]),
+      userMsg,
+    ]
+    stripDisallowedAcpInstructionMessages(pureAcpMsgs, false)
+    expect(pureAcpMsgs.map((m) => m.id)).toEqual(["u1"])
+
+    // Never leaves messages empty when every message would be stripped
+    const onlyDisallowed: any[] = [mkNotice("mcp-only", ["core/mcp-guidance"])]
+    stripDisallowedAcpInstructionMessages(onlyDisallowed, true)
+    expect(onlyDisallowed.map((m) => m.id)).toEqual(["mcp-only"])
+  })
+
+  test("context and generate hooks enforce Thin ACP instruction notice filtering only for ACP models", async () => {
+    let contextHook: ((input: any) => Effect.Effect<void>) | undefined
+    let generateHook: ((input: any) => Effect.Effect<void>) | undefined
+    let rpcHandlers: Record<string, (input: any) => Effect.Effect<any>> = {}
+
+    const ctx: any = {
+      location: { directory: "/tmp/acp-instruction-notice-test" },
+      options: {},
+      storage: {
+        get: () => Effect.succeed(undefined),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      },
+      mcp: { transform: () => Effect.void },
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      session: {
+        hook: (name: string, fn: any) => {
+          if (name === "context") contextHook = fn
+          if (name === "generate") generateHook = fn
+          return Effect.void
+        },
+        get: () => Effect.succeed({ location: { directory: "/tmp/acp-instruction-notice-test" } }),
+        update: () => Effect.void,
+        synthetic: () => Effect.succeed({}),
+      },
+      command: { transform: () => Effect.void },
+      rpc: {
+        register: (_def: any, handlers: any) => {
+          rpcHandlers = handlers
+          return Effect.void
+        },
+      },
+      event: { subscribe: () => Stream.empty },
+      permission: { assert: () => Effect.void },
+    }
+
+    const mkMessages = () => [
+      {
+        id: "mcp-guidance",
+        role: "user",
+        content: [{ type: "text", text: "<system-update>3000-node-flow</system-update>" }],
+        metadata: { notice: "instructions", instructionSources: ["core/mcp-guidance"] },
+      },
+      {
+        id: "codemode-update",
+        role: "user",
+        content: [{ type: "text", text: "<system-update>codemode</system-update>" }],
+        metadata: { notice: "instructions", instructionSources: ["core/codemode"] },
+      },
+      {
+        id: "user-turn",
+        role: "user",
+        content: [{ type: "text", text: "可以" }],
+      },
+    ]
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* (plugin as any).effect(ctx)
+          expect(contextHook).toBeDefined()
+          expect(generateHook).toBeDefined()
+
+          // 1. ACP model in Code Mode: strips core/mcp-guidance, keeps core/codemode + user
+          const acpCm: any = {
+            sessionID: "ses-notice-cm",
+            model: { providerID: ACP_PROVIDER_ID },
+            agent: "build",
+            system: [],
+            messages: mkMessages(),
+            tools: { execute: { description: "Run JS", input: { type: "object" } } },
+          }
+          yield* contextHook!(acpCm)
+          expect(acpCm.messages.map((m: any) => m.id)).toEqual(["codemode-update", "user-turn"])
+
+          // 2. ACP model in Pure ACP: strips both core/mcp-guidance and core/codemode
+          yield* rpcHandlers.setCodeMode({ sessionID: "ses-notice-pure", codeModeEnabled: false })
+          const acpPure: any = {
+            sessionID: "ses-notice-pure",
+            model: { providerID: ACP_PROVIDER_ID },
+            agent: "build",
+            system: [],
+            messages: mkMessages(),
+            tools: {},
+          }
+          yield* contextHook!(acpPure)
+          expect(acpPure.messages.map((m: any) => m.id)).toEqual(["user-turn"])
+
+          // 3. Non-ACP model: preserves all instruction notices intact
+          const nonAcp: any = {
+            sessionID: "ses-notice-non-acp",
+            model: { providerID: "anthropic" },
+            agent: "build",
+            system: [],
+            messages: mkMessages(),
+            tools: {},
+          }
+          yield* contextHook!(nonAcp)
+          expect(nonAcp.messages.map((m: any) => m.id)).toEqual([
+            "mcp-guidance",
+            "codemode-update",
+            "user-turn",
+          ])
+
+          // 4. Auxiliary generate hook on ACP model: strips all instruction notices
+          const acpGen: any = {
+            sessionID: "ses-notice-gen",
+            model: { providerID: ACP_PROVIDER_ID },
+            system: [],
+            messages: mkMessages(),
+            tools: {},
+          }
+          yield* generateHook!(acpGen)
+          expect(acpGen.messages.map((m: any) => m.id)).toEqual(["user-turn"])
+        }),
+      ),
+    )
   })
 })

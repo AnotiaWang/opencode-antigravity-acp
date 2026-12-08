@@ -3,6 +3,7 @@ import { Cause, Effect, Stream } from "effect"
 import { discoverAcpModels, type AcpDiscoveredModel } from "./acp-client.js"
 import { extractCoreCodeModeCatalog } from "./codemode-catalog.js"
 import {
+  API_INSTRUCTION_KEY_PREFIX,
   extractApiInstructionsFromSystem,
   hasApiInstructionDelta,
 } from "./host-instructions.js"
@@ -53,6 +54,34 @@ export function stripAcpNoticeMessages<
   const filtered = messages.filter(
     (msg) => msg?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
   )
+  if (filtered.length === messages.length || filtered.length === 0) return
+  messages.splice(0, messages.length, ...filtered)
+}
+
+const CORE_CODEMODE_INSTRUCTION_KEY = "core/codemode"
+
+function isAllowedThinAcpInstructionSource(source: unknown, codeModeEnabled: boolean): boolean {
+  if (!codeModeEnabled || typeof source !== "string") return false
+  return source === CORE_CODEMODE_INSTRUCTION_KEY || source.startsWith(API_INSTRUCTION_KEY_PREFIX)
+}
+
+/**
+ * Strips OpenCode mid-session `notice: "instructions"` messages (serialized as
+ * `<system-update>` user blocks) whose `instructionSources` are all outside the
+ * Thin ACP allowlist (`core/codemode` and `api/*` in Code Mode; none in Pure ACP).
+ * Preserves the original array if stripping would leave `messages` empty.
+ */
+export function stripDisallowedAcpInstructionMessages<
+  T extends { readonly metadata?: Record<string, unknown> },
+>(messages: T[], codeModeEnabled: boolean): void {
+  if (!Array.isArray(messages) || messages.length === 0) return
+  const filtered = messages.filter((msg) => {
+    const meta = msg?.metadata
+    if (meta?.notice !== "instructions") return true
+    const sources = meta.instructionSources
+    if (!Array.isArray(sources) || sources.length === 0) return true
+    return sources.some((source) => isAllowedThinAcpInstructionSource(source, codeModeEnabled))
+  })
   if (filtered.length === messages.length || filtered.length === 0) return
   messages.splice(0, messages.length, ...filtered)
 }
@@ -301,8 +330,9 @@ export default Plugin.define({
         Effect.sync(() => {
           stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
-            sanitizeForAcpModel(input.messages as any[])
             const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
+            stripDisallowedAcpInstructionMessages(input.messages, codeModeEnabled)
+            sanitizeForAcpModel(input.messages as any[])
             const codeModeCatalog =
               codeModeEnabled && "execute" in input.tools
                 ? extractCoreCodeModeCatalog(input.system as readonly unknown[])
@@ -351,6 +381,7 @@ export default Plugin.define({
         Effect.sync(() => {
           stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
+            stripDisallowedAcpInstructionMessages(input.messages, false)
             sanitizeForAcpModel(input.messages as any[])
             input.system = []
             input.tools = {}
