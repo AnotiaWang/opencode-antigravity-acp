@@ -5,6 +5,32 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.10 - 2026-12-08
+
+### 更新内容
+
+- **修复 `dedup` 模式将 `agy` 中显式禁用的 MCP 倒灌进 ACP 会话、挤爆 ~20k-token 急切工具预算并驱逐 `oc`（`execute` / `subagent` / OpenChamber）工具的问题**：
+  - 修复此前 `src/agy-mcp-discovery.ts` 在 `toDescriptor()` 中直接丢弃 `disabled: true` / `enabled: false` 条目，导致用户在 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json` 中显式关闭大体积 MCP 后，`dedup` 误将其视为“未在 `agy` 配置”并重新直通到高优先级 ACP `session/new` `mcpServers` 中，反而占满 `agy` ~20k-token 共享急切加载预算并把 `oc` 的 `execute`/`subagent`/`openchamber_*` 工具及全局 MCP（如 `gdp-mcp`）挤出上下文的问题；
+  - `src/agy-mcp-discovery.ts` 新增 `discoverAgyMcpServers()`（同时返回 `active` 与 `disabled` 列表，保留 `discoverActiveAgyMcpServers()` 向后兼容），支持识别全局、插件及工作区（含仅含名称的禁用覆写）中显式禁用的 MCP，并在 `findDuplicateAgyMcp()` 中按“活跃项优先于禁用项”的层级匹配返回 `disabledInAgy: true`；
+  - `src/session-bridge.ts` 在 `dedup` 模式下同时跳过 `agy` 活跃重复项与 `agy` 显式禁用项的 ACP 直通（禁止倒灌），同时保留 `agy` 禁用项在 Code Mode（`execute`）中按需零预算调用的能力（不纳入 `duplicateServerNames`，且 `agyMcpCount` 仍仅统计活跃服务）；`manual` 模式下用户显式勾选仍正常生效；
+  - `src/rpc.ts`、`src/index.ts` 与 `src/gui.tsx` 同步透出 `disabledInAgy` 状态：`/agy-mcp list` 区分显示 `skipped (via Code Mode) [disabled in agy: ...]`，面板徽章区分展示 `disabled in agy` 与 `in agy`，并同步更新中英文 README。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（473 项 / 32 文件，在 `test/agy-mcp-discovery.test.ts` 与 `test/enhancements.test.ts` 新增全局/工作区 `disabled: true`/`enabled: false`/仅名称禁用覆写、活跃项优先匹配、`dedup` 禁倒灌且保留 Code Mode 按需调用、从 `agy` 移除后恢复直通及 `manual` 手动开启回归测试）、`vite build` 全部通过。
+
+---
+
+### What's Changed
+
+- **Prevent `dedup` Mode from Backflowing Explicitly Disabled `agy` MCP Servers into ACP Sessions (Protecting the ~20k-Token Eager Tool Budget & `oc` Tools)**:
+  - Fixes a regression trigger where `toDescriptor()` in `src/agy-mcp-discovery.ts` silently dropped `disabled: true` / `enabled: false` entries from `agy` config: disabling a large MCP server in `~/.gemini/config/mcp_config.json` or workspace `.agents/mcp_config.json` caused `dedup` mode to treat it as unconfigured and re-attach it directly to high-priority ACP `session/new` `mcpServers`, exhausting `agy`'s shared ~20k-token eager schema budget and evicting larger `oc` tools (`execute`, `subagent`, `openchamber_*`) and global MCPs;
+  - Adds `discoverAgyMcpServers()` in `src/agy-mcp-discovery.ts` returning `{ active, disabled }` (keeping `discoverActiveAgyMcpServers()` backwards-compatible), supporting global, plugin, and workspace disable overrides (including name-only disable overrides without transport), and updates `findDuplicateAgyMcp()` to prioritize active matches over disabled matches while tagging disabled matches with `disabledInAgy: true`;
+  - Updates `src/session-bridge.ts` so `dedup` mode skips direct ACP passthrough for explicitly `agy`-disabled servers (preventing backflow) without adding them to `duplicateServerNames` (keeping them reachable on demand inside Code Mode `execute` at zero eager schema cost, while `agyMcpCount` continues counting only active servers and `manual` mode still honors explicit opt-in);
+  - Propagates `disabledInAgy` through `src/rpc.ts`, `src/index.ts`, and `src/gui.tsx` so `/agy-mcp list` reports `skipped (via Code Mode) [disabled in agy: ...]` and the GUI renders a distinct `disabled in agy` badge; updates `README.md` and `README.zh-CN.md`.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (473 tests / 32 files, adding regression coverage in `test/agy-mcp-discovery.test.ts` and `test/enhancements.test.ts` for global/workspace `disabled: true` / `enabled: false` / name-only disable overrides, active-over-disabled matching priority, `dedup` no-backflow with Code Mode retention, passthrough restoration on full removal, and `manual` opt-in), and `vite build` all pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.9...v0.5.10
+
 ## v0.5.9 - 2026-12-07
 
 ### 更新内容
