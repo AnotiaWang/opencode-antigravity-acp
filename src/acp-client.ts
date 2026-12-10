@@ -70,8 +70,11 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
 export interface AcpAgentCapabilities {
   readonly loadSession?: boolean
   readonly promptCapabilities?: Readonly<Record<string, unknown>>
+  readonly prompt_capabilities?: Readonly<Record<string, unknown>>
   readonly sessionCapabilities?: Readonly<Record<string, unknown>>
   readonly session_capabilities?: Readonly<Record<string, unknown>>
+  readonly mcpCapabilities?: Readonly<Record<string, unknown>>
+  readonly mcp_capabilities?: Readonly<Record<string, unknown>>
   readonly auth?: Readonly<Record<string, unknown>>
   readonly _meta?: Readonly<Record<string, unknown>>
   readonly [key: string]: unknown
@@ -121,6 +124,10 @@ export function isAcpSessionNotFound(error: unknown): boolean {
   return typeof error === "object" && error !== null && "acpCode" in error && error.acpCode === -32002
 }
 
+export function isAcpInvalidParams(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "acpCode" in error && error.acpCode === -32602
+}
+
 export interface AcpPermissionRequestParams {
   readonly sessionId?: string
   readonly toolCall?: {
@@ -157,14 +164,24 @@ export type AcpPermissionOutcome =
   | { readonly outcome: "selected"; readonly optionId: string }
   | { readonly outcome: "cancelled" }
 
+export interface AcpEmbeddedResourceBlob {
+  readonly uri: string
+  readonly mimeType?: string
+  readonly blob: string
+}
+
 export type AcpContentBlock =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | { readonly type: "audio"; readonly data: string; readonly mimeType: string }
+  | { readonly type: "resource"; readonly resource: AcpEmbeddedResourceBlob }
 
 interface AcpSessionLaunch {
   readonly cwd: string
   readonly mcpServers?: readonly AcpMcpServer[]
   readonly systemPromptAppend?: string
+  readonly eagerMcpServers?: readonly string[]
+  readonly forceAllToolsEager?: boolean
 }
 
 export interface AcpSessionUpdate {
@@ -431,6 +448,13 @@ export interface AcpProcessOptions {
   readonly sandbox?: boolean
   /** Disables telemetry on the spawned `agy acp` server. Defaults to `true`. */
   readonly disableTelemetry?: boolean
+  /**
+   * Passes `--process-per-session` to `agy acp`. Defaults to `false` because
+   * `agy >= 1.5.26` supports HTTP MCP in single-process mode and the bridge
+   * already isolates each session in its own `AcpProcess` (legacy `agy < 1.5.26`
+   * falls back automatically when HTTP MCP is needed).
+   */
+  readonly processPerSession?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
   readonly onPermissionRequest?: (
     params: AcpPermissionRequestParams,
@@ -524,14 +548,21 @@ export function buildAgySpawnEnv(
 /**
  * Builds the CLI argument vector for spawning `agy acp`.
  * Automatically passes `--disable-telemetry` unless explicitly disabled.
+ * Single-process mode is used by default (`agy >= 1.5.26` supports HTTP MCP
+ * natively without spawning an extra worker subprocess); pass
+ * `processPerSession: true` to opt into `--process-per-session` (e.g. legacy
+ * `agy < 1.5.26` fallback).
  */
 export function buildAgySpawnArgs(
   options?: Pick<
     AcpProcessOptions,
-    "dangerouslySkipPermissions" | "sandbox" | "extraDirs" | "disableTelemetry"
+    "dangerouslySkipPermissions" | "sandbox" | "extraDirs" | "disableTelemetry" | "processPerSession"
   >,
 ): string[] {
-  const args = ["acp", "--stdio", "--process-per-session"]
+  const args = ["acp", "--stdio"]
+  if (options?.processPerSession) {
+    args.push("--process-per-session")
+  }
   if (options?.disableTelemetry !== false) {
     args.push("--disable-telemetry")
   }
@@ -744,6 +775,79 @@ export function formatAcpAutoReviewNote(autoReview: AcpAutoReviewMetadata): stri
 }
 
 export const MIN_AGY_NATIVE_COMPACT_VERSION = "1.3.5"
+export const MIN_AGY_SINGLE_PROCESS_HTTP_MCP_VERSION = "1.5.26"
+export const MIN_AGY_MULTIMODAL_MEDIA_VERSION = "1.5.27"
+
+/**
+ * Returns true when `agentCapabilities` advertises `mcpCapabilities.http: true`
+ * (or snake_case `mcp_capabilities.http: true`).
+ */
+export function supportsAcpHttpMcp(
+  capabilities: AcpAgentCapabilities | undefined,
+): boolean {
+  const mcp = asPlainRecord(capabilities?.mcpCapabilities) ?? asPlainRecord(capabilities?.mcp_capabilities)
+  return mcp?.http === true
+}
+
+/**
+ * Returns true when a single-process `agy acp` instance explicitly indicates it
+ * cannot serve HTTP MCP servers (either `mcpCapabilities.http === false` or an
+ * advertised `agentVersion < 1.5.26` without `mcpCapabilities.http: true`), so
+ * the bridge should fall back to `--process-per-session`.
+ */
+export function needsAcpProcessPerSessionFallback(
+  capabilities: AcpAgentCapabilities | undefined,
+  agentVersion: string | undefined,
+): boolean {
+  if (supportsAcpHttpMcp(capabilities)) return false
+  const mcp = asPlainRecord(capabilities?.mcpCapabilities) ?? asPlainRecord(capabilities?.mcp_capabilities)
+  if (mcp?.http === false) return true
+  if (typeof agentVersion === "string" && /^v?\d+\.\d+\.\d+/i.test(agentVersion.trim())) {
+    return !isAgyVersionAtLeast(agentVersion, MIN_AGY_SINGLE_PROCESS_HTTP_MCP_VERSION)
+  }
+  return false
+}
+
+/**
+ * Returns true when `agentCapabilities` advertises `promptCapabilities.audio: true`
+ * (`agy >= 1.5.27`).
+ */
+export function supportsAcpAudioPrompt(
+  capabilities: AcpAgentCapabilities | undefined,
+): boolean {
+  const promptCaps =
+    asPlainRecord(capabilities?.promptCapabilities) ?? asPlainRecord(capabilities?.prompt_capabilities)
+  return promptCaps?.audio === true
+}
+
+/**
+ * Returns true when `agentCapabilities` advertises `promptCapabilities.embeddedContext: true`.
+ */
+export function supportsAcpEmbeddedContextPrompt(
+  capabilities: AcpAgentCapabilities | undefined,
+): boolean {
+  const promptCaps =
+    asPlainRecord(capabilities?.promptCapabilities) ?? asPlainRecord(capabilities?.prompt_capabilities)
+  return promptCaps?.embeddedContext === true || promptCaps?.embedded_context === true
+}
+
+/**
+ * Returns true when the ACP server accepts embedded `video/*` and
+ * `application/pdf` resource blobs in `session/prompt` (`agy >= 1.5.27`).
+ * Older `agy` versions may advertise `embeddedContext: true` for text files
+ * only, so require `promptCapabilities.audio: true` or `agentVersion >= 1.5.27`
+ * alongside `embeddedContext: true`.
+ */
+export function supportsAcpMultimodalResourcePrompt(
+  capabilities: AcpAgentCapabilities | undefined,
+  agentVersion?: string,
+): boolean {
+  if (!supportsAcpEmbeddedContextPrompt(capabilities)) return false
+  return (
+    supportsAcpAudioPrompt(capabilities) ||
+    isAgyVersionAtLeast(agentVersion, MIN_AGY_MULTIMODAL_MEDIA_VERSION)
+  )
+}
 
 /**
  * Parses a leading `major.minor.patch` tuple (ignoring optional `v` prefix and
@@ -916,6 +1020,22 @@ export class AcpProcess {
 
   supportsNativeCompactVersion(): boolean {
     return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_NATIVE_COMPACT_VERSION)
+  }
+
+  supportsHttpMcp(): boolean {
+    return supportsAcpHttpMcp(this._agentCapabilities)
+  }
+
+  supportsAudioPrompt(): boolean {
+    return supportsAcpAudioPrompt(this._agentCapabilities)
+  }
+
+  supportsEmbeddedContextPrompt(): boolean {
+    return supportsAcpEmbeddedContextPrompt(this._agentCapabilities)
+  }
+
+  supportsMultimodalResourcePrompt(): boolean {
+    return supportsAcpMultimodalResourcePrompt(this._agentCapabilities, this._agentVersion)
   }
 
   private capturePlanTier(response: unknown): void {
@@ -1222,12 +1342,25 @@ export class AcpProcess {
     timeoutMs: number,
   ): Promise<any> {
     const append = params.systemPromptAppend?.trim()
+    const eagerServers = (params.eagerMcpServers ?? [])
+      .map((name) => name.trim())
+      .filter((name, idx, arr) => name.length > 0 && arr.indexOf(name) === idx)
+    const antigravityMeta: Record<string, unknown> = {}
+    if (append && this.supportsSystemPromptAppend()) {
+      antigravityMeta.systemPrompt = { append }
+    }
+    if (eagerServers.length > 0) {
+      antigravityMeta.eagerMcpServers = eagerServers
+    }
+    if (params.forceAllToolsEager === true) {
+      antigravityMeta.forceAllToolsEager = true
+    }
     const payload = {
       ...(params.sessionId === undefined ? {} : { sessionId: params.sessionId }),
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
-      ...(append && this.supportsSystemPromptAppend()
-        ? { _meta: { antigravity: { systemPrompt: { append } } } }
+      ...(Object.keys(antigravityMeta).length > 0
+        ? { _meta: { antigravity: antigravityMeta } }
         : {}),
     }
     return this.request(method, payload, timeoutMs).then((res) => {

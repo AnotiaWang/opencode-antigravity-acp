@@ -227,7 +227,7 @@ test("Windows batch launch quotes paths, preserves literal percent signs, and di
       "/v:off",
       "/s",
       "/c",
-      String.raw`""C:\Program Files (x86)\agy & tools\agy.CMD" "acp" "--stdio" "--process-per-session" "--disable-telemetry" "--add-dir" "C:\repo %AGY_ACP_LITERAL_PERCENT%PATH%AGY_ACP_LITERAL_PERCENT%! & more\\""`,
+      String.raw`""C:\Program Files (x86)\agy & tools\agy.CMD" "acp" "--stdio" "--disable-telemetry" "--add-dir" "C:\repo %AGY_ACP_LITERAL_PERCENT%PATH%AGY_ACP_LITERAL_PERCENT%! & more\\""`,
     ],
     env: { ComSpec: env.ComSpec, AGY_ACP_LITERAL_PERCENT: "%", OTHER: "kept" },
     windowsVerbatimArguments: true,

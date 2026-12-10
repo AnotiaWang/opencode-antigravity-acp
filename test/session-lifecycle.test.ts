@@ -502,7 +502,7 @@ test("model setup and prompt share one recovery and exhausted errors block the o
   const part = (await h.turn(history, SESSION_ID, "low")).find((part) => part.type === "error")
   expect(part?.type === "error" && isNonRetryableAcpError(part.error)).toBe(true)
   expect(isNonRetryableAcpError({ data: { message: MISSING_SESSION.message } })).toBe(true)
-  expect(isNonRetryableAcpError({ acpCode: -32602, message: "Session not found" })).toBe(false)
+  expect(isNonRetryableAcpError({ acpCode: -32603, message: "Session not found" })).toBe(false)
   expect(proc.newSession).toHaveBeenCalledTimes(2)
   expect(proc.prompt.mock.calls.map(([id]) => id)).toEqual(["acp-0-1", "acp-0-2"])
   expect(h.storage.has(STORAGE_KEY)).toBe(false)

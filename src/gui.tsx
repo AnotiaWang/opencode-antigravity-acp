@@ -88,7 +88,7 @@ const MCP_MODE_OPTIONS: ReadonlyArray<{
     id: "manual",
     label: "Manual",
     detail:
-      "Selected servers attach directly to agy acp (~20k-token shared eager schema budget; keep to high-frequency servers).",
+      "Selected servers attach directly to agy acp (lazy-loaded by default on agy >= 1.5.26; shares ~20k-token eager budget on older agy or when opted into eagerMcpServers).",
   },
   {
     id: "dedup",
@@ -100,7 +100,7 @@ const MCP_MODE_OPTIONS: ReadonlyArray<{
     id: "all",
     label: "All",
     detail:
-      "Auto-attaches all enabled OpenCode MCP servers regardless of agy duplicates (~20k-token shared eager schema budget).",
+      "Auto-attaches all enabled OpenCode MCP servers regardless of agy duplicates (lazy-loaded by default on agy >= 1.5.26; shares ~20k-token eager budget on older agy).",
   },
 ]
 

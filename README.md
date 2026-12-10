@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.25-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.27-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -31,7 +31,7 @@ Press `Ctrl+R` in OpenCode Desktop if open, then pick a model under **Antigravit
 
 ## ToS Compliance & Auth
 
-This plugin drives **only** Google's official local `agy acp --stdio --process-per-session --disable-telemetry` server (the same official-harness architecture used by Zed ACP and T3 Code):
+This plugin drives **only** Google's official local `agy acp --stdio --disable-telemetry` server (single-process HTTP MCP by default on `agy >= 1.5.26`, with automatic `--process-per-session` fallback on older `agy < 1.5.26`; the same official-harness architecture used by Zed ACP and T3 Code):
 
 - **Zero credential scraping or spoofing:** Never reads OAuth storage, alters `agy` headers, or replays private HTTP endpoints.
 - **Thin ACP prompt hygiene:** Clears `input.system = []` so outer agent prompts, `AGENTS.md`, skills, and tool schemas are never injected into `agy`. In **+ Code Mode**, only OpenCode's deduplicated dynamic `core/codemode` catalog and client-attached `api/*` session instructions (e.g. OpenChamber Lead mode, brief, UI guidance, checkout, memory) are forwarded via `agy acp`'s official `_meta.antigravity.systemPrompt.append` channel with incremental mid-session deltas (zero injection in **Pure ACP** or older `agy` binaries without `systemPrompt.append`). Cross-model and mode switches start a fresh ACP session with a plain-text-only handoff (`[Historical user]` / `[Historical assistant]`, 16k cap — never replaying tool calls or reasoning).
@@ -57,12 +57,12 @@ Control how OpenCode MCP servers (`local` stdio / `remote` HTTP) attach directly
 | :--- | :--- |
 | `off` | Attaches zero OpenCode MCP servers directly to `agy acp`. |
 | `manual` *(default)* | Attaches only selected servers (excluded from the `oc` relay to prevent double-injection) and marks servers already active in `agy` with an `in agy` badge. |
-| `dedup` | Ideal for **CC Switch** and shared MCP setups. Discovers active and explicitly disabled `agy` global, workspace (`.agents`/`.agent`/`_agents`/`_agent`), and enabled-plugin MCP configs with tiered matching (normalized name → remote URL incl. cross-transport `mcp-remote <url>` → canonical stdio command/args). Auto-attaches non-duplicate OpenCode MCPs, skips active duplicates and explicitly `agy`-disabled servers (preventing backflow into the ~20k-token eager schema budget while keeping `agy`-disabled servers reachable via Code Mode), keeps `ctx.mcp` read-only, and filters active `agy` duplicates and direct `<server>_*` tools out of the `oc` relay. |
+| `dedup` | Ideal for **CC Switch** and shared MCP setups. Discovers active and explicitly disabled `agy` global, workspace (`.agents`/`.agent`/`_agents`/`_agent`), and enabled-plugin MCP configs with tiered matching (normalized name → remote URL incl. cross-transport `mcp-remote <url>` → canonical stdio command/args). Auto-attaches non-duplicate OpenCode MCPs, skips active duplicates and explicitly `agy`-disabled servers (preventing unwanted backflow while keeping `agy`-disabled servers reachable via Code Mode), keeps `ctx.mcp` read-only, and filters active `agy` duplicates and direct `<server>_*` tools out of the `oc` relay. |
 | `all` | Attaches all enabled OpenCode MCP servers directly regardless of `agy` duplicates (excluding them from the `oc` relay). |
 
 Remote HTTP MCP tool schemas (alongside `oc` relay schemas) are automatically sanitized for Gemini compatibility through the plugin's authenticated local loopback proxy, stripping invalid empty `enum` entries and backfilling missing `items` on `type: "array"` parameters while streaming non-`tools/list` traffic transparently.
 
-> `agy acp` shares a ~20k-token eager schema budget across direct MCPs — prefer `dedup` or `manual` to avoid dropped tools.
+> On `agy >= 1.5.26`, client-configured direct MCP servers load lazily through `call_mcp_tool` by default (opt specific mounted servers into eager schema loading via `eagerMcpServers` / `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS`, or all via `forceAllToolsEager`). On older `agy < 1.5.26`, direct MCPs share a ~20k-token eager schema budget — prefer `dedup` or `manual` to avoid duplicates and dropped tools.
 
 ### Mid-Turn `steer` Support
 
@@ -78,7 +78,7 @@ Inspect live subscription limits at **0 turns and 0 tokens** via `agy usage --js
 ### Desktop GUI, Native Tools & Safety
 
 - **`ACP` pill & popover:** Pre-warms `agy acp` on model selection (`Standby` → `Starting...` → `Connected`), exposing approval/ACP/MCP controls, lazy quota bars, and model reload via OpenCode v2's `gui-experimental` API without affecting other providers.
-- **Dynamic models & thinking variants:** Discovers live models and per-model reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) from `agy acp` (6h cache; `/agy-reload` forces refresh).
+- **Dynamic models, multimodal input & thinking variants:** Discovers live models and per-model reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) from `agy acp` (6h cache; `/agy-reload` forces refresh). Forwards image attachments natively on all versions plus inline audio (`audio/*`) and embedded video (`video/*`) / PDF (`application/pdf`) attachments on `agy >= 1.5.27` (with graceful text fallback on older `agy` and non-retryable `-32602` handling for malformed/oversized media).
 - **Native tool cards & prompts:** Maps known `agy` tools (`run_command`, `read_file`, `write_to_file`, `edit_file`, `grep_search`, `find_by_name`, `list_dir`, `read_url_content`, `search_web`, etc.) to native OpenCode cards (`bash`, `read`, `write`, `edit`, `grep`, `glob`, `list`, `webfetch`; disable with `ANTIGRAVITY_ACP_NATIVE_TOOLS=off`). Bridges `ask_question` and approvals to OpenCode's native UI.
 - **Multi-edit (agy 1.5.22+):** One edit card retains every replacement and the final patch. OpenChamber and Desktop approvals include all proposed changes under the existing `antigravity.edit` permission. OpenCode TUI's permission prompt does not render diffs for namespaced actions.
 - **Subagent delegation & native progress:** In `+ Code Mode`, the plugin steers general delegation toward OpenCode's native `subagent` (`mcp_oc_subagent`) for full live child-session UI and cancellation, reserving `agy`'s native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: "branch"`, `send_message`). When `invoke_subagent` is used (in Pure ACP or for native capabilities), a completed card acknowledges dispatch and the plugin incrementally watches `agy`'s documented `transcript.jsonl` to stream child step numbers, tool names, and completion into the reasoning view; if transcripts are unavailable, the parent still returns its answer normally.
@@ -106,10 +106,13 @@ Set via OpenCode plugin `options` in `opencode.json` or environment variables (*
 | :--- | :--- | :--- | :--- |
 | `ANTIGRAVITY_ACP_TURBO` *(alias: `ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS`)* | `turbo` *(alias: `dangerouslySkipPermissions`)* | `false` | `1`/`true` starts in `Turbo` mode (`--dangerously-skip-permissions`, bypasses `Auto` sandbox). |
 | `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | `false` | `1`/`true` passes `--sandbox` to `agy acp`. |
+| `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` | `processPerSession` | `false` | `1`/`true` forces `--process-per-session` even on `agy >= 1.5.26` (legacy `agy < 1.5.26` falls back automatically when HTTP MCP is needed). |
 | `ANTIGRAVITY_ACP_STEER` | `steer` *(alias: `steerEnabled`)* | `true` | `0`/`false`/`off` disables mid-turn `steer` cancellation (queued prompts wait for turn end). |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *(alias: `addDirs`)* | `[]` | Extra `--add-dir` paths (`PATH`-delimited env var or array; OpenCode worktrees auto-included). |
 | `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *(alias: `mcpMode`)* | `"manual"` | Direct MCP mode: `off` (`none`), `manual`, `dedup` (`unique`, `auto`), or `all` (`*`). |
 | `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` *(alias: `mcpServers`)* | `[]` | Allowlist for `manual` mode (comma-separated or array; accepts single-token shorthands `dedup`, `*`/`all`, `off`). |
+| `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS` | `eagerMcpServers` | `[]` | Mounted MCP server names passed via `_meta.antigravity.eagerMcpServers` to opt into eager tool schemas on `agy >= 1.5.26` (comma-separated or array). |
+| `ANTIGRAVITY_ACP_FORCE_ALL_TOOLS_EAGER` | `forceAllToolsEager` | `false` | `1`/`true` passes `_meta.antigravity.forceAllToolsEager: true` on `session/new`, `session/resume`, and `session/fork`. |
 | `ANTIGRAVITY_ACP_CONTEXT_LIMIT` | `contextLimit` *(alias: `modelContextLimit`)* | `1048576` | Default model context window in tokens (accepts positive integers or strings like `"200k"`, `"1m"`, `"128_000"`). |
 | `ANTIGRAVITY_ACP_CONTEXT_LIMITS` | `contextLimits` *(alias: `modelContextLimits`)* | `{}` | Per-model or `*`-wildcard context limits (exact ID > most-specific wildcard > `contextLimit` > `1048576`). Env accepts JSON or `pattern=value` pairs (e.g. `claude-*=200k,gemini-*=1m`) and merges over options. |
 | `ANTIGRAVITY_ACP_OUTPUT_LIMIT` | `outputLimit` *(alias: `modelOutputLimit`)* | `65536` | Default max output tokens per model (same number/`k`/`m` format). |
@@ -146,7 +149,7 @@ Example per-model context limits in `opencode.json`:
 - **`agy` not found:** Confirm `agy --version` works in your shell, or export `AGY_BIN=/path/to/agy`.
 - **Auth or `/agy-usage` errors:** Run `agy` once to sign in, then retry `/agy-usage refresh`. If `GEMINI_API_KEY` is exported alongside a personal login, set `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal`.
 - **60s cooldown active:** Quota errors cool down only that model's pool (`claude-gpt`, `gemini`, or `other`) — switch to another pool to continue immediately, or wait 60s.
-- **Duplicate or missing MCP tools:** Use `/agy-mcp dedup` (especially with CC Switch) to skip servers already active in `agy` and stay within the ~20k-token eager schema budget.
+- **Duplicate or missing MCP tools:** Use `/agy-mcp dedup` (especially with CC Switch) to skip servers already active or disabled in `agy`; on `agy >= 1.5.26` direct client MCPs load lazily by default (set `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS` for servers you want loaded eagerly).
 - **Stale models or wedged session:** Run `/agy-reload` to refresh models, or `/agy-reset` to restart the current ACP session.
 
 ## Development

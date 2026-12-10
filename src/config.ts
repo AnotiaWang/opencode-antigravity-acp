@@ -20,8 +20,11 @@ export const DEFAULT_OUTPUT_LIMIT = 65536
 export interface ResolvedPluginConfig {
   readonly turbo: boolean
   readonly sandbox: boolean
+  readonly processPerSession: boolean
   readonly extraDirs: readonly string[]
   readonly passthroughMcpServers: readonly string[]
+  readonly eagerMcpServers: readonly string[]
+  readonly forceAllToolsEager: boolean
   readonly mcpPassthroughMode: AcpMcpPassthroughMode
   readonly defaultMode: AcpMode
   readonly steerEnabled: boolean
@@ -394,6 +397,10 @@ export function resolvePluginConfig(
   const optSandbox = parseBoolFlag(options?.sandbox)
   const sandbox = envSandbox ?? optSandbox ?? false
 
+  const envProcessPerSession = parseBoolFlag(env.ANTIGRAVITY_ACP_PROCESS_PER_SESSION)
+  const optProcessPerSession = parseBoolFlag(options?.processPerSession)
+  const processPerSession = envProcessPerSession ?? optProcessPerSession ?? false
+
   const envSteer = parseBoolFlag(env.ANTIGRAVITY_ACP_STEER)
   const optSteer = parseBoolFlag(options?.steer) ?? parseBoolFlag(options?.steerEnabled)
   const steerEnabled = envSteer ?? optSteer ?? true
@@ -403,6 +410,15 @@ export function resolvePluginConfig(
     ...parseStringList(options?.addDirs),
     ...parseStringList(env.ANTIGRAVITY_ACP_ADD_DIRS, path.delimiter),
   ])
+
+  const eagerMcpServers = uniqueStrings([
+    ...parseStringList(options?.eagerMcpServers),
+    ...parseStringList(env.ANTIGRAVITY_ACP_EAGER_MCP_SERVERS, ","),
+  ])
+
+  const envForceAllToolsEager = parseBoolFlag(env.ANTIGRAVITY_ACP_FORCE_ALL_TOOLS_EAGER)
+  const optForceAllToolsEager = parseBoolFlag(options?.forceAllToolsEager)
+  const forceAllToolsEager = envForceAllToolsEager ?? optForceAllToolsEager ?? false
 
   const optServerTokens = uniqueStrings([
     ...parseStringList(options?.passthroughMcpServers),
@@ -455,8 +471,11 @@ export function resolvePluginConfig(
   return {
     turbo,
     sandbox,
+    processPerSession,
     extraDirs,
     passthroughMcpServers,
+    eagerMcpServers,
+    forceAllToolsEager,
     mcpPassthroughMode,
     defaultMode,
     steerEnabled,

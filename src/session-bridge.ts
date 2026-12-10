@@ -23,8 +23,11 @@ import {
   formatAcpAutoReviewNote,
   isAcpSessionNotFound,
   isAgyVersionAtLeast,
+  needsAcpProcessPerSessionFallback,
   resolveAcpModelTarget,
   selectAcpAllowOption,
+  supportsAcpAudioPrompt,
+  supportsAcpMultimodalResourcePrompt,
   supportsAcpSystemPromptAppend,
   type AcpContentBlock,
   type AcpDiscoveredModel,
@@ -103,6 +106,7 @@ import {
   isCompactionCheckpointOnlyPrompt,
   isSyntheticRestartAfterError,
   isTransientNotFound404Chunk,
+  type AcpPromptMediaCapabilities,
   type ExtractedToolResult,
   type StreamTextState,
 } from "./history-sanitizer.js"
@@ -494,6 +498,7 @@ interface WarmSpare {
   cwd: string
   dangerouslySkipPermissions: boolean
   sandbox: boolean
+  processPerSession: boolean
   extraDirsKey: string
   holder: { owner?: BridgeSession }
 }
@@ -1018,6 +1023,12 @@ export class SessionBridgeManager {
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
   /**
+   * Flipped to `true` when single-process `agy acp` reports it lacks HTTP MCP
+   * support (`agy < 1.5.26` or explicit `mcpCapabilities.http: false`), so
+   * subsequent spawns automatically fall back to `--process-per-session`.
+   */
+  private legacyHttpMcpFallback = false
+  /**
    * OpenCode session IDs whose proc was installed by a background warm and
    * which have not run a real turn yet (LRU order, oldest first). Bounded by
    * MAX_IDLE_WARMED_SESSIONS so clicking across sessions can't accumulate
@@ -1426,6 +1437,49 @@ export class SessionBridgeManager {
       return Boolean((proc as any).supportsSystemPromptAppend())
     }
     return supportsAcpSystemPromptAppend((proc as any).agentCapabilities)
+  }
+
+  private shouldUseProcessPerSession(): boolean {
+    return this.pluginConfig.processPerSession || this.legacyHttpMcpFallback
+  }
+
+  private procNeedsProcessPerSessionFallback(proc: AcpProcess | undefined): boolean {
+    if (!proc) return false
+    return needsAcpProcessPerSessionFallback(
+      (proc as any).agentCapabilities,
+      (proc as any).agentVersion,
+    )
+  }
+
+  private procPromptMediaCapabilities(proc: AcpProcess | undefined): AcpPromptMediaCapabilities {
+    if (!proc) return {}
+    const audio =
+      typeof (proc as any).supportsAudioPrompt === "function"
+        ? Boolean((proc as any).supportsAudioPrompt())
+        : supportsAcpAudioPrompt((proc as any).agentCapabilities)
+    const multimodalResource =
+      typeof (proc as any).supportsMultimodalResourcePrompt === "function"
+        ? Boolean((proc as any).supportsMultimodalResourcePrompt())
+        : supportsAcpMultimodalResourcePrompt(
+            (proc as any).agentCapabilities,
+            (proc as any).agentVersion,
+          )
+    return {
+      audio,
+      video: multimodalResource,
+      pdf: multimodalResource,
+    }
+  }
+
+  private eagerMcpServersForLaunch(
+    mcpServers: readonly AcpMcpServer[],
+  ): readonly string[] | undefined {
+    if (this.pluginConfig.eagerMcpServers.length === 0 || mcpServers.length === 0) {
+      return undefined
+    }
+    const mountedNames = new Set(mcpServers.map((srv) => srv.name))
+    const matched = this.pluginConfig.eagerMcpServers.filter((name) => mountedNames.has(name))
+    return matched.length > 0 ? matched : undefined
   }
 
   /**
@@ -2485,59 +2539,80 @@ export class SessionBridgeManager {
       const dangerouslySkipPermissions = this.pluginConfig.defaultMode === "turbo"
       const sandbox = this.pluginConfig.sandbox
       const extraDirsKey = extraDirs.join("\0")
-      const holder: { owner?: BridgeSession } = {}
-      const proc = this.createProcFn({
-        cwd: this.defaultCwd,
-        dangerouslySkipPermissions,
-        sandbox,
-        ...(extraDirs.length > 0 ? { extraDirs } : {}),
-        onUpdate: (sid, update) => {
-          this.recordProcAvailableCompact(proc, sid, update)
-          const owner = holder.owner
-          if (owner?.proc === proc && owner.acpSessionId === sid) this.handleAcpUpdate(owner, update)
-        },
-        onPermissionRequest: (params) =>
-          holder.owner
-            ? this.handlePermissionRequest(holder.owner, params)
-            : Promise.resolve({ outcome: "cancelled" as const }),
-        onElicitation: (params) =>
-          holder.owner
-            ? this.handleElicitation(holder.owner, params)
-            : Promise.resolve({ action: "decline" as const }),
-        onExit: (code, signal, tail) => {
-          this.activeProcs.delete(proc)
-          const owner = holder.owner
-          if (owner && owner.proc === proc) {
-            // Claimed and installed: standard session cleanup. Otherwise the
-            // spare was superseded before install — just drop the slot.
-            this.handleProcExit(owner, proc, code, signal, tail)
-          } else if (this.warmSpare?.proc === proc) {
-            this.warmSpare = undefined
-          }
-        },
-      })
-      this.procTurboFlag.set(proc, dangerouslySkipPermissions)
-      this.activeProcs.add(proc)
-      try {
-        await proc.initialize()
-        if (this.disposed) throw new PluginDisposedError()
-        await this.authenticateProc(proc)
-        if (this.disposed) throw new PluginDisposedError()
-        if (proc.isClosed) throw new Error("warmed agy acp closed before use")
-        this.warmSpare = {
-          proc,
+      const spawnWarmProc = async (processPerSession: boolean): Promise<AcpProcess> => {
+        const holder: { owner?: BridgeSession } = {}
+        const proc = this.createProcFn({
           cwd: this.defaultCwd,
           dangerouslySkipPermissions,
           sandbox,
-          extraDirsKey,
-          holder,
-        }
-      } catch {
-        this.activeProcs.delete(proc)
+          ...(processPerSession ? { processPerSession: true } : {}),
+          ...(extraDirs.length > 0 ? { extraDirs } : {}),
+          onUpdate: (sid, update) => {
+            this.recordProcAvailableCompact(proc, sid, update)
+            const owner = holder.owner
+            if (owner?.proc === proc && owner.acpSessionId === sid) this.handleAcpUpdate(owner, update)
+          },
+          onPermissionRequest: (params) =>
+            holder.owner
+              ? this.handlePermissionRequest(holder.owner, params)
+              : Promise.resolve({ outcome: "cancelled" as const }),
+          onElicitation: (params) =>
+            holder.owner
+              ? this.handleElicitation(holder.owner, params)
+              : Promise.resolve({ action: "decline" as const }),
+          onExit: (code, signal, tail) => {
+            this.activeProcs.delete(proc)
+            const owner = holder.owner
+            if (owner && owner.proc === proc) {
+              // Claimed and installed: standard session cleanup. Otherwise the
+              // spare was superseded before install — just drop the slot.
+              this.handleProcExit(owner, proc, code, signal, tail)
+            } else if (this.warmSpare?.proc === proc) {
+              this.warmSpare = undefined
+            }
+          },
+        })
+        this.procTurboFlag.set(proc, dangerouslySkipPermissions)
+        this.activeProcs.add(proc)
         try {
-          await proc.dispose()
-        } catch {}
-        if (this.warmSpare?.proc === proc) this.warmSpare = undefined
+          await proc.initialize()
+          if (this.disposed) throw new PluginDisposedError()
+          if (!processPerSession && this.procNeedsProcessPerSessionFallback(proc)) {
+            this.legacyHttpMcpFallback = true
+            this.intentionallyDisposed.add(proc)
+            this.activeProcs.delete(proc)
+            try {
+              await proc.dispose()
+            } catch {}
+            return spawnWarmProc(true)
+          }
+          await this.authenticateProc(proc)
+          if (this.disposed) throw new PluginDisposedError()
+          if (proc.isClosed) throw new Error("warmed agy acp closed before use")
+          this.warmSpare = {
+            proc,
+            cwd: this.defaultCwd,
+            dangerouslySkipPermissions,
+            sandbox,
+            processPerSession,
+            extraDirsKey,
+            holder,
+          }
+          return proc
+        } catch (err) {
+          this.intentionallyDisposed.add(proc)
+          this.activeProcs.delete(proc)
+          try {
+            await proc.dispose()
+          } catch {}
+          if (this.warmSpare?.proc === proc) this.warmSpare = undefined
+          throw err
+        }
+      }
+      try {
+        await spawnWarmProc(this.shouldUseProcessPerSession())
+      } catch {
+        // Warm spare is best-effort; foreground turns spawn directly on demand.
       }
     })()
     this.warmSpareLock = p.finally(() => {
@@ -3761,6 +3836,8 @@ export class SessionBridgeManager {
   ): Promise<{
     readonly mcpServers: AcpMcpServer[]
     readonly systemPromptAppend: string | undefined
+    readonly eagerMcpServers: readonly string[] | undefined
+    readonly forceAllToolsEager: boolean
     readonly appliedSignature: string
     readonly appliedApiInstructions: ReadonlyMap<string, string> | undefined
     readonly appliedApiFromLiveList: boolean
@@ -3792,6 +3869,8 @@ export class SessionBridgeManager {
       relayUrl,
       resolvedMcps,
     )
+    const eagerMcpServers = this.eagerMcpServersForLaunch(mcpServers)
+    const forceAllToolsEager = this.pluginConfig.forceAllToolsEager
     const observedApiVersion = s.apiInstructionsVersion
     const resolvedApi =
       s.codeModeEnabled && s.systemPromptAppendSupported
@@ -3804,6 +3883,8 @@ export class SessionBridgeManager {
     return {
       mcpServers,
       systemPromptAppend,
+      eagerMcpServers,
+      forceAllToolsEager,
       appliedSignature,
       appliedApiInstructions,
       appliedApiFromLiveList,
@@ -3873,6 +3954,8 @@ export class SessionBridgeManager {
           cwd: s.cwd,
           mcpServers: launch.mcpServers,
           ...(launch.systemPromptAppend ? { systemPromptAppend: launch.systemPromptAppend } : {}),
+          ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
+          ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
         })
         candidateId = res?.sessionId ? String(res.sessionId) : undefined
         checkCurrent()
@@ -4075,6 +4158,28 @@ export class SessionBridgeManager {
       let proc: AcpProcess
       let claimedSpare = false
       let reusedLiveProc = false
+      const wantProcessPerSession = this.shouldUseProcessPerSession()
+      let procUsedProcessPerSession = wantProcessPerSession
+      const createSessionProc = (processPerSession: boolean): AcpProcess => {
+        const created = this.createProcFn({
+          cwd: s.cwd,
+          dangerouslySkipPermissions: startTurbo,
+          sandbox: this.pluginConfig.sandbox,
+          ...(processPerSession ? { processPerSession: true } : {}),
+          ...(extraDirs.length > 0 ? { extraDirs } : {}),
+          onUpdate: (sid, update) => {
+            this.recordProcAvailableCompact(created, sid, update)
+            if (s.proc === created && s.acpSessionId === sid) this.handleAcpUpdate(s, update)
+          },
+          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+          onElicitation: (params) => this.handleElicitation(s, params),
+          onExit: (code, signal, tail) => {
+            this.handleProcExit(s, created, code, signal, tail, disposedByBridge)
+          },
+        })
+        this.procTurboFlag.set(created, startTurbo)
+        return created
+      }
       const spare = this.warmSpare
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
@@ -4085,30 +4190,17 @@ export class SessionBridgeManager {
         spare.cwd === s.cwd &&
         spare.dangerouslySkipPermissions === startTurbo &&
         spare.sandbox === this.pluginConfig.sandbox &&
+        spare.processPerSession === wantProcessPerSession &&
         spare.extraDirsKey === extraDirsKey &&
         !spare.holder.owner
       ) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
+        procUsedProcessPerSession = spare.processPerSession
         claimedSpare = true
       } else {
-        proc = this.createProcFn({
-          cwd: s.cwd,
-          dangerouslySkipPermissions: startTurbo,
-          sandbox: this.pluginConfig.sandbox,
-          ...(extraDirs.length > 0 ? { extraDirs } : {}),
-          onUpdate: (sid, update) => {
-            this.recordProcAvailableCompact(proc, sid, update)
-            if (s.proc === proc && s.acpSessionId === sid) this.handleAcpUpdate(s, update)
-          },
-          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-          onElicitation: (params) => this.handleElicitation(s, params),
-          onExit: (code, signal, tail) => {
-            this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
-          },
-        })
-        this.procTurboFlag.set(proc, startTurbo)
+        proc = createSessionProc(wantProcessPerSession)
       }
       this.activeProcs.add(proc)
 
@@ -4132,6 +4224,37 @@ export class SessionBridgeManager {
         let launch = await this.prepareAcpSessionLaunch(s, proc)
         if (this.disposed) throw new PluginDisposedError()
         throwIfStale()
+        // Legacy agy (< 1.5.26) requires --process-per-session for HTTP MCP
+        // servers (`oc` relay or remote HTTP passthrough). If a single-process
+        // spawn reported no HTTP MCP support, transparently respawn with
+        // `--process-per-session` and cache the fallback for future spawns.
+        const needsHttpMcp = launch.mcpServers.some((srv) => "type" in srv && srv.type === "http")
+        if (
+          needsHttpMcp &&
+          !procUsedProcessPerSession &&
+          this.procNeedsProcessPerSessionFallback(proc)
+        ) {
+          this.legacyHttpMcpFallback = true
+          this.intentionallyDisposed.add(proc)
+          this.activeProcs.delete(proc)
+          if (s.proc === proc) s.proc = undefined
+          try {
+            await proc.dispose()
+          } catch {}
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+          proc = createSessionProc(true)
+          procUsedProcessPerSession = true
+          this.activeProcs.add(proc)
+          await proc.initialize()
+          if (this.disposed) throw new PluginDisposedError()
+          await this.authenticateProc(proc)
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+          launch = await this.prepareAcpSessionLaunch(s, proc)
+          if (this.disposed) throw new PluginDisposedError()
+          throwIfStale()
+        }
         let appliedSignature = launch.appliedSignature
 
         await s.lostStorageCleanup
@@ -4165,6 +4288,8 @@ export class SessionBridgeManager {
                 ...(launch.systemPromptAppend
                   ? { systemPromptAppend: launch.systemPromptAppend }
                   : {}),
+                ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
+                ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
               })
               this.capturePlanTier(res)
               throwIfStale()
@@ -4205,6 +4330,8 @@ export class SessionBridgeManager {
                 cwd: s.cwd,
                 mcpServers: launch.mcpServers,
                 systemPromptAppend: launch.systemPromptAppend,
+                ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
+                ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
               })
               const id = result?.sessionId
               if (typeof id === "string" && id.trim() && id !== source.id &&
@@ -4267,6 +4394,8 @@ export class SessionBridgeManager {
             ...(launch.systemPromptAppend
               ? { systemPromptAppend: launch.systemPromptAppend }
               : {}),
+            ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
+            ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
           })
           this.capturePlanTier(res)
           if (res?.sessionId) {
@@ -4302,6 +4431,8 @@ export class SessionBridgeManager {
               ...(launch.systemPromptAppend
                 ? { systemPromptAppend: launch.systemPromptAppend }
                 : {}),
+              ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
+              ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
             })
             this.capturePlanTier(res)
             if (res?.sessionId) {
@@ -5917,10 +6048,6 @@ export class SessionBridgeManager {
     cwd = cwd || this.defaultCwd
 
     const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
-    const promptBlocks =
-      nonSystemTurnCount > 1
-        ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
-        : buildThinAcpPromptBlocks(options.prompt)
 
     let streamController: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
     let openTextId: string | undefined
@@ -5952,6 +6079,7 @@ export class SessionBridgeManager {
       cwd,
       dangerouslySkipPermissions: false,
       sandbox: this.pluginConfig.sandbox,
+      ...(this.pluginConfig.processPerSession ? { processPerSession: true } : {}),
       onUpdate: (_sid, update) => {
         if (finished || !streamController) return
         if (update.sessionUpdate === "usage_update") {
@@ -6081,10 +6209,19 @@ export class SessionBridgeManager {
     }
     options.abortSignal?.addEventListener("abort", onStartupAbort, { once: true })
 
+    let promptBlocks: AcpContentBlock[]
     try {
       await proc.initialize()
       if (this.disposed) throw new PluginDisposedError()
       options.abortSignal?.throwIfAborted()
+      const mediaCapabilities = this.procPromptMediaCapabilities(proc)
+      promptBlocks =
+        nonSystemTurnCount > 1
+          ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
+              maxChars: 16_000,
+              mediaCapabilities,
+            })
+          : buildThinAcpPromptBlocks(options.prompt, { mediaCapabilities })
       await this.authenticateProc(proc)
       if (this.disposed) throw new PluginDisposedError()
       options.abortSignal?.throwIfAborted()
@@ -6788,9 +6925,17 @@ export class SessionBridgeManager {
           const useHandoff = needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
           const stripCompactionCheckpoint = !useHandoff && !hadFreshStart && s.acpSessionHasDispatchedPrompt === true
           const activeUserCount = useHandoff && firstForkTurn ? await bridge.forkHandoffUserCount(s) : undefined
+          const mediaCapabilities = bridge.procPromptMediaCapabilities(proc)
           const blocks = useHandoff
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000, activeUserCount })
-            : buildThinAcpPromptBlocks(options.prompt, { stripCompactionCheckpoint })
+            ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
+                maxChars: 16_000,
+                activeUserCount,
+                mediaCapabilities,
+              })
+            : buildThinAcpPromptBlocks(options.prompt, {
+                stripCompactionCheckpoint,
+                mediaCapabilities,
+              })
           const observedApiVersion = s.apiInstructionsVersion
           const liveApi = s.codeModeEnabled && bridge.procSupportsSystemPromptAppend(proc) &&
             bridge.isApiInstructionsDirty(s) ? await bridge.fetchLiveApiInstructions(s) : undefined

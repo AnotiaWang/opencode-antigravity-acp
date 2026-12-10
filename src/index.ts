@@ -116,7 +116,7 @@ export function buildModelEntries(
     settings: { antigravityBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
-      input: ["text", "image"],
+      input: ["text", "image", "audio", "video", "pdf"],
       output: ["text"],
     },
     variants: m.variants.map((v) => ({ id: v.id })),
@@ -130,6 +130,9 @@ export function buildModelEntries(
 
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
   let hasImage = false
+  let hasAudio = false
+  let hasVideo = false
+  let hasPdf = false
   let hasAttachment = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
@@ -146,12 +149,18 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
     for (const part of msg.content) {
       if (part?.type === "media" || part?.type === "file") {
         hasAttachment = true
-        const mime = String(part?.media?.mediaType ?? part?.mediaType ?? "")
+        const mime = String(part?.media?.mediaType ?? part?.mediaType ?? "").split(";")[0].trim().toLowerCase()
         if (mime.startsWith("image/")) hasImage = true
+        else if (mime.startsWith("audio/")) hasAudio = true
+        else if (mime.startsWith("video/")) hasVideo = true
+        else if (mime === "application/pdf") hasPdf = true
       }
     }
   }
   if (hasImage) return "Image message"
+  if (hasAudio) return "Audio message"
+  if (hasVideo) return "Video message"
+  if (hasPdf) return "PDF document"
   if (hasAttachment) return "Attachment"
   return undefined
 }
@@ -231,7 +240,7 @@ export function formatMcpStatusNotice(
     }
   }
   lines.push(
-    "Note: agy acp enforces a shared ~20k-token eager schema budget across direct MCP servers (excess tools are dropped). Use `dedup` to auto-skip servers already active or explicitly disabled in agy, or `manual` for high-frequency servers only.",
+    "Note: agy acp >= 1.5.26 loads direct client MCP schemas lazily via call_mcp_tool by default (use ANTIGRAVITY_ACP_EAGER_MCP_SERVERS or eagerMcpServers to opt specific servers into eager loading; older agy < 1.5.26 shares a ~20k-token eager schema budget). Use `dedup` to auto-skip servers already active or explicitly disabled in agy.",
     "Usage: /agy-mcp [list | mode <off|manual|dedup|all> | off | manual | dedup | all | on <name> | off <name> | toggle <name> | clear]",
   )
   return lines.join("\n")

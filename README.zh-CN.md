@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.25-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.27-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -31,7 +31,7 @@ opencode service restart
 
 ## 服务条款合规与认证
 
-本插件**仅**驱动 Google 官方本地 `agy acp --stdio --process-per-session --disable-telemetry` 服务（与 Zed ACP、T3 Code 采用相同的官方 harness 架构）：
+本插件**仅**驱动 Google 官方本地 `agy acp --stdio --disable-telemetry` 服务（`agy >= 1.5.26` 默认单进程支持 HTTP MCP，旧版 `agy < 1.5.26` 自动回退 `--process-per-session`；与 Zed ACP、T3 Code 采用相同的官方 harness 架构）：
 
 - **零凭据抓取或伪造：** 从不读取 OAuth 存储、不篡改 `agy` 请求头、不重放私有 HTTP 接口。
 - **轻量化 ACP 提示词隔离：** 清空 `input.system = []`，避免把外层 agent 提示词、`AGENTS.md`、skills 或工具 schema 注入 `agy`。在 **+ Code Mode** 下，仅通过 `agy acp` 官方的 `_meta.antigravity.systemPrompt.append` 通道传递去重后的 OpenCode 动态 `core/codemode` 工具目录与客户端附加的 `api/*` 会话指令（如 OpenChamber Lead 模式、brief、UI guidance、checkout、memory），并在会话中途增量同步变更（在 **Pure ACP** 或不支持 `systemPrompt.append` 的旧版 `agy` 中保持严格零注入）。跨模型或模式切换时会开启新的 ACP 会话，并以纯文本方式衔接历史（`[Historical user]` / `[Historical assistant]`，上限 16k 字符——绝不重放工具调用或思考过程）。
@@ -57,12 +57,12 @@ opencode service restart
 | :--- | :--- |
 | `off` | 不向 `agy acp` 直连任何 OpenCode MCP 服务。 |
 | `manual` *（默认）* | 仅直连手动勾选的服务（自动从 `oc` 中转中排除以防重复注入），并对 `agy` 中已启用的服务标出 `in agy` 标识。 |
-| `dedup` | 适用于 **CC Switch** 或共享 MCP 配置场景。自动发现 `agy` 全局、工作区（`.agents`/`.agent`/`_agents`/`_agent`）及已启用插件中已启用与显式禁用的 MCP 配置，按层级匹配去重（归一化名称 → 远程 URL，含跨传输 `mcp-remote <url>` → 规范化 stdio 命令与参数）。自动直连未在 `agy` 配置的 OpenCode MCP，同时跳过 `agy` 已启用及显式禁用的服务（防止把 `agy` 侧关掉的大体积 MCP 倒灌进 ~20k token 急切 schema 预算，同时保留 `agy` 禁用项在 Code Mode 中按需调用），保持 `ctx.mcp` 只读，并在 `oc` 中转中过滤 `agy` 已启用重复项与直连 `<server>_*` 工具。 |
+| `dedup` | 适用于 **CC Switch** 或共享 MCP 配置场景。自动发现 `agy` 全局、工作区（`.agents`/`.agent`/`_agents`/`_agent`）及已启用插件中已启用与显式禁用的 MCP 配置，按层级匹配去重（归一化名称 → 远程 URL，含跨传输 `mcp-remote <url>` → 规范化 stdio 命令与参数）。自动直连未在 `agy` 配置的 OpenCode MCP，同时跳过 `agy` 已启用及显式禁用的服务（防止把 `agy` 侧关掉的 MCP 倒灌进会话，同时保留 `agy` 禁用项在 Code Mode 中按需调用），保持 `ctx.mcp` 只读，并在 `oc` 中转中过滤 `agy` 已启用重复项与直连 `<server>_*` 工具。 |
 | `all` | 无论 `agy` 是否重复，均直连全部已启用的 OpenCode MCP 服务（并从 `oc` 中转中排除）。 |
 
 远程 HTTP MCP 工具 schema（连同 `oc` 中转 schema）会经由插件的认证本地回环代理自动做 Gemini 兼容性清理，自动移除非法空 `enum` 条目并补齐 `type: "array"` 缺失的 `items` 定义，并对非 `tools/list` 流量保持透明流式透传。
 
-> `agy acp` 对直连 MCP 共享约 20k token 的急切加载 schema 预算——建议优先使用 `dedup` 或 `manual`，避免工具被截断丢弃。
+> 在 `agy >= 1.5.26` 上，客户端直连 MCP 默认通过 `call_mcp_tool` 懒加载（如需将特定已挂载服务设为急切加载，可配置 `eagerMcpServers` / `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS` 或 `forceAllToolsEager`）。在旧版 `agy < 1.5.26` 上，直连 MCP 共享约 20k token 的急切 schema 预算——建议优先使用 `dedup` 或 `manual` 避免重复或工具被截断。
 
 ### 回合中段 `steer` 支持
 
@@ -78,7 +78,7 @@ opencode service restart
 ### Desktop GUI、原生工具卡与安全机制
 
 - **`ACP` 状态胶囊与弹窗：** 选中模型时预热 `agy acp`（`Standby` → `Starting...` → `Connected`），通过 OpenCode v2 的 `gui-experimental` API 提供审批模式、ACP/Code Mode、MCP 开关、按需额度条与模型重载，不影响其他 provider。
-- **动态模型与思考档位发现：** 从 `agy acp` 动态拉取可用模型与每模型推理档位（支持 `low`、`medium`、`high`、`xhigh`），缓存 6 小时，可通过 `/agy-reload` 强制刷新。
+- **动态模型、多模态输入与思考档位发现：** 从 `agy acp` 动态拉取可用模型与每模型推理档位（支持 `low`、`medium`、`high`、`xhigh`），缓存 6 小时，可通过 `/agy-reload` 强制刷新。全版本原生透传图片附件，并在 `agy >= 1.5.27` 上支持内联音频（`audio/*`）与嵌入视频（`video/*`）/ PDF（`application/pdf`）多模态输入（旧版 `agy` 自动文本降级，畸形/超限媒体返回 `-32602` 且不触发无效重试）。
 - **原生工具卡与交互桥接：** 将常见 `agy` 工具（`run_command`、`read_file`、`write_to_file`、`edit_file`、`grep_search`、`find_by_name`、`list_dir`、`read_url_content`、`search_web` 等）映射为 OpenCode 原生工具卡（`bash`、`read`、`write`、`edit`、`grep`、`glob`、`list`、`webfetch`；可设 `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` 关闭），并将 `ask_question` 与审批弹窗桥接到 OpenCode 原生 UI。
 - **多段编辑（`agy` 1.5.22+）：** 单张编辑卡保留 `edit_file` 的全部替换片段与最终 diff；OpenChamber 和 OpenCode Desktop 审批框展示每段拟议改动，沿用现有 `antigravity.edit` 权限规则。注：OpenCode TUI 审批框目前不渲染带命名空间操作的 diff。
 - **子会话委派与原生进度追踪：** 在 `+ Code Mode` 下优先引导通用子任务使用 OpenCode 原生 `subagent`（`mcp_oc_subagent`），以获得宿主完整子会话实时 UI 与取消能力；保留 `agy` 原生 `invoke_subagent` 用于 Antigravity 专属能力（`research`、`image-generator`、`workspace: "branch"`、`send_message`）。调用 `invoke_subagent` 时，工具卡完成后即确认派发，插件会增量监听 `agy` 的 `transcript.jsonl` 日志，将子 Agent 步骤序号、工具名与完成状态流式推送到思考区；日志不可用时仍不影响父会话正常返回结果。
@@ -106,10 +106,13 @@ opencode service restart
 | :--- | :--- | :--- | :--- |
 | `ANTIGRAVITY_ACP_TURBO` *（别名：`ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS`）* | `turbo` *（别名：`dangerouslySkipPermissions`）* | `false` | 设为 `1`/`true` 时以 `Turbo` 模式启动（`--dangerously-skip-permissions`，绕过 `Auto` 沙箱）。 |
 | `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | `false` | 设为 `1`/`true` 时向 `agy acp` 传入 `--sandbox`。 |
+| `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` | `processPerSession` | `false` | 设为 `1`/`true` 时即使在 `agy >= 1.5.26` 也强制传入 `--process-per-session`（旧版 `agy < 1.5.26` 需要 HTTP MCP 时会自动回退）。 |
 | `ANTIGRAVITY_ACP_STEER` | `steer` *（别名：`steerEnabled`）* | `true` | 设为 `0`/`false`/`off` 时关闭回合中段 `steer` 取消（新消息会等待本轮结束）。 |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *（别名：`addDirs`）* | `[]` | 额外 `--add-dir` 路径（环境变量按 `PATH` 分隔，或传数组；OpenCode worktree 已自动包含）。 |
 | `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *（别名：`mcpMode`）* | `"manual"` | 直连 MCP 模式：`off`（`none`）、`manual`、`dedup`（`unique`、`auto`）或 `all`（`*`）。 |
 | `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` *（别名：`mcpServers`）* | `[]` | `manual` 模式白名单（逗号分隔或数组；支持单值简写 `dedup`、`*`/`all`、`off`）。 |
+| `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS` | `eagerMcpServers` | `[]` | 通过 `_meta.antigravity.eagerMcpServers` 指定在 `agy >= 1.5.26` 上保持急切加载 schema 的已挂载 MCP 名称（逗号分隔或数组）。 |
+| `ANTIGRAVITY_ACP_FORCE_ALL_TOOLS_EAGER` | `forceAllToolsEager` | `false` | 设为 `1`/`true` 时在 `session/new`、`session/resume` 与 `session/fork` 中传入 `_meta.antigravity.forceAllToolsEager: true`。 |
 | `ANTIGRAVITY_ACP_CONTEXT_LIMIT` | `contextLimit` *（别名：`modelContextLimit`）* | `1048576` | 默认模型上下文窗口（token 数，支持正整数或 `"200k"`、`"1m"`、`"128_000"` 简写）。 |
 | `ANTIGRAVITY_ACP_CONTEXT_LIMITS` | `contextLimits` *（别名：`modelContextLimits`）* | `{}` | 按模型或 `*` 通配符配置上下文上限（优先级：精确 ID > 最具体通配符 > `contextLimit` > `1048576`）。环境变量支持 JSON 或 `pattern=value` 列表（如 `claude-*=200k,gemini-*=1m`），并覆盖合并到选项中。 |
 | `ANTIGRAVITY_ACP_OUTPUT_LIMIT` | `outputLimit` *（别名：`modelOutputLimit`）* | `65536` | 默认模型最大输出 token 数（同样支持数字/`k`/`m` 简写）。 |
@@ -146,7 +149,7 @@ opencode service restart
 - **找不到 `agy`：** 确认终端中 `agy --version` 可正常运行，或导出 `AGY_BIN=/path/to/agy`。
 - **认证或 `/agy-usage` 报错：** 在终端运行一次 `agy` 完成登录，再重试 `/agy-usage refresh`。若同时导出了 `GEMINI_API_KEY` 但希望走个人订阅登录，请设置 `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal`。
 - **触发 60 秒冷却：** 额度错误仅冷却对应模型的额度池（`claude-gpt`、`gemini` 或 `other`）——可切换到其他额度池模型立即继续，或等待 60 秒。
-- **MCP 工具重复或缺失：** 建议使用 `/agy-mcp dedup`（尤其是配合 CC Switch 时），自动跳过 `agy` 已启用的服务并控制在约 20k token 的急切 schema 预算内。
+- **MCP 工具重复或缺失：** 建议使用 `/agy-mcp dedup`（尤其是配合 CC Switch 时）自动跳过 `agy` 已启用或已禁用的服务；在 `agy >= 1.5.26` 上直连 MCP 默认走懒加载（如需急切加载特定服务可设置 `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS`）。
 - **模型列表过期或会话卡住：** 运行 `/agy-reload` 刷新模型列表，或运行 `/agy-reset` 重启当前 ACP 会话。
 
 ## 本地开发

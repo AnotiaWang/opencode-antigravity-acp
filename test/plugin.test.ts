@@ -1026,15 +1026,15 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(businessEnv.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
   })
 
-  test("buildAgySpawnArgs passes --disable-telemetry by default", () => {
+  test("buildAgySpawnArgs passes --disable-telemetry by default and omits --process-per-session unless opted in", () => {
     expect(buildAgySpawnArgs()).toEqual([
       "acp",
       "--stdio",
-      "--process-per-session",
       "--disable-telemetry",
     ])
     expect(
       buildAgySpawnArgs({
+        processPerSession: true,
         dangerouslySkipPermissions: true,
         extraDirs: ["/repo/a", "", "/repo/b"],
       }),
@@ -1052,7 +1052,6 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(buildAgySpawnArgs({ disableTelemetry: false })).toEqual([
       "acp",
       "--stdio",
-      "--process-per-session",
     ])
   })
 
@@ -1079,7 +1078,6 @@ describe("History sanitizer & cross-model context handoff", () => {
       expect(JSON.parse(fs.readFileSync(argsFile, "utf8"))).toEqual([
         "acp",
         "--stdio",
-        "--process-per-session",
         "--disable-telemetry",
       ])
     } finally {

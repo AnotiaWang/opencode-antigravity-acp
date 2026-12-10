@@ -222,8 +222,11 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
     expect(resolvePluginConfig(undefined, {})).toEqual({
       turbo: false,
       sandbox: false,
+      processPerSession: false,
       extraDirs: [],
       passthroughMcpServers: [],
+      eagerMcpServers: [],
+      forceAllToolsEager: false,
       mcpPassthroughMode: "manual",
       defaultMode: "auto",
       steerEnabled: true,
@@ -243,8 +246,11 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
     expect(fromOptions).toEqual({
       turbo: true,
       sandbox: true,
+      processPerSession: false,
       extraDirs: ["/repo/a", "/repo/b"],
       passthroughMcpServers: ["context7", "github"],
+      eagerMcpServers: [],
+      forceAllToolsEager: false,
       mcpPassthroughMode: "manual",
       defaultMode: "turbo",
       steerEnabled: true,
@@ -265,8 +271,11 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
     expect(envOverride).toEqual({
       turbo: false,
       sandbox: false,
+      processPerSession: false,
       extraDirs: ["/x", "/y"],
       passthroughMcpServers: ["linear", "context7"],
+      eagerMcpServers: [],
+      forceAllToolsEager: false,
       mcpPassthroughMode: "dedup",
       defaultMode: "auto",
       steerEnabled: true,
@@ -308,22 +317,21 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
     })
   })
 
-  test("buildAgySpawnArgs includes --sandbox and --dangerously-skip-permissions only when requested", () => {
+  test("buildAgySpawnArgs includes --process-per-session, --sandbox, and --dangerously-skip-permissions only when requested", () => {
     expect(buildAgySpawnArgs()).toEqual([
       "acp",
       "--stdio",
-      "--process-per-session",
       "--disable-telemetry",
     ])
     expect(buildAgySpawnArgs({ sandbox: true })).toEqual([
       "acp",
       "--stdio",
-      "--process-per-session",
       "--disable-telemetry",
       "--sandbox",
     ])
     expect(
       buildAgySpawnArgs({
+        processPerSession: true,
         dangerouslySkipPermissions: true,
         sandbox: false,
         extraDirs: ["/extra/one", "/extra/two"],

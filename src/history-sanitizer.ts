@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto"
+import { pathToFileURL } from "node:url"
 import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
-import { isAcpSessionNotFound, type AcpContentBlock } from "./acp-client.js"
+import { isAcpInvalidParams, isAcpSessionNotFound, type AcpContentBlock } from "./acp-client.js"
 import type { McpToolResultContentBlock } from "./mcp-relay.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
@@ -885,12 +886,70 @@ function findTrailingUserMessageRange(
   return { startIdx, endIdx }
 }
 
+export interface AcpPromptMediaCapabilities {
+  /** Whether the ACP server accepts inline `audio` blocks (`agy >= 1.5.27`). */
+  readonly audio?: boolean
+  /** Whether the ACP server accepts embedded `video/*` resource blobs (`agy >= 1.5.27`). */
+  readonly video?: boolean
+  /** Whether the ACP server accepts embedded `application/pdf` resource blobs (`agy >= 1.5.27`). */
+  readonly pdf?: boolean
+}
+
+function normalizeBaseMimeType(raw: string): string {
+  return raw.split(";")[0].trim().toLowerCase()
+}
+
+function defaultAttachmentFilename(baseMime: string): string {
+  if (baseMime === "application/pdf") return "document.pdf"
+  if (baseMime.startsWith("video/")) {
+    const ext = baseMime.slice("video/".length).replace(/[^a-z0-9]/g, "")
+    return ext ? `video.${ext}` : "video.mp4"
+  }
+  if (baseMime.startsWith("audio/")) {
+    const ext = baseMime.slice("audio/".length).replace(/[^a-z0-9]/g, "")
+    return ext ? `audio.${ext}` : "audio.bin"
+  }
+  return "attachment.bin"
+}
+
+export function buildAttachmentResourceUri(filename: string | undefined, baseMime: string): string {
+  const trimmed = filename?.trim()
+  if (trimmed) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+      return trimmed
+    }
+    if (trimmed.startsWith("/")) {
+      try {
+        return pathToFileURL(trimmed).href
+      } catch {}
+    }
+    if (/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+      const normalized = trimmed.replace(/\\/g, "/")
+      const encoded = normalized
+        .split("/")
+        .map((seg, idx) => (idx === 0 ? seg : encodeURIComponent(seg)))
+        .join("/")
+      return `file:///${encoded}`
+    }
+    const safeSegments = trimmed
+      .replace(/\\/g, "/")
+      .split("/")
+      .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..")
+      .map((seg) => encodeURIComponent(seg))
+    if (safeSegments.length > 0) {
+      return `attachment:///${safeSegments.join("/")}`
+    }
+  }
+  return `attachment:///${encodeURIComponent(defaultAttachmentFilename(baseMime))}`
+}
+
 function appendUserMessageBlocks(
   msg: LanguageModelV3Prompt[number],
   blocks: AcpContentBlock[],
   options?: {
     readonly stripCompactionCheckpoint?: boolean
     readonly hasSubsequentUserMessage?: boolean
+    readonly mediaCapabilities?: AcpPromptMediaCapabilities
   },
 ): void {
   if (msg.role !== "user") return
@@ -919,8 +978,29 @@ function appendUserMessageBlocks(
       }
     } else if (part.type === "file") {
       const b64 = fileDataToBase64(part.data)
-      if (part.mediaType.startsWith("image/") && b64) {
-        blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
+      const baseMime = normalizeBaseMimeType(part.mediaType)
+      if (baseMime.startsWith("image/") && b64) {
+        blocks.push({ type: "image", data: b64, mimeType: baseMime })
+      } else if (baseMime.startsWith("audio/") && b64 && options?.mediaCapabilities?.audio) {
+        blocks.push({ type: "audio", data: b64, mimeType: baseMime })
+      } else if (baseMime.startsWith("video/") && b64 && options?.mediaCapabilities?.video) {
+        blocks.push({
+          type: "resource",
+          resource: {
+            uri: buildAttachmentResourceUri(part.filename, baseMime),
+            mimeType: baseMime,
+            blob: b64,
+          },
+        })
+      } else if (baseMime === "application/pdf" && b64 && options?.mediaCapabilities?.pdf) {
+        blocks.push({
+          type: "resource",
+          resource: {
+            uri: buildAttachmentResourceUri(part.filename, baseMime),
+            mimeType: baseMime,
+            blob: b64,
+          },
+        })
       } else {
         blocks.push({
           type: "text",
@@ -950,7 +1030,10 @@ function appendUserMessageBlocks(
  */
 export function buildThinAcpPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly stripCompactionCheckpoint?: boolean },
+  options?: {
+    readonly stripCompactionCheckpoint?: boolean
+    readonly mediaCapabilities?: AcpPromptMediaCapabilities
+  },
 ): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
@@ -978,6 +1061,7 @@ export function buildThinAcpPromptBlocks(
       appendUserMessageBlocks(nonSystem[i], blocks, {
         stripCompactionCheckpoint: options?.stripCompactionCheckpoint,
         hasSubsequentUserMessage,
+        mediaCapabilities: options?.mediaCapabilities,
       })
     }
   }
@@ -1087,7 +1171,11 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number; readonly activeUserCount?: number },
+  options?: {
+    readonly maxChars?: number
+    readonly activeUserCount?: number
+    readonly mediaCapabilities?: AcpPromptMediaCapabilities
+  },
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -1144,7 +1232,9 @@ export function buildTextOnlyHandoffPromptBlocks(
 
   if (range && activeStart !== undefined) {
     for (let i = activeStart; i <= range.endIdx; i++) {
-      appendUserMessageBlocks(nonSystem[i], blocks)
+      appendUserMessageBlocks(nonSystem[i], blocks, {
+        mediaCapabilities: options?.mediaCapabilities,
+      })
     }
   }
 
@@ -1631,7 +1721,7 @@ export function buildLocalCompactionSummary(
  */
 export function isNonRetryableAcpError(error: unknown): boolean {
   if (!error) return false
-  if (isAcpSessionNotFound(error)) return true
+  if (isAcpSessionNotFound(error) || isAcpInvalidParams(error)) return true
   const parts: string[] = []
   if (typeof error === "string") {
     parts.push(error)
@@ -1659,7 +1749,7 @@ export function isNonRetryableAcpError(error: unknown): boolean {
   if (!combined) return false
   return (
     API_ERROR_ABORT_PATTERN.test(combined) ||
-    /\(ACP code -32002\)/.test(combined) ||
+    /\(ACP code -(?:32002|32602)\)/.test(combined) ||
     /AgyNotFoundError|PluginDisposedError|not found.*agy|ENOENT|quota|rate.?limit|usage.?limit|\b429\b|\b403\b|unauthorized|unauthenticated/i.test(
       combined,
     )
