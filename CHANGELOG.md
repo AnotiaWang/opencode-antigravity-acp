@@ -5,6 +5,46 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.12 - 2026-12-10
+
+### 更新内容
+
+- **适配 `agy 1.5.27` ACP 多模态输入（音频、视频、PDF）与 `-32602` 非重试处理**：
+  - `src/acp-client.ts` 扩展 `AcpContentBlock` 支持内联 `audio` 块与 `resource` 嵌入二进制资源块，新增 `supportsAcpAudioPrompt()`、`supportsAcpEmbeddedContextPrompt()`、`supportsAcpMultimodalResourcePrompt()` 及 `isAcpInvalidParams()`（识别 JSON-RPC `-32602`）；
+  - `src/history-sanitizer.ts` 新增 `buildAttachmentResourceUri()`，并在 `buildThinAcpPromptBlocks()` / `buildTextOnlyHandoffPromptBlocks()` 中按 `agy` 实测能力将 `audio/*` 转为内联 `audio` 块、将 `video/*` 与 `application/pdf` 转为 `resource` 嵌入资源块（自动剥离 `; codecs=...` 等 MIME 参数；旧版 `agy < 1.5.27` 自动优雅降级为 `[Attached file: ...]` 文本占位符），同时在 `isNonRetryableAcpError()` 中将 `-32602`（畸形或超限媒体）标记为不可重试错误；
+  - `src/session-bridge.ts` 在主对话 `doStream` 与隔离 `doGenerate` 路径均透传探测到的多模态能力，且遇到 `-32602` 时保持健康 ACP 会话与熔断器状态不受影响；
+  - `src/index.ts` 将模型 `capabilities.input` 扩展为 `["text", "image", "audio", "video", "pdf"]`，并补齐音频/视频/PDF 附件的本地回退标题。
+- **适配 `agy 1.5.26` 默认单进程 HTTP MCP（`mcpCapabilities.http`），减少一半 `agy` 子进程开销**：
+  - `src/acp-client.ts` 的 `buildAgySpawnArgs()` 默认不再强制传入 `--process-per-session`（由插件本身的 1 session = 1 `AcpProcess` 隔离直接承载单进程 HTTP MCP，避免每会话额外 fork 一个 `agy --worker` 进程），并新增 `supportsAcpHttpMcp()` 与 `needsAcpProcessPerSessionFallback()`；
+  - `src/session-bridge.ts` 在 `ensureAcpSession()` 与 `ensureWarmSpare()` 中自动探测单进程是否支持 HTTP MCP：遇到旧版 `agy < 1.5.26` 或显式 `mcpCapabilities.http: false` 时自动回退并以 `--process-per-session` 重启并缓存回退标志；同时在 `src/config.ts` 新增 `processPerSession` / `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` 可选强制开关。
+- **适配 `agy 1.5.26` 客户端 MCP 默认懒加载与 Eager Opt-in 元数据，并更新 UI 与文档说明**：
+  - `src/acp-client.ts` 的 `launchSession()`（覆盖 `session/new`、`session/resume`、`session/fork`）现支持将 `_meta.antigravity.eagerMcpServers` 与 `_meta.antigravity.forceAllToolsEager` 与 `systemPrompt.append` 合并透传；
+  - `src/config.ts` 新增 `eagerMcpServers`（`ANTIGRAVITY_ACP_EAGER_MCP_SERVERS`）与 `forceAllToolsEager`（`ANTIGRAVITY_ACP_FORCE_ALL_TOOLS_EAGER`），`src/session-bridge.ts` 仅透传当前会话实际挂载在 `mcpServers` 中的服务名；
+  - 更新 `/agy-mcp` 提示文案（`src/index.ts`）、Desktop GUI 弹窗说明（`src/gui.tsx` 与预构建 `dist/gui-experimental.cjs`）及中英文 README，并将 `README.md` / `README.zh-CN.md` 顶部 `agy CLI` 徽章更新至 `1.5.27`。
+
+**验证与边界**：`tsc --noEmit`、`bun test`（494 项 / 33 文件，新增 `test/agy-1-5-27-adaptation.test.ts` 覆盖多模态能力探测、URI 构造、audio/video/PDF 转换与旧版降级、`-32602` 非重试且保活、单进程默认启动与旧版 `agy < 1.5.26` `ensureAcpSession`/`warmSpare` 自动回退、`_meta.antigravity.eagerMcpServers`/`forceAllToolsEager` 线协议合并与挂载过滤）、`vite build` 全部通过。
+
+---
+
+### What's Changed
+
+- **Support `agy 1.5.27` ACP Multimodal Prompt Inputs (Audio, Video, PDF) & Non-Retryable `-32602` Handling**:
+  - Extends `AcpContentBlock` in `src/acp-client.ts` with inline `audio` blocks and embedded binary `resource` blocks, adding `supportsAcpAudioPrompt()`, `supportsAcpEmbeddedContextPrompt()`, `supportsAcpMultimodalResourcePrompt()`, and `isAcpInvalidParams()` (`-32602`);
+  - Adds `buildAttachmentResourceUri()` in `src/history-sanitizer.ts` and updates `buildThinAcpPromptBlocks()` / `buildTextOnlyHandoffPromptBlocks()` to emit inline `audio` blocks for `audio/*` and embedded `resource` blobs for `video/*` and `application/pdf` when advertised by `agy >= 1.5.27` (stripping MIME parameters such as `; codecs=...` and gracefully falling back to `[Attached file: ...]` text placeholders on older `agy`), while marking JSON-RPC `-32602` (malformed/oversized media) as non-retryable in `isNonRetryableAcpError()`;
+  - Wires negotiated media capabilities through both `doStream` and isolated `doGenerate` in `src/session-bridge.ts` without tripping circuit breakers or tearing down healthy sessions on `-32602`;
+  - Expands model `capabilities.input` in `src/index.ts` to `["text", "image", "audio", "video", "pdf"]` and adds fallback titles for audio/video/PDF attachments.
+- **Adopt `agy 1.5.26` Default Single-Process HTTP MCP (`mcpCapabilities.http`) with Automatic Legacy Fallback**:
+  - Drops hardcoded `--process-per-session` from `buildAgySpawnArgs()` in `src/acp-client.ts` (avoiding a duplicate `agy --worker` child process per OpenCode session on `agy >= 1.5.26`) and adds `supportsAcpHttpMcp()` / `needsAcpProcessPerSessionFallback()`;
+  - Automatically detects older `agy < 1.5.26` (or explicit `mcpCapabilities.http: false`) during `ensureAcpSession()` and `ensureWarmSpare()` in `src/session-bridge.ts`, transparently respawning with `--process-per-session` and caching the fallback; exposes opt-in `processPerSession` / `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` in `src/config.ts`.
+- **Support `agy 1.5.26` Lazy-by-Default Client MCP Eager Opt-In Metadata & Refresh UI/Docs**:
+  - Merges `_meta.antigravity.eagerMcpServers` and `_meta.antigravity.forceAllToolsEager` alongside `systemPrompt.append` in `AcpProcess.launchSession()` across `session/new`, `session/resume`, and `session/fork`;
+  - Adds `eagerMcpServers` (`ANTIGRAVITY_ACP_EAGER_MCP_SERVERS`) and `forceAllToolsEager` (`ANTIGRAVITY_ACP_FORCE_ALL_TOOLS_EAGER`) in `src/config.ts`, filtering `eagerMcpServers` in `src/session-bridge.ts` to servers actually mounted on the session;
+  - Updates `/agy-mcp` notices (`src/index.ts`), Desktop GUI mode descriptions (`src/gui.tsx` & `dist/gui-experimental.cjs`), and bilingual READMEs including bumping the top `agy CLI` badge to `1.5.27`.
+
+**Verification & Limits**: `tsc --noEmit`, `bun test` (494 tests / 33 files, adding `test/agy-1-5-27-adaptation.test.ts` covering multimodal capability detection, resource URI formatting, audio/video/PDF conversion & legacy fallback, non-retryable `-32602` session preservation, single-process default & legacy `agy < 1.5.26` fallback across both `ensureAcpSession` and `warmSpare`, and wire-level `_meta.antigravity.eagerMcpServers` / `forceAllToolsEager` merging), and `vite build` all pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.11...v0.5.12
+
 ## v0.5.11 - 2026-12-08
 
 ### 更新内容
