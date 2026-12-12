@@ -1465,9 +1465,9 @@ function isCompactionOnlyTextPart(raw: string): boolean {
   ) {
     return true
   }
-  const cp = parseOpenCodeCheckpoint(trimmed)
-  if (!cp) return false
-  return cp.trailing.length === 0
+  // OpenCode may serialize the new steer *inside* recent-context, after
+  // the last tool result. Apply the same rule as the live prompt builder.
+  return stripLiveSessionCheckpointText(trimmed, false) === undefined
 }
 
 /**
@@ -1475,7 +1475,7 @@ function isCompactionOnlyTextPart(raw: string): boolean {
  * non-system messages contain only OpenCode's compaction checkpoint wrapper
  * (`<conversation-checkpoint>` or `[Prior conversation summary]` /
  * `[Prior conversation checkpoint]`) with no subsequent real user message or
- * attachment outside the checkpoint.
+ * attachment inside recent-context or outside the checkpoint.
  */
 export function isCompactionCheckpointOnlyPrompt(prompt: LanguageModelV3Prompt): boolean {
   const nonSystem = prompt.filter((m) => m.role !== "system")

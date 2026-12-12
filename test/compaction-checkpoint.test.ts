@@ -5,6 +5,7 @@ import {
   buildThinAcpPromptBlocks,
   extractCompactionCheckpointFingerprints,
   hashCompactionSummary,
+  isCompactionCheckpointOnlyPrompt,
   isNonRetryableAcpError,
 } from "../src/history-sanitizer.js"
 
@@ -57,6 +58,7 @@ describe("live ACP checkpoint stripping", () => {
     expect(liveBlocks(user(checkpoint(recent)))).toEqual([
       { type: "text", text: "New request\n[Attached image/png: screenshot.png]" },
     ])
+    expect(isCompactionCheckpointOnlyPrompt([user(checkpoint(recent))])).toBe(false)
   })
 
   test("keeps a skill activation after the last tool without replaying its result", () => {

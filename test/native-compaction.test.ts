@@ -412,6 +412,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
     let dbStep = 0
 
     const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      pluginConfig: resolvePluginConfig({ contextLimit: "500k" }, {}),
       discoverModels: async () => [],
       readPreamble: () => undefined,
       readUsageDbBaseline: () => 0,
@@ -508,7 +509,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
 
       const model = bridge.createLanguageModel("gemini-4-neon")
 
-      // Step 1: initial prompt emits tool-call #1 with full 471K context usage
+      // Step 1: initial prompt emits tool-call #1 with full 473K context usage
       const { stream: s1 } = await model.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Run multi-step task" }] }],
         headers: { "x-opencode-session-id": "ses-relay" },
@@ -530,6 +531,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
         compactedNative: false,
         deferred: true,
       })
+      bridge.handleCompactionEnded("ses-relay", midCompact.summary)
       // Must NOT have sent /compact yet while activeTurn is still running
       expect(harness.prompts.map((p) => p.text)).toEqual(["Run multi-step task"])
 
@@ -905,7 +907,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
 
       const { stream: s2 } = await model.doStream({
         prompt: [
-          { role: "user", content: [{ type: "text", text: "Work on old agy" }] },
+          { role: "user", content: [{ type: "text", text: `<conversation-checkpoint><summary>${mid.summary}</summary></conversation-checkpoint>` }] },
           {
             role: "assistant",
             content: [{ type: "tool-call", toolCallId: tc1.toolCallId, toolName: "execute", input: {} }],
@@ -953,7 +955,90 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
     }
   })
 
-  test("proactively suppresses high input occupancy on intermediate tool-calls steps near contextLimit, while reporting real occupancy on finish=stop for clean idle /compact", async () => {
+  test("a prepared summary keeps 500k relay measurements visible through adoption, then guards only the old window", async () => {
+    const { ctx } = createFakeCtx()
+    const sessionID = "ses-precompute-relay"
+    const headers = { "x-opencode-session-id": sessionID }
+    const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
+    const received: string[] = []
+    const occupancy = [412_000, 473_000, 482_000]
+    let generation = 0
+    let harness!: FakeProcHarness
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, {
+      pluginConfig: resolvePluginConfig({ contextLimit: "500k" }, {}),
+      readPreamble: () => undefined,
+      readUsageDbBaseline: () => generation,
+      readUsageDbDeltaWithCursor: (_sid, cursor) => generation > (cursor ?? 0) ? {
+        maxIdx: generation,
+        usage: { inputTokens: 2_000, cachedReadTokens: occupancy[generation - 1] - 2_000, outputTokens: 100, thoughtTokens: 30 },
+      } : undefined,
+      readUsageDbDelta: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.28",
+          onPrompt: async (_sid, blocks) => {
+            if (blocks[0].text !== "start") return { stopReason: "end_turn", usage: { inputTokens: 27_000, outputTokens: 20 } }
+            for (const used of occupancy) {
+              generation++
+              const result = await bridge["handleIncomingMcpCall"](
+                sessionID, "execute", { code: String(used) }, new AbortController().signal,
+              )
+              received.push(result.content[0].text)
+            }
+            return {
+              stopReason: "end_turn",
+              usage: { inputTokens: 8_000, cachedReadTokens: 1_850_000, outputTokens: 340, thoughtTokens: 110 },
+            }
+          },
+        })
+        return harness.proc
+      },
+    })
+    try {
+      await bridge.setCodeMode(sessionID, true)
+      bridge.updateContextSnapshot(sessionID, {
+        systemText: "", agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object" } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const step = async (...prompt: any[]) => {
+        const parts = await readAllParts((await model.doStream({ headers, prompt })).stream)
+        return { call: parts.find((p) => p.type === "tool-call"), finish: parts.find((p) => p.type === "finish") }
+      }
+      const result = (id: string, value: string) => ({ role: "tool", content: [
+        { type: "tool-result", toolCallId: id, toolName: "execute", output: { type: "text", value } },
+      ] })
+      const first = await step(user("start"))
+      expect(first.finish.usage.inputTokens.total).toBe(412_000)
+      const cached = await bridge.compactSession(sessionID, { fallbackSummary: "held summary" })
+      bridge.handleCompactionEnded("other-session", cached.summary)
+      bridge.handleCompactionEnded(sessionID, "an earlier summary")
+      const second = await step(user("start"), result(first.call.toolCallId, "first"))
+      expect(second.finish.usage.inputTokens).toMatchObject({ total: 473_000, noCache: 2_000, cacheRead: 471_000 })
+
+      // The host applies the held summary without calling the hook again.
+      bridge.handleToolResult(sessionID, second.call.toolCallId, { content: [{ type: "text", text: "second" }] }, false)
+      const checkpoint = user(`<conversation-checkpoint><summary>${cached.summary}</summary></conversation-checkpoint>`)
+      const third = await step(checkpoint)
+      expect(third.finish.usage.inputTokens.total).toBe(0)
+      expect(third.finish.usage.outputTokens).toMatchObject({ total: 100, reasoning: 30 })
+      expect(bridge.getState(sessionID).contextUsage).toMatchObject({ used: 482_000, generationIndex: 3 })
+      expect(harness.prompts.map((p) => p.text)).toEqual(["start"])
+      bridge.handleCompactionEnded(sessionID, cached.summary)
+      const end = await step(checkpoint, result(third.call.toolCallId, "third"))
+      expect(end.finish.usage.inputTokens.total).toBe(0)
+      expect(end.finish.usage.outputTokens).toMatchObject({ total: 40, reasoning: 20 })
+      expect(received).toEqual(["first", "second", "third"])
+      const next = await step(checkpoint, user("next"))
+      expect(next.finish.usage.inputTokens.total).toBe(27_000)
+      expect(harness.prompts.map((p) => p.text)).toEqual(["start", "/compact", "next"])
+      expect(harness.cancelled).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reports high occupancy at both relay and stop when OpenCode does not compact mid-turn", async () => {
     const fake = createFakeCtx()
     let harness!: FakeProcHarness
     let finishMainPrompt!: () => void
@@ -974,6 +1059,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
           usage: {
             inputTokens: 485_687,
             cachedReadTokens: 0,
+            cachedWriteTokens: 0,
             outputTokens: 2_514,
             thoughtTokens: 432,
             totalTokens: 488_201,
@@ -1035,9 +1121,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       })
       const model = bridge.createLanguageModel("gemini-4-neon")
 
-      // Step 1: 485.7k / 500k exceeds the proactive mid-turn ceiling (375k), so
-      // finish=tool-calls reports inputTokens=0 (preventing mid-turn compaction),
-      // preserves output/reasoning tokens, and still updates live UI contextUsage.
+      // The host can disable auto-compaction or choose its own buffer.
       const { stream: s1 } = await model.doStream({
         prompt: [{ role: "user", content: [{ type: "text", text: "Analyze both JSON exports" }] }],
         headers: { "x-opencode-session-id": "ses-proactive-500k" },
@@ -1048,8 +1132,8 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       expect(tc1?.toolName).toBe("subagent")
       expect(fin1.finishReason.unified).toBe("tool-calls")
       expect(fin1.usage.inputTokens).toEqual({
-        total: 0,
-        noCache: 0,
+        total: 485_687,
+        noCache: 485_687,
         cacheRead: 0,
         cacheWrite: 0,
       })
@@ -1105,7 +1189,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
     }
   })
 
-  test("restores proactively suppressed input occupancy on finish=stop even when no newer gen_metadata row lands", async () => {
+  test.each([0, 28_000, 485_000])("after a high relay, reports only the RPC tail (%i input) if the DB has no newer row", async (tailInput) => {
     const fake = createFakeCtx()
     let harness!: FakeProcHarness
     let finishMainPrompt!: () => void
@@ -1150,10 +1234,10 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: "done" },
             })
-            // Multi-step RPC sum is intentionally inflated to verify we don't leak it
+            // The RPC total already includes the high-occupancy relay.
             return {
               stopReason: "end_turn",
-              usage: { inputTokens: 970_000, outputTokens: 1_350, thoughtTokens: 340 },
+              usage: { inputTokens: 485_000 + tailInput, outputTokens: 1_350, thoughtTokens: 340 },
             }
           },
         })
@@ -1177,7 +1261,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       const parts1 = await readAllParts(s1)
       const tc1 = parts1.find((p) => p.type === "tool-call")
       const fin1 = parts1.find((p) => p.type === "finish")
-      expect(fin1.usage.inputTokens.total).toBe(0)
+      expect(fin1.usage.inputTokens.total).toBe(485_000)
       expect(fin1.usage.outputTokens.total).toBe(1_200)
 
       const { stream: s2 } = await model.doStream({
@@ -1195,8 +1279,8 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       const parts2 = await readAllParts(s2)
       const fin2 = parts2.find((p) => p.type === "finish")
       expect(fin2.finishReason.unified).toBe("stop")
-      expect(fin2.usage.inputTokens.noCache).toBe(485_000)
-      expect(fin2.usage.inputTokens.total).toBe(485_000)
+      expect(fin2.usage.inputTokens.noCache).toBe(tailInput)
+      expect(fin2.usage.inputTokens.total).toBe(tailInput)
       // Only tail output beyond the already-emitted 1,200 is billed on finish=stop
       expect(fin2.usage.outputTokens.total).toBe(150)
       expect(fin2.usage.outputTokens.reasoning).toBe(40)
@@ -1471,6 +1555,82 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
         "Analyze file A",
         "/compact",
         "Switch focus to file B",
+      ])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each(["active", "idle"])("adopts a cached %s summary at a later relay boundary without cancelling or replaying", async (mode) => {
+    const { ctx } = createFakeCtx()
+    // The cached checkpoint hides the whole tool batch; there is no second hook.
+    ctx.session.context = () => Effect.succeed([])
+    const sessionID = `ses-cached-${mode}`
+    const headers = { "x-opencode-session-id": sessionID }
+    const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
+    const results: any[] = []
+    let harness!: FakeProcHarness
+    const bridge = new SessionBridgeManager(ctx, "/tmp", undefined, {
+      readPreamble: () => undefined,
+      readLatestCheckpointSummary: () => "native summary",
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.28",
+          onPrompt: async (_sid, blocks) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "dispatch" || (text === "prepare" && mode === "active")) {
+              const calls = text === "dispatch" ? ["send", "read"] : ["prepare"]
+              results.push(...await Promise.all(calls.map((code) =>
+                bridge["handleIncomingMcpCall"](sessionID, "execute", { code }, new AbortController().signal),
+              )))
+            }
+            return { stopReason: "end_turn", usage: { inputTokens: 490_000, outputTokens: 125 } }
+          },
+        })
+        return harness.proc
+      },
+    })
+    try {
+      await bridge.setCodeMode(sessionID, true)
+      bridge.updateContextSnapshot(sessionID, {
+        systemText: "", agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const step = async (...prompt: any[]) => readAllParts((await model.doStream({ prompt, headers })).stream)
+      const first = await step(user("prepare"))
+      const cached = await bridge.compactSession(sessionID, { fallbackSummary: "local summary" })
+      expect(cached.summary).toBe(mode === "active" ? "local summary" : "native summary")
+      if (mode === "active") {
+        const id = first.find((p) => p.type === "tool-call").toolCallId
+        bridge.handleToolResult(sessionID, id, { content: [{ type: "text", text: "earlier" }] }, false)
+        const prepared = await step(user("prepare"), { role: "tool", content: [
+          { type: "tool-result", toolCallId: id, toolName: "execute", output: { type: "text", value: "direct" } },
+        ] })
+        expect(results[0].content[0].text).toBe("direct")
+        expect(prepared.find((p) => p.type === "finish").usage.inputTokens.total).toBe(490_000)
+        expect(harness.prompts.map((p) => p.text)).toEqual(["prepare"])
+      }
+      await step(user("intervening"))
+      const batch = (await step(user("dispatch"))).filter((p) => p.type === "tool-call")
+      expect(batch).toHaveLength(2)
+      const [a, b] = batch.map((p) => p.toolCallId)
+      bridge.handleToolResult("unrelated", a, { error: { message: "wrong session" } }, true)
+      bridge.handleToolResult(sessionID, b, { error: { message: "read denied" } }, true)
+      bridge.handleToolResult(sessionID, a, { content: [{ type: "text", text: "sent once" }] }, false)
+      const cp = user(`<conversation-checkpoint><summary>${cached.summary}</summary>\n<recent-context>` +
+        "[Assistant tool call]: execute\n[Tool result]: truncated\n</recent-context></conversation-checkpoint>")
+      const done = await step(cp)
+      expect(results.slice(-2)).toEqual([
+        { content: [{ type: "text", text: "sent once" }], isError: false },
+        { content: [{ type: "text", text: "read denied" }], isError: true },
+      ])
+      expect(done.find((p) => p.type === "finish").usage.inputTokens.total).toBe(0)
+      await step(cp, user("next"))
+      await step(cp, user("again"))
+      expect(harness.cancelled).toEqual([])
+      expect(harness.prompts.map((p) => p.text)).toEqual([
+        "prepare", ...(mode === "idle" ? ["/compact"] : []), "intervening", "dispatch", "/compact", "next", "again",
       ])
     } finally {
       await bridge.disposeAll()

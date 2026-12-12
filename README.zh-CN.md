@@ -91,6 +91,9 @@ opencode service restart
 - **子会话委派与原生进度追踪：** 在 `+ Code Mode` 下优先引导通用子任务使用 OpenCode 原生 `subagent`（`mcp_oc_subagent`），以获得宿主完整子会话实时 UI 与取消能力；保留 `agy` 原生 `invoke_subagent` 用于 Antigravity 专属能力（`research`、`image-generator`、`workspace: "branch"`、`send_message`）。调用 `invoke_subagent` 时，工具卡完成后即确认派发，插件会增量监听 `agy` 的 `transcript.jsonl` 日志，将子 Agent 步骤序号、工具名与完成状态流式推送到思考区；日志不可用时仍不影响父会话正常返回结果。
 - **生命周期与用量追踪：** 实时追踪 token / 上下文用量；本地执行自动标题而不消耗 ACP 回合；将压缩委派给 `agy` 内置 `/compact`（`agy >= 1.3.5`，支持中转期延迟压缩阻断循环与旧版 `agy` 干净会话轮换回退）；自动通过 `--add-dir` 挂载 OpenCode worktree；支持 `agy 1.5.23+` 原生 `session/fork` 与纯文本衔接回退；会话删除或重载时自动回收子进程。
   注：`agy` 1.5.22 的无头工作流用量统计修复尚未覆盖 ACP，单轮 token 用量仍可能漏报 `run_workflow` 子工作流消耗。
+- **长任务的上下文占用：** 插件只读本地 `agy` 会话库，按调用 ID 将工具关联到模型轮次。能确认归属时，工具的 `native.contextUsage` 记录 `generationIndex` 和 `used`（未缓存输入 + 缓存读取）。并行工具共享一次占用，不能相加；工具返回内容在下一次模型请求中计入。纯 `agy` 内部调用会实时更新 ACP 状态，OpenCode 在工具中转或回合结束时判断压缩。
+- **后台预压缩：** 工具中转期间，插件在每个有新用量的步骤上报最新实测输入，OpenCode 按自己的窗口和 `compaction.buffer` 决定何时准备和采纳摘要。只有采纳后，插件才将本回合剩余步骤的输入报为 0，避免旧窗口重复触发压缩；实时占用、输出和推理量仍正常记录。工具结果按调用 ID 交还，原生压缩等到回合结束再执行。
+- **后台命令：** 确认 `run_command` 已转后台后，中转工具可继续执行；`running_in_background` 只表示已转后台，不代表命令执行成功。
 - **按额度池熔断器：** 遇到 `429`/`RESOURCE_EXHAUSTED`/`403`/`PERMISSION_DENIED` 时首次即停并抑制 OpenCode 重试循环，按额度池（`claude-gpt`、`gemini`、`other`；`403`/`PERMISSION_DENIED` 为 `global`）触发持久化 60 秒冷却，未受影响的模型池可立即继续使用。
 - **可选前置说明与工具诊断：** 可在 `~/.config/opencode/antigravity-acp-preamble.md` 编写首轮前置说明（支持 `{{SESSION_ID}}` 与 `{{DIRECTORY}}` 占位符，每个会话跨重载仅注入一次；详见 [示例](./examples/antigravity-acp-preamble.example.md)）。设置 `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` 可输出脱敏后的 JSONL 工具结构日志。
 

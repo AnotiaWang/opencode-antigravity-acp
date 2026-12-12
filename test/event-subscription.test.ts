@@ -84,6 +84,9 @@ for (const failure of ["async rejection", "sync throw"] as const) {
           }
     const events = [
       failedEvent,
+      { type: "session.tool.success", data: { sessionID: "B", id: "sent", content: [{ type: "text", text: "ok" }] } },
+      { type: "session.tool.failed", data: { sessionID: "B", id: "denied", error: { message: "denied" } } },
+      { type: "session.compaction.ended", data: { sessionID: "B", text: "adopted summary" } },
       { type: "session.execution.interrupted", data: { sessionID: "B" } },
       {
         type: "session.inbox.enqueued",
@@ -105,6 +108,8 @@ for (const failure of ["async rejection", "sync throw"] as const) {
       throw error
     })
     const interrupt = spyOn(bridge, "handleInterrupt").mockResolvedValue(undefined)
+    const toolResult = spyOn(bridge, "handleToolResult").mockImplementation(() => {})
+    const compactionEnded = spyOn(bridge, "handleCompactionEnded").mockImplementation(() => {})
     const steer = spyOn(bridge, "handleSteer").mockResolvedValue(undefined)
     const deleteSession = spyOn(bridge, "deleteSession").mockImplementation(async (id) => {
       if (id === "A") throw error
@@ -147,6 +152,11 @@ for (const failure of ["async rejection", "sync throw"] as const) {
       await Effect.runPromise(Effect.scoped(run))
       expect(subscriptions).toBe(1)
       expect(streamStarts).toBe(1)
+      expect(toolResult.mock.calls).toEqual([
+        ["B", "sent", events[1].data, false],
+        ["B", "denied", events[2].data, true],
+      ])
+      expect(compactionEnded.mock.calls).toEqual([["B", "adopted summary"]])
       expect(interrupt.mock.calls).toEqual([["B", "Interrupted by user"]])
       expect(steer.mock.calls).toEqual([["B"]])
       if (failure === "sync throw") expect(markDirty.mock.calls).toEqual([["A"]])
@@ -161,7 +171,7 @@ for (const failure of ["async rejection", "sync throw"] as const) {
       )
     } finally {
       for (const spy of [
-        refreshModels, hasSession, steerEnabled, markDirty, interrupt, steer, deleteSession, warn,
+        refreshModels, hasSession, steerEnabled, markDirty, interrupt, toolResult, compactionEnded, steer, deleteSession, warn,
       ]) {
         spy.mockRestore()
       }

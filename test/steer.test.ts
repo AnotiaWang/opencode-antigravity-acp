@@ -758,6 +758,10 @@ describe("SessionBridgeManager.handleSteer", () => {
     const { createProc, handles } = createFakeProcFactory()
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
       createProc,
+      readToolStep: (_id, call) => call === "acp-mcp-while-sched" ? {
+        background: false,
+        generation: { idx: 7, usage: { inputTokens: 700, cachedReadTokens: 400_000, outputTokens: 35, thoughtTokens: 15 } },
+      } : undefined,
       pluginConfig: resolvePluginConfig(undefined, {}),
     })
     const sid = "sess-flush-with-schedule"
@@ -830,6 +834,9 @@ describe("SessionBridgeManager.handleSteer", () => {
     })
     const toolCallPart = parts1.find((p) => p.type === "tool-call" && p.toolName === "execute")
     expect(toolCallPart).toBeDefined()
+    expect(toolCallPart.providerMetadata[ACP_PROVIDER_ID].contextUsage).toMatchObject({
+      generationIndex: 7, used: 400_700,
+    })
 
     // Continuation delivers the tool result and resolves cleanly on the same prompt
     const turn2 = await lm.doStream({
@@ -877,6 +884,54 @@ describe("SessionBridgeManager.handleSteer", () => {
     // tool-result for a toolCallId whose tool-call was emitted in an earlier step.
     expect(parts2.filter((p) => p.type === "tool-result")).toEqual([])
     await bridge.disposeAll()
+  })
+
+  test("a queued relay waits for actual command detachment, then closes the bash card exactly once", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    let detached = false
+    let lookups = 0
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      readToolStep: (_sid, id) => {
+        if (id !== "long-command") return undefined
+        lookups++
+        return { background: detached }
+      },
+    })
+    const sid = "sess-command-async"
+    const headers = { "x-opencode-session-id": sid }
+    const model = bridge.createLanguageModel("gemini-3-flash")
+    try {
+      const first = await model.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "run" }] }] })
+      const parts = readAllParts(first.stream)
+      await waitUntil(() => !!handles[0]?.promptCalls.length)
+      const handle = handles[0]
+      handle.emitUpdate({
+        sessionUpdate: "tool_call", toolCallId: "long-command", name: "run_command",
+        status: "in_progress", rawInput: { CommandLine: "slow", WaitMsBeforeAsync: 1 },
+      })
+      const result = bridge["handleIncomingMcpCall"](sid, "execute", {}, new AbortController().signal)
+      await waitUntil(() => lookups >= 2)
+      expect(bridge["sessions"].get(sid)?.activeTurn?.dispatchedCallIds.size).toBe(0)
+      // No further ACP updates. Only the persisted task record changes.
+      detached = true
+      const firstParts = await parts
+      const tool = firstParts.find((p) => p.type === "tool-call" && p.toolName === "execute")
+      expect(firstParts.filter((p) => p.type === "tool-result")).toMatchObject([{
+        toolCallId: "long-command", toolName: "bash", isError: false, result: { status: "running_in_background" },
+      }])
+      expect(firstParts.at(-1).finishReason.raw).toBe("tool_calls")
+      const next = await model.doStream({ headers, prompt: [{ role: "tool", content: [
+        { type: "tool-result", toolCallId: tool.toolCallId, toolName: "execute", output: { type: "text", value: "ok" } },
+      ] }] })
+      expect(await result).toEqual({ content: [{ type: "text", text: "ok" }], isError: false })
+      handle.emitUpdate({ sessionUpdate: "tool_call_update", toolCallId: "long-command", status: "completed" })
+      handle.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+      expect((await readAllParts(next.stream)).filter((p) => p.type === "tool-result")).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 
   test("steer during continuation step after acp_schedule crossed tryFlushToolCalls emits no orphan cancelled tool-result", async () => {

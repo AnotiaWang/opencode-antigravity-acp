@@ -60,6 +60,7 @@ import {
   readAgyCheckpointStepBaseline,
   readAgyLatestCheckpointSummary,
   readAgyLatestContextUsage,
+  readAgyToolStep,
   readAgyUsageBaselineMaxIdx,
   readAgyUsageDelta,
   readAgyUsageDeltaWithCursor,
@@ -76,7 +77,6 @@ import {
 } from "./host-instructions.js"
 import {
   DEFAULT_CONTEXT_LIMIT,
-  DEFAULT_OUTPUT_LIMIT,
   normalizeExtraDirs,
   parseAcpMode,
   parseMcpPassthroughMode,
@@ -101,7 +101,6 @@ import {
   extractToolResultsFromPrompt,
   extractTrajectoryDesyncChunk,
   extractUpstreamApiErrorChunk,
-  hasCompactionCheckpointInPrompt,
   hasTrailingUserMessageAfterToolResults,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
@@ -110,7 +109,6 @@ import {
   isSyntheticRestartAfterError,
   isTransientNotFound404Chunk,
   type AcpPromptMediaCapabilities,
-  type ExtractedToolResult,
   type StreamTextState,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -267,6 +265,8 @@ interface PendingMcpCall {
   emittedToOpenCode: boolean
   resolved: boolean
   readonly resolve: (res: McpCallToolResult) => void
+  /** Terminal host result, retained only until this particular relay resolves. */
+  hostResult?: McpCallToolResult
   abortCleanup?: () => void
   readonly userQuestion?: boolean
   /** agy's own pending ask_question call, closed when the question is shown. */
@@ -288,6 +288,10 @@ interface ActiveTurn {
   openReasoningId?: string
   partSeq: number
   readonly activeNativeTools: Map<string, string>
+  /** Only commands with an agy task ID, never just a WaitMsBeforeAsync option. */
+  backgroundCommands?: Set<string>
+  /** Exact per-call measurements until the matching tool-result closes the card. */
+  toolContexts?: Map<string, JSONObject>
   nativeSubagentRoles?: Map<string, string>
   parentTranscriptOffset?: number
   subagentWatcher?: AgySubagentProgressWatcher
@@ -337,42 +341,21 @@ interface ActiveTurn {
   usageDbBaselineMaxIdx?: number
   /** Advancing `MAX(idx)` cursor updated as intermediate relay `tool-calls` steps emit usage. */
   usageDbCursorMaxIdx?: number
-  /** Cumulative usage already emitted on intermediate `tool-calls` finish parts of this turn. */
-  emittedIntermediateUsage?: AcpPromptResult["usage"]
-  /** Additive sum across all emitted intermediate slices (for DB-less RPC tail subtraction). */
-  emittedIntermediateSumUsage?: AcpPromptResult["usage"]
+  /** Raw sum of rows already consumed at relay boundaries, for RPC tail subtraction. */
+  consumedIntermediateUsage?: AcpPromptResult["usage"]
   /** Latest positive `usage_update` observed during this turn. */
   lastUsageUpdate?: { readonly used: number; readonly size: number | null }
-  /** True once a positive `usage_update` has arrived during this turn. */
-  sawUsageUpdateInTurn?: boolean
+  /** Separate from the accounting cursor: observing a round must not bill it. */
+  liveGenerationIndex?: number
   /** Number of native tool calls started in this turn. */
   nativeToolCallCount: number
-  /** Timestamp of last throttled SQLite live-context peek during this turn. */
-  lastLiveDbPeekAt?: number
   /** False once any `session/prompt` settles without positive usage. */
   allPromptsHadUsage: boolean
   /**
-   * True once OpenCode triggered compaction mid-turn (between MCP relay steps)
-   * while this turn was still running. Suppresses reporting high context input
-   * occupancy on remaining steps of this turn so OpenCode doesn't loop
-   * auto-compaction on every tool call before deferred native `/compact` runs.
+   * Only after OpenCode applies a checkpoint during this turn. The old ACP
+   * window would retrigger compaction until the deferred native reset runs.
    */
   suppressContextOverflowUsage?: boolean
-  /**
-   * Latest intermediate step usage whose input occupancy was proactively
-   * suppressed on `finish: "tool-calls"` to prevent mid-turn auto-compaction.
-   * Restored on terminal `finish: "stop"` if no newer `gen_metadata` row lands.
-   */
-  lastSuppressedIntermediateUsage?: AcpPromptResult["usage"]
-  /**
-   * True when OpenCode invoked `compaction` while this turn was paused on
-   * relayed tool calls (`dispatchedCallIds`). Allows the immediately following
-   * `doStream()` to recover tool results flattened out of `options.prompt` by
-   * OpenCode v2's `<conversation-checkpoint>` wrapper.
-   */
-  midTurnCompacted?: boolean
-  /** Snapshot of completed/errored relayed tool results taken during mid-turn compaction. */
-  compactedToolResults?: Map<string, ExtractedToolResult>
 }
 
 interface AcpSessionOwner {
@@ -489,7 +472,7 @@ interface BridgeSession {
    */
   hasPromptSinceLastCompact?: boolean
   /**
-   * Fingerprint of the summary returned by the latest idle `compactSession()`
+   * Fingerprint of the summary returned by the latest `compactSession()`
    * call that has not yet appeared in an incoming OpenCode prompt. When
    * OpenCode caches a background pre-compaction, runs intervening prompts
    * (setting `hasPromptSinceLastCompact = true`), and only later adopts that
@@ -565,8 +548,8 @@ function isTerminalToolStatus(status: string): boolean {
 }
 
 function hasBlockingNativeTools(turn: ActiveTurn): boolean {
-  for (const toolName of turn.activeNativeTools.values()) {
-    if (!PASSIVE_WAIT_NATIVE_TOOLS.has(toolName)) return true
+  for (const [id, name] of turn.activeNativeTools) {
+    if (!PASSIVE_WAIT_NATIVE_TOOLS.has(name) && !turn.backgroundCommands?.has(id)) return true
   }
   return false
 }
@@ -1068,6 +1051,7 @@ export class SessionBridgeManager {
     acpSessionId: string,
   ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
   private readonly readCheckpointStepBaselineFn?: (acpSessionId: string) => number | undefined
+  private readonly readToolStepFn: typeof readAgyToolStep
   private readonly readLatestCheckpointSummaryFn?: (
     acpSessionId: string,
     baselineStepIdx?: number,
@@ -1120,6 +1104,7 @@ export class SessionBridgeManager {
       readonly readLatestContextUsage?: (
         acpSessionId: string,
       ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
+      readonly readToolStep?: typeof readAgyToolStep
       /** Injectable `agy` checkpoint step baseline reader for native `/compact` summary extraction. */
       readonly readCheckpointStepBaseline?: (acpSessionId: string) => number | undefined
       /** Injectable `agy` checkpoint summary reader for native `/compact` summary extraction. */
@@ -1152,6 +1137,7 @@ export class SessionBridgeManager {
       (options?.readUsageDbDelta
         ? undefined
         : (sid) => readAgyLatestContextUsage(sid))
+    this.readToolStepFn = options?.readToolStep ?? readAgyToolStep
     this.readCheckpointStepBaselineFn =
       options?.readCheckpointStepBaseline ?? ((sid) => readAgyCheckpointStepBaseline(sid))
     this.readLatestCheckpointSummaryFn =
@@ -3335,12 +3321,31 @@ export class SessionBridgeManager {
       .catch(() => {})
   }
 
+  /** Background preparation does not publish this event; adoption does. */
+  handleCompactionEnded(sessionID: string, summary: string): void {
+    const s = this.sessions.get(sessionID)
+    const turn = s?.activeTurn
+    if (!s?.unobservedCompactionSummaryFp || !turn?.dispatchedCallIds.size || typeof summary !== "string") return
+    if (hashCompactionSummary(summary) === s.unobservedCompactionSummaryFp) {
+      this.deferNativeCompact(s, turn)
+    }
+  }
+
+  private deferNativeCompact(s: BridgeSession, turn: ActiveTurn): void {
+    s.unobservedCompactionSummaryFp = undefined
+    turn.suppressContextOverflowUsage = true
+    if (!s.proc || s.proc.isClosed || !s.acpSessionId) return
+    if (!this.canRunNativeCompact(s, s.proc)) {
+      s.pendingCompactHandoff = true
+    } else if (!this.isNativeCompactInFailureBackoff(s)) {
+      s.pendingNativeCompact = true
+    }
+  }
+
   /**
    * Handles OpenCode's `compaction` hook for Antigravity ACP sessions:
-   * - Mid-turn (e.g. OpenCode auto-compaction between MCP relay tool steps):
-   *   never blocks or races the live `session/prompt`; suppresses high context
-   *   input occupancy on remaining steps of this turn and schedules native
-   *   `/compact` (or `softResetForHandoff` on `agy < 1.3.5`) right after turn stop.
+   * - Mid-turn: return a local summary without racing the live `session/prompt`.
+   *   Only adoption of that summary schedules native compaction at turn stop.
    * - Idle (manual `/compact` or post-turn background compaction): invokes
    *   `agy acp`'s built-in `/compact` slash command when supported (`agy >= 1.3.5`
    *   or advertised via `available_commands_update`), falling back to a clean
@@ -3358,38 +3363,12 @@ export class SessionBridgeManager {
 
     const existing = this.sessions.get(sessionID)
 
-    // Mid-turn (e.g. MCP relay tool-calls pause): cannot send a concurrent
-    // `session/prompt` on the same `acpSessionId`. Defer native compaction to
-    // turn completion, suppress overflow occupancy for the rest of this turn,
-    // and snapshot any already-completed relayed tool results from OpenCode's
-    // session context in case OpenCode's `<conversation-checkpoint>` drops the
-    // `role: "tool"` parts from the next `doStream()` prompt.
+    // OpenCode invokes the same hook for speculative and committed compaction.
+    // Snapshot relays before a checkpoint can flatten them, but keep reporting
+    // occupancy until the summary actually lands (possibly many steps later).
     if (existing?.activeTurn) {
-      const activeTurn = existing.activeTurn
-      activeTurn.suppressContextOverflowUsage = true
-      activeTurn.midTurnCompacted = true
-      if (existing.proc && !existing.proc.isClosed && existing.acpSessionId) {
-        if (this.canRunNativeCompact(existing, existing.proc)) {
-          if (!this.isNativeCompactInFailureBackoff(existing)) {
-            existing.pendingNativeCompact = true
-          }
-        } else {
-          existing.pendingCompactHandoff = true
-        }
-      }
-      if (activeTurn.dispatchedCallIds.size > 0) {
-        const snapshotted = await this.snapshotDispatchedToolResultsFromContext(
-          sessionID,
-          activeTurn.dispatchedCallIds,
-        )
-        if (snapshotted.size > 0 && existing.activeTurn === activeTurn) {
-          const merged = new Map(activeTurn.compactedToolResults ?? [])
-          for (const [id, result] of snapshotted) {
-            merged.set(id, result)
-          }
-          activeTurn.compactedToolResults = merged
-        }
-      }
+      existing.unobservedCompactionSummaryFp = hashCompactionSummary(fallback)
+      await this.snapshotDispatchedToolResultsFromContext(existing, existing.activeTurn)
       return { summary: fallback, compactedNative: false, deferred: true }
     }
 
@@ -5054,12 +5033,12 @@ export class SessionBridgeManager {
     })
   }
 
-  private scheduleFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
+  private scheduleFlushToolCalls(s: BridgeSession, turn: ActiveTurn, delayMs = 60): void {
     if (turn.flushTimer) clearTimeout(turn.flushTimer)
     turn.flushTimer = setTimeout(() => {
       turn.flushTimer = undefined
       this.tryFlushToolCalls(s, turn)
-    }, 60)
+    }, delayMs)
   }
 
   private tryFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
@@ -5090,10 +5069,20 @@ export class SessionBridgeManager {
       this.closeOpenBlocks(turn)
       for (const id of settleIds) this.settleNativeToolForUserInput(turn, id)
     }
-    // Remaining open blocking native tools block the normal flush (passive
-    // background waits like acp_schedule / acp_swarm_wait do not). A question
-    // with no identifiable native call may still ask the user, so it is not dropped.
-    if (hasBlockingNativeTools(turn) && !bypass) return
+    if (!bypass && hasBlockingNativeTools(turn)) {
+      // agy may start a relay in parallel with a foreground command, then
+      // detach the command without sending another ACP update until it exits.
+      let awaitingCommand = false
+      for (const [id, name] of turn.activeNativeTools) {
+        if ((name !== "bash" && name !== "acp_run_command") || turn.backgroundCommands?.has(id)) continue
+        this.observeToolStep(s, turn, id)
+        if (!turn.backgroundCommands?.has(id)) awaitingCommand = true
+      }
+      if (hasBlockingNativeTools(turn)) {
+        if (awaitingCommand && !turn.flushTimer) this.scheduleFlushToolCalls(s, turn, 1_000)
+        return
+      }
+    }
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
     // OpenCode enforces per-step tool-call/tool-result pairing: close any native
     // tools still open in this step (passive background waits or bypass-flushed
@@ -5101,6 +5090,15 @@ export class SessionBridgeManager {
     // so subsequent steps never receive an orphan tool-result ("Tool result before call").
     this.settleOpenNativeToolsBeforeStepClose(turn)
 
+    // The HTTP relay uses different IDs from ACP. Attribute a batch only
+    // when every pending relay belongs to the same verified generation.
+    const relayContexts = [...turn.activeRelayedTools].map((id) =>
+      turn.toolContexts?.get(id) ?? this.observeToolStep(s, turn, id),
+    )
+    const sharedContext = relayContexts.length === unsent.length &&
+      !unsent.some((call) => call.userQuestion) &&
+      relayContexts.every((ctx) => ctx?.generationIndex === relayContexts[0]?.generationIndex)
+      ? relayContexts[0] : undefined
     for (const call of unsent) {
       call.emittedToOpenCode = true
       turn.dispatchedCallIds.add(call.toolCallId)
@@ -5126,7 +5124,7 @@ export class SessionBridgeManager {
         toolName: call.openCodeToolName,
         input: jsonInput,
         providerExecuted: false,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...(sharedContext ? { contextUsage: sharedContext } : {}) } },
       })
     }
 
@@ -5469,6 +5467,7 @@ export class SessionBridgeManager {
       if (turn.relayedUpdateIds.has(callId)) {
         if (turn.activeRelayedTools.has(callId) && isTerminalToolStatus(status)) {
           turn.activeRelayedTools.delete(callId)
+          turn.toolContexts?.delete(callId)
           this.onRelayedToolsChanged(s, turn)
         }
         return
@@ -5478,12 +5477,14 @@ export class SessionBridgeManager {
       let displayName = turn.activeNativeTools.get(callId)
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
+        const contextUsage = kind === "tool_call" ? this.observeToolStep(s, turn, callId) : undefined
         // Relayed MCP calls already have their own OpenCode tool parts.
         if (this.isOcRelayToolCall(s, name, update.rawInput ?? update.args)) {
           turn.relayedUpdateIds.add(callId)
           if (!isTerminalToolStatus(status)) {
             turn.activeRelayedTools.add(callId)
           } else {
+            turn.toolContexts?.delete(callId)
             this.onRelayedToolsChanged(s, turn)
           }
           return
@@ -5496,7 +5497,6 @@ export class SessionBridgeManager {
         displayName = toolName
         turn.activeNativeTools.set(callId, displayName)
         turn.nativeToolCallCount += 1
-        this.maybeRefreshLiveContextFromDb(s, turn)
         logNativeTool(name, update.kind, rawInput, displayName)
         const jsonInput = JSON.stringify(
           toolName === "bash" && typeof update.title === "string" && update.title.trim()
@@ -5515,6 +5515,7 @@ export class SessionBridgeManager {
         const toolProviderMetadata: Record<string, JSONObject> = {
           [ACP_PROVIDER_ID]: {
             acp: true,
+            ...(contextUsage ? { contextUsage } : {}),
             ...(autoReview
               ? {
                   autoReview: {
@@ -5560,7 +5561,13 @@ export class SessionBridgeManager {
         if (turn.openTextId) {
           this.closeOpenTextBlock(turn)
         }
+        // A fast tool_call notification can beat SQLite commit. Retry once
+        // on its result; never attach the latest unrelated model invocation.
+        const contextUsage = turn.toolContexts?.get(callId) ??
+          (kind === "tool_call_update" ? this.observeToolStep(s, turn, callId) : undefined)
+        turn.toolContexts?.delete(callId)
         turn.activeNativeTools.delete(callId)
+        turn.backgroundCommands?.delete(callId)
         if (turn.activeNativeTools.size === 0) {
           this.clearIdleTextFlushTimer(turn)
         }
@@ -5572,7 +5579,7 @@ export class SessionBridgeManager {
           toolName: displayName,
           result: (resultPayload ?? { status }) as any,
           isError,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...(contextUsage ? { contextUsage } : {}) } },
         })
         if (!isError && displayName === "acp_invoke_subagent") {
           const roleHint = turn.nativeSubagentRoles?.get(callId)
@@ -5655,6 +5662,7 @@ export class SessionBridgeManager {
     const toolName = turn.activeNativeTools.get(toolCallId)
     if (toolName === undefined) return
     turn.activeNativeTools.delete(toolCallId)
+    turn.toolContexts?.delete(toolCallId)
     if (turn.activeNativeTools.size === 0) {
       this.clearIdleTextFlushTimer(turn)
     }
@@ -5673,7 +5681,7 @@ export class SessionBridgeManager {
    * Reconciles any remaining open native ACP tools right before `tryFlushToolCalls`
    * emits `finish: "tool-calls"` and detaches the current OpenCode step controller.
    *
-   * - Passive background waits (`acp_schedule`, `acp_swarm_wait`) get a clean,
+   * - Passive waits and confirmed background commands get a clean,
    *   non-error transitional `tool-result` in the closing step so OpenCode does
    *   not mark them `tool.result-missing`.
    * - Any other open native tools (only reachable via `bypassNativeTools` when an
@@ -5688,17 +5696,22 @@ export class SessionBridgeManager {
     for (const [toolCallId, toolName] of [...turn.activeNativeTools]) {
       turn.activeNativeTools.delete(toolCallId)
       turn.relayedUpdateIds.add(toolCallId)
-      if (PASSIVE_WAIT_NATIVE_TOOLS.has(toolName)) {
+      const contextUsage = turn.toolContexts?.get(toolCallId)
+      turn.toolContexts?.delete(toolCallId)
+      const backgroundCommand = turn.backgroundCommands?.delete(toolCallId)
+      if (backgroundCommand || PASSIVE_WAIT_NATIVE_TOOLS.has(toolName)) {
         this.emitPart(turn, {
           type: "tool-result",
           toolCallId,
           toolName,
           result: {
             status: "running_in_background",
-            message: "Background wait started in ACP; continues running across OpenCode steps.",
+            message: backgroundCommand
+              ? "Command is running in the background in ACP; its exit status is not yet known."
+              : "Background wait started in ACP; continues running across OpenCode steps.",
           },
           isError: false,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...(contextUsage ? { contextUsage } : {}) } },
         })
       }
     }
@@ -5728,60 +5741,90 @@ export class SessionBridgeManager {
     turn.activeNativeTools.clear()
   }
 
-  private async snapshotDispatchedToolResultsFromContext(
+  // The compaction hook may have run on a *different* turn. Capture terminal
+  // events before OpenCode can flatten tool results into checkpoint text.
+  handleToolResult(
     sessionID: string,
-    expectedCallIds: ReadonlySet<string>,
-  ): Promise<Map<string, ExtractedToolResult>> {
-    const results = new Map<string, ExtractedToolResult>()
-    if (expectedCallIds.size === 0) return results
-    const contextMessages = await this.readSessionContext(sessionID)
-    if (!Array.isArray(contextMessages) || contextMessages.length === 0) return results
+    callId: string,
+    state: { readonly content?: readonly unknown[]; readonly error?: { readonly message?: string } },
+    isError: boolean,
+  ): void {
+    const turn = this.sessions.get(sessionID)?.activeTurn
+    const call = turn?.pendingMcpCalls.get(callId)
+    if (!call?.emittedToOpenCode || call.resolved || call.hostResult) return
 
-    for (let i = contextMessages.length - 1; i >= 0; i--) {
-      const msg = contextMessages[i] as any
-      if (!msg || msg.type !== "assistant" || !Array.isArray(msg.content)) continue
-      for (const part of msg.content) {
-        if (!part || part.type !== "tool" || typeof part.id !== "string") continue
-        if (!expectedCallIds.has(part.id) || results.has(part.id)) continue
-        const state = part.state
-        if (!state || typeof state !== "object") continue
-        if (state.status !== "completed" && state.status !== "error") continue
-
-        const blocks: Array<{ readonly type: "text"; readonly text: string }> = []
-        if (Array.isArray(state.content)) {
-          for (const item of state.content) {
-            if (!item || typeof item !== "object") continue
-            if (item.type === "text" && typeof item.text === "string") {
-              blocks.push({ type: "text", text: item.text })
-            } else if (item.type === "file") {
-              const mime = typeof item.mime === "string" ? item.mime : "application/octet-stream"
-              const name = typeof item.name === "string" && item.name ? `: ${item.name}` : ""
-              blocks.push({ type: "text", text: `[Attachment ${mime}${name}]` })
-            }
+    const content: McpCallToolResult["content"][number][] = []
+    if (Array.isArray(state.content)) {
+      for (const item of state.content) {
+        if (item?.type === "text" && typeof item.text === "string") {
+          content.push({ type: "text", text: item.text })
+        } else if (item?.type === "file") {
+          const mime = typeof item.mime === "string" ? item.mime : "application/octet-stream"
+          const prefix = `data:${mime};base64,`
+          if (mime.startsWith("image/") && typeof item.uri === "string" && item.uri.startsWith(prefix)) {
+            content.push({ type: "image", mimeType: mime, data: item.uri.slice(prefix.length) })
+          } else {
+            const name = typeof item.name === "string" && item.name ? `: ${item.name}` : ""
+            content.push({ type: "text", text: `[Attachment ${mime}${name}]` })
           }
         }
-        if (blocks.length === 0) {
-          const fallbackText =
-            state.status === "error"
-              ? String(state.error?.message || "Tool execution failed")
-              : ""
-          blocks.push({ type: "text", text: fallbackText })
-        }
-        results.set(part.id, {
-          text: blocks.map((b) => b.text).join("\n"),
-          content: blocks,
-          isError: state.status === "error",
-        })
       }
-      if (results.size >= expectedCallIds.size) break
     }
-    return results
+    if (!content.length) {
+      content.push({ type: "text", text: isError ? state.error?.message || "Tool execution failed" : "" })
+    }
+    call.hostResult = { content, isError }
   }
 
-  private resolveSessionTokenLimits(s: BridgeSession): {
-    readonly context: number
-    readonly output: number
-  } {
+  private async snapshotDispatchedToolResultsFromContext(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    matched?: ReadonlyMap<string, McpCallToolResult>,
+  ): Promise<void> {
+    const missing = new Set([...turn.dispatchedCallIds].filter(
+      (id) => !matched?.has(id) && !turn.pendingMcpCalls.get(id)?.hostResult,
+    ))
+    if (!missing.size) return
+    const contextMessages = await this.readSessionContext(s.sessionID)
+    if (s.activeTurn !== turn || !Array.isArray(contextMessages)) return
+    for (let i = contextMessages.length - 1; i >= 0; i--) {
+      const msg = contextMessages[i]
+      if (!msg || msg.type !== "assistant" || !Array.isArray(msg.content)) continue
+      for (const part of msg.content) {
+        if (part?.type !== "tool" || !missing.has(part.id)) continue
+        const state = part.state
+        if (state?.status !== "completed" && state?.status !== "error") continue
+        this.handleToolResult(s.sessionID, part.id, state, state.status === "error")
+        missing.delete(part.id)
+        if (!missing.size) return
+      }
+    }
+  }
+
+  private deliverToolResults(turn: ActiveTurn, results: ReadonlyMap<string, McpCallToolResult>): void {
+    for (const id of turn.dispatchedCallIds) {
+      const pending = turn.pendingMcpCalls.get(id)
+      if (!pending) continue
+      turn.pendingMcpCalls.delete(id)
+      try { pending.abortCleanup?.() } catch {}
+      pending.abortCleanup = undefined
+      if (pending.resolved) continue
+      pending.resolved = true
+      if (pending.userQuestion && pending.nativeToolCallId) {
+        turn.activeRelayedTools.add(pending.nativeToolCallId)
+      }
+      const result = results.get(id) ?? pending.hostResult
+      pending.resolve(result
+        ? { content: result.content, isError: result.isError }
+        : {
+            content: [{ type: "text", text: `Tool result missing for ${id}. Execution may have succeeded; verify the outcome before retrying.` }],
+            isError: true,
+          })
+    }
+    turn.dispatchedCallIds.clear()
+  }
+
+  private resolveContextWindowLimit(s: BridgeSession): number {
     const modelId = s.lastOpenCodeModelId ?? s.lastModelId
     const matched = modelId
       ? this.catalog.find(
@@ -5791,35 +5834,9 @@ export class SessionBridgeManager {
             m.variants.some((v) => v.acpModelId === modelId),
         )
       : undefined
-    if (matched) {
-      return resolveModelLimits(matched, this.pluginConfig)
-    }
-    if (modelId) {
-      return resolveModelLimits({ id: modelId }, this.pluginConfig)
-    }
-    return {
-      context: this.pluginConfig.contextLimit ?? DEFAULT_CONTEXT_LIMIT,
-      output: this.pluginConfig.outputLimit ?? DEFAULT_OUTPUT_LIMIT,
-    }
-  }
-
-  private resolveContextWindowLimit(s: BridgeSession): number {
-    return this.resolveSessionTokenLimits(s).context
-  }
-
-  /**
-   * Conservative token ceiling for intermediate `finish: "tool-calls"` relay
-   * steps. OpenCode checks auto-compaction overflow after every `tool-calls`
-   * step against `context - compaction.buffer` (or `context - output`), and a
-   * mid-turn compaction inserts a `<conversation-checkpoint>` that strips
-   * structured `tool-result` parts from the next `doStream()` call, killing the
-   * in-flight ACP turn. Suppressing input occupancy on intermediate steps once
-   * a step reaches this ceiling defers auto-compaction cleanly until `finish: "stop"`.
-   */
-  private midTurnSafeInputCeiling(s: BridgeSession): number {
-    const { context, output } = this.resolveSessionTokenLimits(s)
-    const reserve = Math.max(output, Math.round(context * 0.25))
-    return Math.max(0, context - reserve)
+    return modelId
+      ? resolveModelLimits(matched ?? { id: modelId }, this.pluginConfig).context
+      : this.pluginConfig.contextLimit ?? DEFAULT_CONTEXT_LIMIT
   }
 
   private handleUsageUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
@@ -5838,11 +5855,10 @@ export class SessionBridgeManager {
     const size = rawSize ?? s.contextUsage?.size ?? this.resolveContextWindowLimit(s)
     if (s.activeTurn && rawUsed > 0) {
       s.activeTurn.lastUsageUpdate = { used: rawUsed, size }
-      s.activeTurn.sawUsageUpdateInTurn = true
     }
 
     const prev = s.contextUsage
-    if (prev && prev.used === rawUsed && prev.size === size && prev.source === "usage_update") {
+    if (prev && prev.used === rawUsed && prev.size === size) {
       return
     }
     const now = Date.now()
@@ -5860,6 +5876,7 @@ export class SessionBridgeManager {
     s: BridgeSession,
     usage: AcpPromptResult["usage"] | DecodedGenMetadataUsage | undefined,
     notify: boolean,
+    generationIndex?: number,
   ): void {
     if (!usage) return
     const norm = buildUsage(usage)
@@ -5878,11 +5895,13 @@ export class SessionBridgeManager {
       prev.inputTokens !== inputTokens ||
       prev.cachedReadTokens !== cachedReadTokens ||
       prev.outputTokens !== outputTokens ||
+      prev.generationIndex !== generationIndex ||
       prev.source !== "gen_metadata"
     const now = Date.now()
     s.contextUsage = {
       used,
       size,
+      ...(generationIndex !== undefined ? { generationIndex } : {}),
       inputTokens,
       cachedReadTokens,
       outputTokens,
@@ -5895,23 +5914,33 @@ export class SessionBridgeManager {
     }
   }
 
-  private maybeRefreshLiveContextFromDb(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.sawUsageUpdateInTurn || !this.readLatestContextUsageFn) return
+  private observeToolStep(s: BridgeSession, turn: ActiveTurn, callId: string): JSONObject | undefined {
     const acpSid = turn.acpSessionId ?? s.acpSessionId
     if (!acpSid) return
-    const now = Date.now()
-    if (turn.lastLiveDbPeekAt !== undefined && now - turn.lastLiveDbPeekAt < 4_000) return
-    turn.lastLiveDbPeekAt = now
-    let latest: { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
     try {
-      latest = this.readLatestContextUsageFn(acpSid)
+      const step = this.readToolStepFn(acpSid, callId)
+      // A row may not have committed yet. The latest measurement can update
+      // live state, but only a verified call→generation link belongs on a tool.
+      const round = step?.generation ?? this.readLatestContextUsageFn?.(acpSid)
+      if (step?.background && (!step.generation || step.generation.idx > (turn.usageDbBaselineMaxIdx ?? -1))) {
+        ;(turn.backgroundCommands ??= new Set()).add(callId)
+      }
+      if (!round || round.idx <= (turn.usageDbBaselineMaxIdx ?? -1)) return
+      const { idx, usage } = round
+      const used = usage.inputTokens + usage.cachedReadTokens
+      if (used <= 0) return
+      if (idx > (turn.liveGenerationIndex ?? -1)) {
+        turn.liveGenerationIndex = idx
+        this.updateSessionContextFromGenMetadata(s, usage, true, idx)
+      }
+      if (step?.generation) {
+        const context = { generationIndex: idx, used, inputTokens: usage.inputTokens, cachedReadTokens: usage.cachedReadTokens }
+        ;(turn.toolContexts ??= new Map()).set(callId, context)
+        return context
+      }
     } catch {
-      latest = undefined
+      // Usage and task metadata are optional on older agy versions.
     }
-    if (!latest) return
-    const baseline = turn.usageDbBaselineMaxIdx
-    if (baseline !== undefined && latest.idx <= baseline) return
-    this.updateSessionContextFromGenMetadata(s, latest.usage, true)
   }
 
   /**
@@ -5934,46 +5963,18 @@ export class SessionBridgeManager {
     }
     if (!delta || !hasPromptUsageMetrics(delta.usage)) return buildUsage()
     turn.usageDbCursorMaxIdx = delta.maxIdx
-    this.updateSessionContextFromGenMetadata(s, delta.usage, true)
-    const built = buildUsage(delta.usage)
-    const stepTotal = (built.inputTokens.total ?? 0) + (built.outputTokens.total ?? 0)
-    const suppressForMidTurnSafety =
-      turn.suppressContextOverflowUsage === true || stepTotal >= this.midTurnSafeInputCeiling(s)
-
-    if (suppressForMidTurnSafety) {
-      turn.lastSuppressedIntermediateUsage = delta.usage
-      const emittedOutputSlice: AcpPromptResult["usage"] = {
-        inputTokens: 0,
-        cachedReadTokens: 0,
-        cachedWriteTokens: 0,
-        outputTokens: delta.usage.outputTokens,
-        thoughtTokens: delta.usage.thoughtTokens,
-      }
-      const sumSource = delta.sumUsage ?? delta.usage
-      const emittedSumOutputSlice: AcpPromptResult["usage"] = {
-        inputTokens: 0,
-        cachedReadTokens: 0,
-        cachedWriteTokens: 0,
-        outputTokens: sumSource.outputTokens,
-        thoughtTokens: sumSource.thoughtTokens,
-      }
-      turn.emittedIntermediateUsage = mergePromptUsage(
-        turn.emittedIntermediateUsage,
-        emittedOutputSlice,
-      )
-      turn.emittedIntermediateSumUsage = sumPromptUsage(
-        turn.emittedIntermediateSumUsage,
-        emittedSumOutputSlice,
-      )
-      return this.suppressInputOccupancy(built)
+    if (delta.maxIdx >= (turn.liveGenerationIndex ?? -1)) {
+      turn.liveGenerationIndex = delta.maxIdx
+      this.updateSessionContextFromGenMetadata(s, delta.usage, true, delta.maxIdx)
     }
-
-    turn.emittedIntermediateUsage = mergePromptUsage(turn.emittedIntermediateUsage, delta.usage)
-    turn.emittedIntermediateSumUsage = sumPromptUsage(
-      turn.emittedIntermediateSumUsage,
+    turn.consumedIntermediateUsage = sumPromptUsage(
+      turn.consumedIntermediateUsage,
       delta.sumUsage ?? delta.usage,
     )
-    return built
+    // The host owns the window, buffer and background lead. Even a large
+    // measurement is useful until the host actually replaces its history.
+    const built = buildUsage(delta.usage)
+    return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(built) : built
   }
 
   private resolveTurnUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
@@ -6003,38 +6004,11 @@ export class SessionBridgeManager {
     }
 
     const rpcUsage = turn.promptResult?.usage
-    // If intermediate relay steps proactively suppressed high input occupancy
-    // and no newer `gen_metadata` row landed before turn stop, restore the real
-    // latest-step input occupancy here so `finish: "stop"` triggers clean idle
-    // compaction instead of reporting 0 or falling back to a multi-step RPC sum.
-    if (turn.lastSuppressedIntermediateUsage) {
-      const last = turn.lastSuppressedIntermediateUsage
-      const tailFromRpc =
-        turn.promptSettled && turn.allPromptsHadUsage && rpcUsage && hasPromptUsageMetrics(rpcUsage)
-          ? turn.emittedIntermediateSumUsage
-            ? subtractPromptUsage(rpcUsage, turn.emittedIntermediateSumUsage)
-            : rpcUsage
-          : undefined
-      return finishUsage({
-        inputTokens: last.inputTokens,
-        cachedReadTokens: last.cachedReadTokens,
-        cachedWriteTokens: last.cachedWriteTokens,
-        outputTokens: tailFromRpc?.outputTokens ?? 0,
-        thoughtTokens: tailFromRpc?.thoughtTokens ?? 0,
-      })
-    }
-
-    if (turn.promptSettled && turn.allPromptsHadUsage && rpcUsage && hasPromptUsageMetrics(rpcUsage)) {
-      let raw = turn.emittedIntermediateSumUsage
-        ? subtractPromptUsage(rpcUsage, turn.emittedIntermediateSumUsage)
+    const consumed = turn.consumedIntermediateUsage
+    if (rpcUsage && hasPromptUsageMetrics(rpcUsage) && (!consumed || (turn.promptSettled && turn.allPromptsHadUsage))) {
+      let raw = consumed
+        ? subtractPromptUsage(rpcUsage, consumed)
         : rpcUsage
-      if (raw && turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
-        raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
-      }
-      return finishUsage(raw)
-    }
-    if (!turn.emittedIntermediateUsage && hasPromptUsageMetrics(rpcUsage)) {
-      let raw: AcpPromptResult["usage"] = rpcUsage
       if (raw && turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
         raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
       }
@@ -6569,41 +6543,27 @@ export class SessionBridgeManager {
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         let continuingSteerSameSession = false
         const existingTurn = s.activeTurn
+        const checkpointFps = extractCompactionCheckpointFingerprints(options.prompt)
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
-          let matchedResults = extractToolResultsFromPrompt(
+          const matchedResults = extractToolResultsFromPrompt(
             options.prompt,
             existingTurn.dispatchedCallIds,
           )
-          let recoveredFromMidTurnCompaction = false
-          if (
-            matchedResults.size === 0 &&
-            existingTurn.midTurnCompacted &&
-            hasCompactionCheckpointInPrompt(options.prompt)
-          ) {
-            const recovered = new Map(existingTurn.compactedToolResults ?? [])
-            if (recovered.size < existingTurn.dispatchedCallIds.size) {
-              const liveSnapshot = await bridge.snapshotDispatchedToolResultsFromContext(
-                sessionID,
-                existingTurn.dispatchedCallIds,
-              )
-              for (const [id, result] of liveSnapshot) {
-                if (!recovered.has(id)) recovered.set(id, result)
-              }
-            }
-            existingTurn.compactedToolResults = undefined
-            existingTurn.midTurnCompacted = false
+          // A cached checkpoint can be adopted between relay steps without
+          // another hook call. Consume it here, before the continuation returns.
+          if (s.unobservedCompactionSummaryFp && checkpointFps.includes(s.unobservedCompactionSummaryFp)) {
+            bridge.deferNativeCompact(s, existingTurn)
+          }
+          const flattened = checkpointFps.length > 0 && matchedResults.size === 0
+          if (checkpointFps.length && matchedResults.size < existingTurn.dispatchedCallIds.size) {
+            await bridge.snapshotDispatchedToolResultsFromContext(s, existingTurn, matchedResults)
             options.abortSignal?.throwIfAborted()
-            if (
-              recovered.size > 0 &&
-              s.activeTurn === existingTurn &&
-              existingTurn.dispatchedCallIds.size > 0
-            ) {
-              matchedResults = recovered
-              recoveredFromMidTurnCompaction = true
+            if (s.activeTurn !== existingTurn || isTurnClosing(existingTurn)) {
+              throw new StaleAcpStartError()
             }
           }
-          if (matchedResults.size > 0) {
-            const hasTrailingUser = recoveredFromMidTurnCompaction
+          if (matchedResults.size > 0 || flattened) {
+            const hasTrailingUser = flattened
               ? !isCompactionCheckpointOnlyPrompt(options.prompt)
               : hasTrailingUserMessageAfterToolResults(
                   options.prompt,
@@ -6615,37 +6575,7 @@ export class SessionBridgeManager {
                   controller.enqueue(existingTurn.bufferedParts.shift()!)
                 }
 
-                // Feed OpenCode's tool results back into the waiting HTTP MCP calls
-                for (const callId of [...existingTurn.dispatchedCallIds]) {
-                  existingTurn.dispatchedCallIds.delete(callId)
-                  const pending = existingTurn.pendingMcpCalls.get(callId)
-                  if (!pending) continue
-                  existingTurn.pendingMcpCalls.delete(callId)
-                  if (!pending.resolved) {
-                    pending.resolved = true
-                    try {
-                      pending.abortCleanup?.()
-                    } catch {}
-                    pending.abortCleanup = undefined
-                    const res = matchedResults.get(callId)
-                    if (pending.userQuestion && pending.nativeToolCallId) {
-                      existingTurn.activeRelayedTools.add(pending.nativeToolCallId)
-                    }
-                    pending.resolve(
-                      res
-                        ? { content: res.content, isError: res.isError }
-                        : {
-                            content: [{ type: "text", text: "Tool result missing for " + callId }],
-                            isError: true,
-                          },
-                    )
-                  } else {
-                    try {
-                      pending.abortCleanup?.()
-                    } catch {}
-                    pending.abortCleanup = undefined
-                  }
-                }
+                bridge.deliverToolResults(existingTurn, matchedResults)
 
                 if (existingTurn.promptSettled) {
                   if (existingTurn.promptError) {
@@ -6675,36 +6605,7 @@ export class SessionBridgeManager {
               existingTurn.flushTimer = undefined
             }
 
-            for (const callId of [...existingTurn.dispatchedCallIds]) {
-              existingTurn.dispatchedCallIds.delete(callId)
-              const pending = existingTurn.pendingMcpCalls.get(callId)
-              if (!pending) continue
-              existingTurn.pendingMcpCalls.delete(callId)
-              if (!pending.resolved) {
-                pending.resolved = true
-                try {
-                  pending.abortCleanup?.()
-                } catch {}
-                pending.abortCleanup = undefined
-                const res = matchedResults.get(callId)
-                if (pending.userQuestion && pending.nativeToolCallId) {
-                  existingTurn.activeRelayedTools.add(pending.nativeToolCallId)
-                }
-                pending.resolve(
-                  res
-                    ? { content: res.content, isError: res.isError }
-                    : {
-                        content: [{ type: "text", text: "Tool result missing for " + callId }],
-                        isError: true,
-                      },
-                )
-              } else {
-                try {
-                  pending.abortCleanup?.()
-                } catch {}
-                pending.abortCleanup = undefined
-              }
-            }
+            bridge.deliverToolResults(existingTurn, matchedResults)
 
             if (!existingTurn.promptSettled && existingTurn.activeRelayedTools.size > 0) {
               await bridge.waitForRelayedToolsDrain(existingTurn)
@@ -6980,7 +6881,6 @@ export class SessionBridgeManager {
         // or sync `/compact` when OpenCode belatedly adopts a cached background
         // compaction summary without invoking the `compaction` hook again after
         // intervening prompts have grown `agy`'s context back up.
-        const checkpointFps = extractCompactionCheckpointFingerprints(options.prompt)
         const adoptedCachedCompaction =
           s.unobservedCompactionSummaryFp !== undefined &&
           checkpointFps.includes(s.unobservedCompactionSummaryFp)

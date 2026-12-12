@@ -55,6 +55,8 @@ export interface AgyUsageRpcResult {
 export interface AcpContextUsage {
   readonly used: number
   readonly size: number | null
+  /** Native model generation, shared by all tools from the same response. */
+  readonly generationIndex?: number
   readonly inputTokens?: number
   readonly cachedReadTokens?: number
   readonly outputTokens?: number
@@ -197,6 +199,7 @@ const contextUsageSchema = {
   properties: {
     used: { type: "number" },
     size: nullableNumberSchema,
+    generationIndex: { type: "number" },
     inputTokens: { type: "number" },
     cachedReadTokens: { type: "number" },
     outputTokens: { type: "number" },

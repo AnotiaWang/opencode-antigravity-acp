@@ -874,6 +874,14 @@ export default Plugin.define({
         if (typeof sid !== "string" || sid.length === 0) {
           return Effect.void
         }
+        if (evt.type === "session.tool.success" || evt.type === "session.tool.failed") {
+          bridge.handleToolResult(sid, evt.data.id, evt.data, evt.type === "session.tool.failed")
+          return Effect.void
+        }
+        if (evt.type === "session.compaction.ended") {
+          bridge.handleCompactionEnded(sid, evt.data.text)
+          return Effect.void
+        }
         if (evt.type === "form.replied" || evt.type === "form.cancelled") {
           bridge.handleFormSettled(sid, evt.data.id, evt.type === "form.replied" ? evt.data.answer : undefined)
           return Effect.void
@@ -959,6 +967,9 @@ export default Plugin.define({
             types: [
               "session.execution.interrupted",
               "session.execution.failed",
+              "session.tool.success",
+              "session.tool.failed",
+              "session.compaction.ended",
               "session.deleted",
               "session.archived",
               "session.moved",

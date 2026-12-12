@@ -483,7 +483,7 @@ export function readAgyUsageDeltaWithCursor(
 
 /**
  * Reads the single latest `gen_metadata` row for live context-window telemetry
- * (e.g. as a throttled fallback when `agy acp` has not pushed `usage_update`).
+ * when the matching tool step has not committed yet.
  */
 export function readAgyLatestContextUsage(
   acpSessionId: string,
@@ -511,6 +511,73 @@ export function readAgyLatestContextUsage(
       db.close()
     } catch {}
   }
+}
+
+export interface AgyToolStep {
+  readonly background: boolean
+  readonly generation?: { readonly idx: number; readonly usage: DecodedGenMetadataUsage }
+}
+
+function bytesField(fields: ProtobufField[] | null, number: number): Uint8Array | undefined {
+  const value = fields?.find((f) => f.fieldNumber === number && f.wireType === 2)?.value
+  return value instanceof Uint8Array ? value : undefined
+}
+
+/**
+ * agy 1.5.28: tool step metadata.f4 identifies the ACP call; f20.f3
+ * references the generating model call (shared by parallel tools). A
+ * run_command gets task_details.f1 only when it has actually gone async.
+ * Never infer either association from elapsed time or the command text.
+ */
+export function readAgyToolStep(
+  acpSessionId: string,
+  callId: string,
+  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+): AgyToolStep | undefined {
+  const dbPath = resolveConversationDbPath(acpSessionId, options)
+  if (!callId || !dbPath || !existsSync(dbPath)) return undefined
+  const db = openAgyDbReadonly(dbPath)
+  if (!db) return undefined
+  try {
+    // Keep the lookup bounded even on long trajectories. instr is only a
+    // prefilter: a quoted call ID in another tool's arguments is not a match.
+    const rows = db.prepare(`
+      SELECT idx, metadata, task_details FROM steps
+      WHERE idx > (SELECT MAX(idx) FROM steps) - 128
+        AND step_type = 132 AND instr(metadata, CAST(? AS BLOB)) > 0
+      ORDER BY idx DESC LIMIT 8
+    `).all(callId) as { idx: number; metadata: Uint8Array; task_details?: Uint8Array }[]
+    const text = new TextDecoder()
+    for (const row of rows) {
+      const fields = parseProtobufFields(row.metadata)
+      const call = bytesField(fields, 4)
+      if (!call) continue
+      const tool = parseProtobufFields(call)
+      if (text.decode(bytesField(tool, 1)) !== callId) continue
+      const background = text.decode(bytesField(tool, 2)) === "run_command" &&
+        !!row.task_details &&
+        text.decode(bytesField(parseProtobufFields(row.task_details), 1)) === `${acpSessionId}/task-${row.idx}`
+      const ref = bytesField(fields, 20)
+      const origin = ref && parseProtobufFields(ref)
+      if (!origin || origin.find((f) => f.fieldNumber === 2)?.value !== row.idx) return { background }
+      // Protobuf omits the default generation index (zero).
+      const idx = origin.find((f) => f.fieldNumber === 3)?.value ?? 0
+      if (typeof idx !== "number") return { background }
+      try {
+        const gen = db.prepare("SELECT data FROM gen_metadata WHERE idx = ?").get(idx) as { data?: unknown } | undefined
+        const usage = decodeAgyGenMetadataUsage(gen?.data)
+        if (usage) return { background, generation: { idx, usage } }
+      } catch {
+        // The command's task ID is still authoritative without gen_metadata.
+      }
+      return { background }
+    }
+  } catch {
+    // Optional telemetry: older schemas or uncommitted steps are not evidence.
+  } finally {
+    try { db.close() } catch {}
+  }
+  return undefined
 }
 
 /**

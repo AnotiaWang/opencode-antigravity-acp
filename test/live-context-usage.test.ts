@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   readAgyLatestContextUsage,
+  readAgyToolStep,
   readAgyUsageBaselineMaxIdx,
   readAgyUsageDelta,
   readAgyUsageDeltaWithCursor,
@@ -115,6 +116,71 @@ describe("context-format helpers", () => {
 })
 
 describe("A1 + A2: multi-step context semantics & live usage_update telemetry", () => {
+  test("attributes parallel and late tool calls to their generating round, independent of live and billing cursors", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-rounds-"))
+    const sid = "rounds"
+    const db = new Database(join(dir, `${sid}.db`))
+    db.exec(`CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, task_details BLOB)`)
+    cleanups.push(() => { db.close(); rmSync(dir, { recursive: true, force: true }) })
+    const bytes = (tag: number, value: string | number[]) => {
+      const raw = typeof value === "string" ? [...new TextEncoder().encode(value)] : value
+      return [...encodeVarint(tag * 8 + 2), ...encodeVarint(raw.length), ...raw]
+    }
+    const tool = (idx: number, generation: number, id: string, task?: string) => {
+      const call = bytes(4, [...bytes(1, id), ...bytes(2, "run_command")])
+      const origin = bytes(20, [16, idx, ...(generation ? [24, generation] : [])])
+      db.query("INSERT INTO steps VALUES (?,132,?,?)").run(
+        idx, new Uint8Array([...call, ...origin]), task ? new Uint8Array(bytes(1, task)) : null,
+      )
+    }
+    const options = { conversationsDir: dir }
+    const history: number[][] = []
+    const bridge = new SessionBridgeManager(createFakeCtx(), dir, (id) => {
+      const usage = bridge.getState(id).contextUsage
+      if (usage?.generationIndex !== undefined) history.push([usage.generationIndex, usage.used])
+    }, {
+      readUsageDbBaseline: (id) => readAgyUsageBaselineMaxIdx(id, options),
+      readUsageDbDelta: (id, start) => readAgyUsageDelta(id, start, options),
+      readToolStep: (id, callId) => readAgyToolStep(id, callId, options),
+      readPreamble: () => undefined,
+      createProc: (opts) => ({
+        initialize: async () => ({}), authenticate: async () => {}, dispose: async () => {},
+        newSession: async () => ({ sessionId: sid }), setMode: async () => {}, setModel: async () => {},
+        closeSession: async () => {},
+        prompt: async () => {
+          const gen = db.prepare("INSERT INTO gen_metadata VALUES (?,?)")
+          gen.run(0, encodeGenMetadataBlob({ inputTokens: 100, cachedReadTokens: 480_000, outputTokens: 300 }))
+          gen.run(1, encodeGenMetadataBlob({ inputTokens: 20_000, cachedReadTokens: 0, outputTokens: 400 }))
+          tool(1, 0, "call_1", "rounds/task-1")
+          tool(2, 0, "call_2", "unrelated/task-2")
+          tool(3, 0, "call_3")
+          tool(5, 1, "call_10")
+          expect(readAgyToolStep(sid, "call_1", options)?.background).toBe(true)
+          expect(readAgyToolStep(sid, "call_2", options)?.background).toBe(false)
+          expect(readAgyToolStep(sid, "call_", options)).toBeUndefined()
+          opts.onUpdate?.(sid, { sessionUpdate: "usage_update", used: 200, size: 500_000 })
+          for (const toolCallId of ["call_1", "call_2", "call_10", "call_3"]) {
+            opts.onUpdate?.(sid, { sessionUpdate: "tool_call", name: "run_command", toolCallId,
+              rawInput: { CommandLine: "pwd" }, status: "completed" })
+          }
+          return { stopReason: "end_turn" }
+        },
+      }) as any,
+    })
+    cleanups.push(() => bridge.disposeAll())
+    const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+      headers: { "x-opencode-session-id": "ses-rounds" },
+      prompt: [{ role: "user", content: [{ type: "text", text: "work" }] }],
+    })
+    const parts: any[] = await Array.fromAsync(stream)
+    expect(history).toEqual([[0, 480_100], [1, 20_000]])
+    expect(parts.filter((p) => p.type === "tool-call").map((p) =>
+      p.providerMetadata["antigravity-acp"].contextUsage.used,
+    )).toEqual([480_100, 480_100, 20_000, 480_100])
+    expect(parts.at(-1).usage).toMatchObject({ inputTokens: { total: 20_000 }, outputTokens: { total: 700 } })
+  })
+
   test("multi-step native-tool turn reports latest step input/cacheRead (not N-step sum) while preserving cumulative output/reasoning and live contextUsage", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agy-multistep-a1-a2-"))
     const acpSid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
