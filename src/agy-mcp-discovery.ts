@@ -606,23 +606,26 @@ function scanPluginsJson(
   }
 }
 
-function findWorkspaceChain(cwd: string): { readonly repoRoot?: string; readonly chain: readonly string[] } {
+function findWorkspaceChain(cwd: string, watched: Set<string>): { readonly repoRoot?: string; readonly chain: readonly string[] } {
   const resolved = path.resolve(cwd)
   const ancestors: string[] = []
   let cur = resolved
   for (;;) {
     ancestors.push(cur)
-    const gitPath = path.join(cur, ".git")
+    // A Git worktree may have a .git file. Non-colocated Jujutsu and
+    // secondary workspaces have a .jj directory and no top-level .git.
+    const jjPath = path.join(cur, ".jj")
+    watched.add(jjPath)
     try {
-      fs.statSync(gitPath)
-      // Found repo root: return ancestor-to-cwd order.
-      return { repoRoot: cur, chain: ancestors.reverse() }
+      if (fs.existsSync(path.join(cur, ".git")) || fs.statSync(jjPath, { throwIfNoEntry: false })?.isDirectory()) {
+        return { repoRoot: cur, chain: ancestors.reverse() }
+      }
     } catch {}
     const parent = path.dirname(cur)
     if (parent === cur) break
     cur = parent
   }
-  // No .git ancestor found: scan only `cwd`.
+  // No repository ancestor found: scan only `cwd`.
   return { repoRoot: undefined, chain: [resolved] }
 }
 
@@ -689,7 +692,7 @@ function toDescriptor(entry: MergedEntry): AgyMcpServerDescriptor | undefined {
  * precedence order:
  * 1. Global enabled plugins (`~/.gemini/config/plugins/` & `plugins.json`)
  * 2. Global `~/.gemini/config/mcp_config.json`
- * 3. Ancestor-to-cwd workspace (walking up to `.git` root, or just `cwd` if none):
+ * 3. Ancestor-to-cwd workspace (walking up to `.git` or `.jj`, or just `cwd` if none):
  *    enabled plugins & `.agents/`, `.agent/`, `_agents/`, `_agent/` `mcp_config.json`
  *
  * Higher precedence overrides lower (including workspace `disabled: true`
@@ -745,7 +748,7 @@ export function discoverAgyMcpServers(
 
   // 3. Ancestor-to-cwd workspace plugins & mcp_config.json
   if (cwd) {
-    const { repoRoot, chain } = findWorkspaceChain(cwd)
+    const { repoRoot, chain } = findWorkspaceChain(cwd, watched)
     for (const dir of chain) {
       for (const dotDir of WORKSPACE_DOT_DIRS) {
         const wsRoot = path.join(dir, dotDir)

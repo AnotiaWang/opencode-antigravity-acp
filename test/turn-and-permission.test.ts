@@ -687,6 +687,22 @@ test("supportsAcpAutoReview and extractAcpAutoReview parse agy 1.5.25 autoReview
   })
 })
 
+test("an explicit Ask escalation reaches OpenCode for eager and lazy relay tools", async () => {
+  const run = await startTurn({ mode: "auto", permissionAssert: () => Effect.fail("denied") })
+  try {
+    const _meta = { antigravity: { autoReview: { decision: "escalated", trigger: "ask_rule" } } }
+    const deny = { outcome: "selected", optionId: "deny" }
+    expect(await run.permission("mcp_oc_execute", undefined, { _meta })).toEqual(deny)
+    expect(await run.permission("call_mcp_tool", undefined, {
+      toolCall: { rawInput: { ServerName: "oc", ToolName: "execute" }, _meta },
+    })).toEqual(deny)
+    expect(run.approvals).toEqual(["mcp_oc_execute", "call_mcp_tool"])
+    expect(run.approvalInputs[1].metadata.autoReviewTrigger).toBe("ask_rule")
+  } finally {
+    await run.cleanup()
+  }
+})
+
 test("auto mode forwards escalated session/request_permission to OpenCode approval with autoReview details and respects denial", async () => {
   const denied = await startTurn({ mode: "auto", permissionAssert: () => Effect.fail("denied") })
   try {

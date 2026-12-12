@@ -669,6 +669,20 @@ function asPlainRecord(value: unknown): Readonly<Record<string, unknown>> | unde
   return value as Readonly<Record<string, unknown>>
 }
 
+/** agy 1.5.30 sends cumulative counters for one session/prompt, not the current window. */
+export function extractAcpTurnUsage(update: AcpSessionUpdate) {
+  const agy = asPlainRecord(update._meta?.antigravity)
+  const raw = asPlainRecord(agy?.turnUsage)
+  if (!raw) return
+  const counter = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0
+  const { inputTokens, outputTokens, cachedReadTokens = 0, cachedWriteTokens = 0, thoughtTokens = 0, totalTokens } = raw
+  if (!counter(inputTokens) || !counter(outputTokens) || !counter(cachedReadTokens) ||
+    !counter(cachedWriteTokens) || !counter(thoughtTokens) || !counter(totalTokens) ||
+    thoughtTokens > outputTokens || totalTokens === 0 ||
+    totalTokens !== inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens) return
+  return { inputTokens, outputTokens, cachedReadTokens, cachedWriteTokens, thoughtTokens, totalTokens }
+}
+
 function firstNonEmptyString(
   obj: Readonly<Record<string, unknown>>,
   keys: readonly string[],

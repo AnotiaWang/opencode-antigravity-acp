@@ -1648,6 +1648,9 @@ export default Plugin.define({
                       {(group) => (
                         <div class="agy-quota-group">
                           <div class="agy-quota-group-name">{group.name}</div>
+                          <Show when={!group.buckets.length && group.description && group.description !== group.name}>
+                            <p class="agy-hint">{group.description}</p>
+                          </Show>
                           <For each={group.buckets}>
                             {(bucket) => {
                               const winLabel = () => formatWindowLabel(bucket.window)

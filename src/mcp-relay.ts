@@ -924,6 +924,10 @@ export class McpRelayServer {
         }
       }
     }
+    // Preserve the MCP client's identity unless this server specifies its own.
+    if (!upstreamHeaders.has("user-agent") && req.headers["user-agent"]) {
+      upstreamHeaders.set("user-agent", req.headers["user-agent"])
+    }
     for (const headerName of FORWARDED_PROXY_REQUEST_HEADERS) {
       const val = req.headers[headerName]
       if (typeof val === "string" && val.length > 0) {

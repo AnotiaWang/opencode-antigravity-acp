@@ -258,6 +258,24 @@ describe("agy MCP normalization & tiered dedup matcher", () => {
 })
 
 describe("discoverActiveAgyMcpServers filesystem discovery", () => {
+  test("a nested Jujutsu workspace bounds discovery and keeps disabled overrides", () => {
+    const homeDir = makeTempDir()
+    const outer = makeTempDir()
+    const root = path.join(outer, "workspace")
+    const cwd = path.join(root, "app")
+    fs.mkdirSync(path.join(outer, ".git"))
+    fs.mkdirSync(cwd, { recursive: true })
+    writeJson(path.join(outer, ".agents", "mcp_config.json"), { mcpServers: { outer: { command: "outer" } } })
+    writeJson(path.join(root, ".agents", "mcp_config.json"), { mcpServers: { inner: { command: "inner" } } })
+    writeJson(path.join(cwd, ".agents", "mcp_config.json"), { mcpServers: { inner: { disabled: true } } })
+    expect(discoverActiveAgyMcpServers({ homeDir, cwd }).map(s => s.name)).toEqual(["outer"])
+
+    fs.mkdirSync(path.join(root, ".jj"))
+    const result = discoverAgyMcpServers({ homeDir, cwd })
+    expect(result.active).toEqual([])
+    expect(result.disabled).toMatchObject([{ name: "inner", transport: "stdio" }])
+  })
+
   test("respects precedence (global plugins -> global -> ancestor-to-cwd workspace), disabled overrides, and ignores schema caches", () => {
     const home = makeTempDir("agy-home-")
     const repo = makeTempDir("agy-repo-")

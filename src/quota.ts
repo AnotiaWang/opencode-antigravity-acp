@@ -623,6 +623,11 @@ function formatCompactGroupName(name: string): string {
   return stripped || trimmed
 }
 
+function quotaGroupInfo(group: AgyQuotaGroup): string {
+  const description = group.description?.replace(/\s+/g, " ").trim()
+  return description && description !== group.name ? `${group.name}: ${description}` : group.name
+}
+
 /**
  * Formats a concise, single-line summary of an `AgyQuotaSnapshot` carrying all
  * key quota percentages and reset countdowns. Used for synthetic notice
@@ -643,7 +648,10 @@ export function formatQuotaSummary(
 
   const groupParts: string[] = []
   for (const group of snapshot.groups) {
-    if (group.buckets.length === 0) continue
+    if (group.buckets.length === 0) {
+      groupParts.push(quotaGroupInfo(group))
+      continue
+    }
     const bucketParts = group.buckets.map((bucket) => {
       const win = formatWindowLabel(bucket.window, { compact: true })
       const balance = formatQuotaBalance(bucket)
@@ -674,7 +682,12 @@ export function formatQuotaMarkdown(
     : "### Antigravity Quota"
 
   const rows: string[] = []
+  const notes: string[] = []
   for (const group of snapshot.groups) {
+    if (group.buckets.length === 0) {
+      notes.push(`- ${quotaGroupInfo(group).replace(/[\\`*_[\]<>]/g, "\\$&")}`)
+      continue
+    }
     for (const bucket of group.buckets) {
       const win = formatWindowLabel(bucket.window)
       const balance = formatQuotaBalance(bucket)
@@ -691,23 +704,16 @@ export function formatQuotaMarkdown(
       ? `Cached ${ageSec}s ago`
       : "Updated just now"
 
-  if (rows.length === 0) {
-    return [
-      header,
-      "",
-      "_No quota buckets returned by Antigravity CLI._",
-      "",
-      `_${freshness} · \`/agy-usage refresh\` to force refresh._`,
-    ].join("\n")
+  const sections = [header]
+  if (rows.length) {
+    sections.push([
+      "| Pool | Window | Remaining | Bar | Resets |",
+      "| :--- | :--- | ---: | :--- | :--- |",
+      ...rows,
+    ].join("\n"))
   }
-
-  return [
-    header,
-    "",
-    "| Pool | Window | Remaining | Bar | Resets |",
-    "| :--- | :--- | ---: | :--- | :--- |",
-    ...rows,
-    "",
-    `_${freshness} · \`/agy-usage refresh\` to force refresh._`,
-  ].join("\n")
+  if (notes.length) sections.push(notes.join("\n"))
+  if (!snapshot.groups.length) sections.push("_No quota buckets returned by Antigravity CLI._")
+  sections.push(`_${freshness} · \`/agy-usage refresh\` to force refresh._`)
+  return sections.join("\n\n")
 }

@@ -23,6 +23,7 @@ import {
   discoverAcpModels,
   extractAcpAutoReview,
   extractAcpPlanTier,
+  extractAcpTurnUsage,
   formatAcpAutoReviewNote,
   isAcpSessionNotFound,
   isAgyVersionAtLeast,
@@ -343,6 +344,8 @@ interface ActiveTurn {
   usageDbCursorMaxIdx?: number
   /** Raw sum of rows already consumed at relay boundaries, for RPC tail subtraction. */
   consumedIntermediateUsage?: AcpPromptResult["usage"]
+  /** Protocol fallback when SQLite is unavailable. A relay commits the turn to one source. */
+  streamedUsage?: StreamedUsage
   /** Latest positive `usage_update` observed during this turn. */
   lastUsageUpdate?: { readonly used: number; readonly size: number | null }
   /** Separate from the accounting cursor: observing a round must not bill it. */
@@ -719,7 +722,7 @@ function sumPromptUsage(
 function capInputUsageToContextOccupancy(
   raw: NonNullable<AcpPromptResult["usage"]>,
   contextUsed: number,
-): AcpPromptResult["usage"] {
+): NonNullable<AcpPromptResult["usage"]> {
   if (!Number.isFinite(contextUsed) || contextUsed <= 0) return raw
   const norm = buildUsage(raw)
   const noCache = norm.inputTokens.noCache ?? 0
@@ -754,7 +757,7 @@ function capInputUsageToContextOccupancy(
 function subtractPromptUsage(
   total: NonNullable<AcpPromptResult["usage"]>,
   emitted: NonNullable<AcpPromptResult["usage"]>,
-): AcpPromptResult["usage"] {
+): NonNullable<AcpPromptResult["usage"]> {
   const normTotal = buildUsage(total)
   const normEmitted = buildUsage(emitted)
   const sub = (a: number | undefined, b: number | undefined): number =>
@@ -799,6 +802,39 @@ function hasPromptUsageMetrics(raw?: AcpPromptResult["usage"]): boolean {
     const v = r[k]
     return typeof v === "number" && Number.isFinite(v) && v > 0
   })
+}
+
+interface StreamedUsage {
+  /** Cumulative within a single session/prompt; resets on a 404 continuation. */
+  snapshot?: ReturnType<typeof extractAcpTurnUsage>
+  /** Latest input and summed output since the previous OpenCode relay boundary. */
+  pending?: AcpPromptResult["usage"]
+  relayed?: boolean
+}
+
+function recordStreamedUsage(turn: ActiveTurn, update: AcpSessionUpdate): void {
+  // Once SQLite billed a relay, its cursor owns the remaining rows.
+  if (turn.consumedIntermediateUsage) return
+  const next = extractAcpTurnUsage(update)
+  if (!next) return
+  const stream = turn.streamedUsage ??= { pending: turn.promptResult?.usage }
+  const prev = stream.snapshot
+  if (prev && (next.totalTokens <= prev.totalTokens || next.inputTokens < prev.inputTokens ||
+    next.cachedReadTokens < prev.cachedReadTokens || next.cachedWriteTokens < prev.cachedWriteTokens ||
+    next.outputTokens < prev.outputTokens || next.thoughtTokens < prev.thoughtTokens)) return
+
+  // Adjacent snapshots give one model call. If notifications were skipped,
+  // bound the combined input by occupancy, never the cumulative billed total.
+  const delta = prev ? subtractPromptUsage(next, prev) : next
+  stream.pending = mergePromptUsage(stream.pending, capInputUsageToContextOccupancy(delta, update.used ?? 0))
+  stream.snapshot = next
+}
+
+function finishStreamedPrompt(stream: StreamedUsage, usage: NonNullable<AcpPromptResult["usage"]>): void {
+  // The reply normally repeats the last snapshot. If an update was lost, only
+  // add the unreported tail. The previous call's window cannot bound this one.
+  const tail = stream.snapshot ? subtractPromptUsage(usage, stream.snapshot) : usage
+  if (hasPromptUsageMetrics(tail)) stream.pending = mergePromptUsage(stream.pending, tail)
 }
 
 export function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
@@ -4683,19 +4719,20 @@ export class SessionBridgeManager {
 
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // OpenCode enforces permissions when it runs a registered relay tool.
+    // An explicit ACP escalation (e.g. a saved Ask rule) still needs review.
     // Turbo mode explicitly opts into skipping all permission prompts.
     // In `auto` mode, `agy` already auto-approves safe edits/commands internally
     // and only sends `session/request_permission` when escalating a sensitive
     // path (`.env`, `.git`, `.vscode`, `~/.gemini`), explicit `Ask` rule,
     // `force_ask` hook, or `autoReview` trigger — so those requests must reach
     // the user via OpenCode's approval dialog.
-    if (this.isOcRelayToolCall(s, toolName, params.toolCall?.rawInput) || s.mode === "turbo") {
+    const autoReview = extractAcpAutoReview(params)
+    if (s.mode === "turbo" || (!autoReview?.escalated && this.isOcRelayToolCall(s, toolName, params.toolCall?.rawInput))) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
     }
 
-    const autoReview = extractAcpAutoReview(params)
     const autoReviewNote = autoReview ? formatAcpAutoReviewNote(autoReview) : undefined
     const title = String(params.toolCall?.title ?? toolName)
     const resources: string[] = []
@@ -5325,6 +5362,7 @@ export class SessionBridgeManager {
       // context size; ignore it so live UI telemetry isn't overwritten with stale
       // high occupancy right before compaction finishes.
       if (s.compactingNative) return
+      if (s.activeTurn && !s.activeTurn.promptSettled) recordStreamedUsage(s.activeTurn, update)
       // `usage_update.used` reports live context-window occupancy (mostly cached
       // prefix), NOT turn billing usage. Never feed it into uncached input
       // tokens; expose it as live telemetry for the ComposerPill / popover and
@@ -5951,17 +5989,24 @@ export class SessionBridgeManager {
    * - `outputTokens` / `thoughtTokens` sum all generated tokens in this slice.
    */
   private consumeIntermediateStepUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
-    if (!this.readUsageDbDeltaWithCursorFn) return buildUsage()
     const acpSid = turn.acpSessionId ?? s.acpSessionId
     const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
-    if (!acpSid || cursor === undefined) return buildUsage()
+    const stream = turn.streamedUsage
     let delta: AgyUsageDeltaWithCursor | undefined
-    try {
-      delta = this.readUsageDbDeltaWithCursorFn(acpSid, cursor)
-    } catch {
-      delta = undefined
+    if (!stream?.relayed && acpSid && cursor !== undefined) {
+      try {
+        delta = this.readUsageDbDeltaWithCursorFn?.(acpSid, cursor)
+      } catch {}
     }
-    if (!delta || !hasPromptUsageMetrics(delta.usage)) return buildUsage()
+    if (!delta || !hasPromptUsageMetrics(delta.usage)) {
+      if (!stream?.pending) return buildUsage()
+      // A late SQLite commit can contain the very same calls. Never replay it.
+      stream.relayed = true
+      const usage = buildUsage(stream.pending)
+      stream.pending = undefined
+      return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(usage) : usage
+    }
+    turn.streamedUsage = undefined
     turn.usageDbCursorMaxIdx = delta.maxIdx
     if (delta.maxIdx >= (turn.liveGenerationIndex ?? -1)) {
       turn.liveGenerationIndex = delta.maxIdx
@@ -5984,6 +6029,7 @@ export class SessionBridgeManager {
     }
     const acpSid = turn.acpSessionId ?? s.acpSessionId
     const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
+    if (turn.streamedUsage?.relayed) return finishUsage(turn.streamedUsage.pending)
     // Prefer SQLite `gen_metadata` first (even on normal `end_turn`) because
     // `agy acp`'s `session/prompt` response sums `inputTokens` and
     // `cachedReadTokens` across every internal native-tool step, which can
@@ -6003,13 +6049,14 @@ export class SessionBridgeManager {
       }
     }
 
+    if (turn.streamedUsage?.pending) return finishUsage(turn.streamedUsage.pending)
     const rpcUsage = turn.promptResult?.usage
     const consumed = turn.consumedIntermediateUsage
     if (rpcUsage && hasPromptUsageMetrics(rpcUsage) && (!consumed || (turn.promptSettled && turn.allPromptsHadUsage))) {
       let raw = consumed
         ? subtractPromptUsage(rpcUsage, consumed)
         : rpcUsage
-      if (raw && turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
+      if (turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
         raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
       }
       return finishUsage(raw)
@@ -6153,6 +6200,7 @@ export class SessionBridgeManager {
     let finished = false
     let abortedOnApiError = false
     let acpSessionId: string | undefined
+    let streamedUsage: AcpPromptResult["usage"]
 
     const closeOpen = () => {
       if (!streamController) return
@@ -6176,9 +6224,13 @@ export class SessionBridgeManager {
       dangerouslySkipPermissions: false,
       sandbox: this.pluginConfig.sandbox,
       ...(this.pluginConfig.processPerSession ? { processPerSession: true } : {}),
-      onUpdate: (_sid, update) => {
+      onUpdate: (sid, update) => {
         if (finished || !streamController) return
         if (update.sessionUpdate === "usage_update") {
+          if (sid === acpSessionId) {
+            const next = extractAcpTurnUsage(update)
+            if (next && next.totalTokens > (streamedUsage?.totalTokens ?? 0)) streamedUsage = next
+          }
           return
         }
         if (update.sessionUpdate === "agent_thought_chunk") {
@@ -6429,7 +6481,7 @@ export class SessionBridgeManager {
               controller.enqueue({
                 type: "finish",
                 finishReason: acpFinishReason(promptRes?.stopReason),
-                usage: buildUsage(resolvedRawUsage),
+                usage: buildUsage(resolvedRawUsage ?? streamedUsage),
                 providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
               })
             } catch {}
@@ -7023,6 +7075,7 @@ export class SessionBridgeManager {
               }
             }
             turn.promptSettled = false
+            if (turn.streamedUsage) turn.streamedUsage.snapshot = undefined
             const pending = proc.prompt(acpSessionId, blocks)
             turn.promptPromise = pending
             // Track the in-flight prompt so a follow-up turn waits for a
@@ -7065,6 +7118,9 @@ export class SessionBridgeManager {
                   if (acceptedHandoff) handoffWrite = write
                 }
                 const resHasUsage = hasPromptUsageMetrics(res?.usage)
+                if (turn.streamedUsage && resHasUsage && res.usage) {
+                  finishStreamedPrompt(turn.streamedUsage, res.usage)
+                }
                 if (!resHasUsage) turn.allPromptsHadUsage = false
                 turn.promptResult = {
                   stopReason: res?.stopReason ?? turn.promptResult?.stopReason,

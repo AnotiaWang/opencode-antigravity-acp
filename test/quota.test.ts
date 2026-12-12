@@ -402,6 +402,23 @@ describe("quota parser & helpers", () => {
     }
   })
 
+  test("informational quota groups survive without metered buckets and alongside them", () => {
+    const info = { name: "Workspace", description: "Usage is shared\nacross the organization." }
+    const snap = parseAgyUsageOutput(JSON.stringify({ command: { data: { groups: [info] } } }))
+    const note = "Workspace: Usage is shared across the organization."
+    expect(formatQuotaSummary(snap)).toBe(`Antigravity Quota: ${note}`)
+    expect(formatQuotaMarkdown(snap)).toContain(note)
+    expect(formatQuotaMarkdown(snap)).not.toMatch(/No quota|Remaining|⚠️|0%/)
+
+    const mixed = parseAgyUsageOutput(JSON.stringify({
+      command: { data: { groups: [info, { name: "Extra", buckets: [{ window: "5h", remaining_amount: 3 }] }] } },
+    }))
+    for (const text of [formatQuotaSummary(mixed), formatQuotaMarkdown(mixed)]) {
+      expect(text).toContain(note)
+      expect(text).toContain("3 remaining")
+    }
+  })
+
   test("formatQuotaMarkdown renders plan tier, bars, low-quota warning, and reset countdowns", () => {
     const now = Date.parse("2026-12-01T11:16:00Z")
     const snap = parseAgyUsageOutput(SAMPLE_LIVE_USAGE_JSON, {

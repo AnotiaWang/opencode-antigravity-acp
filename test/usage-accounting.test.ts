@@ -77,6 +77,7 @@ function createBridge(
   onPrompt: (call: {
     attempt: number
     emitText: (text: string) => void
+    emitUsage: (used: number, turnUsage: Usage) => void
     relay: () => Promise<void>
   }) => AcpPromptResult | Promise<AcpPromptResult>,
 ) {
@@ -130,6 +131,11 @@ function createBridge(
                 sessionUpdate: "agent_message_chunk",
                 content: { type: "text", text },
               }),
+            emitUsage: (used, turnUsage) =>
+              opts.onUpdate?.(sid, {
+                sessionUpdate: "usage_update", used, size: 1_048_576,
+                _meta: { antigravity: { turnUsage } },
+              }),
             relay: async () => {
               if (!relayServer) throw new Error("Expected an OpenCode relay server")
               const response = await fetch(relayServer.url, {
@@ -168,6 +174,93 @@ function createBridge(
     },
   }
 }
+
+// Captured from agy 1.5.30: a read_file call followed by a short response.
+const firstCall = { inputTokens: 14_852, outputTokens: 166, cachedReadTokens: 0, cachedWriteTokens: 0, thoughtTokens: 93, totalTokens: 15_018 }
+const bothCalls = { inputTokens: 17_100, outputTokens: 181, cachedReadTokens: 12_803, cachedWriteTokens: 0, thoughtTokens: 106, totalTokens: 30_084 }
+const lastInput = { total: 15_051, noCache: 2_248, cacheRead: 12_803, cacheWrite: 0 }
+
+test("turnUsage gives the latest model input and cumulative output without SQLite or double billing", async () => {
+  const db = openUsageDb()
+  const { stream } = createBridge(db, ({ emitUsage }) => {
+    emitUsage(15_018, firstCall)
+    emitUsage(15_066, bothCalls)
+    emitUsage(15_066, bothCalls)
+    emitUsage(15_018, firstCall)
+    emitUsage(15_066, { ...bothCalls, totalTokens: 31_000 })
+    return { stopReason: "end_turn", usage: bothCalls }
+  })
+  const parts = await Array.fromAsync(await stream())
+  expect(parts.find(p => p.type === "finish")?.usage).toEqual({
+    inputTokens: lastInput, outputTokens: { total: 181, reasoning: 106, text: 75 },
+  })
+})
+
+test("turnUsage relays pay once even when SQLite catches up and only the final RPC has the tail", async () => {
+  const db = openUsageDb()
+  db.createTable()
+  const { bridge, sessionID, stream } = createBridge(db, async ({ emitUsage, relay }) => {
+    emitUsage(15_018, firstCall)
+    await relay()
+    db.insert(0, firstCall)
+    return { stopReason: "end_turn", usage: bothCalls }
+  })
+  bridge.updateContextSnapshot(sessionID, {
+    systemText: "", agent: "build", tools: { execute: { description: "Run JS", input: { type: "object" } } },
+  })
+  const first = await Array.fromAsync(await stream())
+  const call = first.find(p => p.type === "tool-call")!
+  expect(first.find(p => p.type === "finish")?.usage.outputTokens.total).toBe(166)
+  const last = await Array.fromAsync(await stream([
+    ...userPrompt,
+    { role: "tool", content: [{
+      type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: "1" },
+    }] },
+  ]))
+  expect(last.find(p => p.type === "finish")?.usage).toEqual({
+    inputTokens: lastInput, outputTokens: { total: 15, reasoning: 13, text: 2 },
+  })
+})
+
+test("steering a 404 continuation uses per-prompt snapshots even before the RPC resolves", async () => {
+  const db = openUsageDb()
+  const started = Promise.withResolvers<void>()
+  const pending = Promise.withResolvers<AcpPromptResult>()
+  const { bridge, sessionID, stream } = createBridge(db, ({ attempt, emitUsage, emitText }) => {
+    if (attempt === 1) {
+      emitUsage(15_018, firstCall)
+      emitText(notFound)
+      return { stopReason: "end_turn", usage: firstCall }
+    }
+    emitUsage(505, { inputTokens: 500, outputTokens: 5, totalTokens: 505 })
+    started.resolve()
+    return pending.promise
+  })
+  const parts = Array.fromAsync(await stream())
+  try {
+    await started.promise
+    await bridge.handleSteer(sessionID)
+    expect((await parts).find(p => p.type === "finish")?.usage).toMatchObject({
+      inputTokens: { total: 500 }, outputTokens: { total: 171, reasoning: 93 },
+    })
+  } finally {
+    pending.resolve({ stopReason: "cancelled" })
+  }
+})
+
+test.each(["primary", "generate"])("valid turnUsage fills missing %s totals, but SQLite measurements win", async (kind) => {
+  for (const dbAvailable of [false, true]) {
+    const db = openUsageDb()
+    db.createTable()
+    const { stream } = createBridge(db, ({ emitUsage }) => {
+      emitUsage(15_018, firstCall)
+      if (dbAvailable) db.insert(0, beforeRetry)
+      return { stopReason: "end_turn" }
+    })
+    const parts = await Array.fromAsync(await stream(userPrompt, kind))
+    expect(parts.find(p => p.type === "finish")?.usage.outputTokens.total).toBe(dbAvailable ? 100 : 166)
+  }
+})
 
 test("404 continuation recovers both attempts when the first prompt response has no usage", async () => {
   const db = openUsageDb()

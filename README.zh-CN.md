@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.29-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.30-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -48,6 +48,7 @@ opencode service restart
 - **+ Code Mode *（默认）*：** 挂载单个 `oc` Code Mode MCP 服务（包含 `execute`、`subagent` 等工具，并标记 `antigravity/alwaysLoad: true` 防止被 `agy` 降级为懒加载），同时通过 `_meta.antigravity.systemPrompt.append` 动态传递去重后的 `core/codemode` 目录与客户端 `api/*` 会话指令（支持会话中途增量更新；在旧版 `agy` 上自动回退为紧凑的单行命名空间摘要）。自动遮蔽重叠的 OpenCode 内置工具（`read`、`write`、`edit`、`multiedit`、`apply_patch`、`bash`、`shell`、`grep`、`glob`、`ls`、`list`、`webfetch`、`websearch`、`todowrite`、`todoread`、`codesearch`、`question`）、已直连的 MCP 服务（`401` 需 OAuth 认证的远程服务除外）以及 `dedup` 去重命中项，避免工具重复暴露。
 - **Pure ACP *（可选关闭）*：** 不桥接任何 Code Mode 或 OpenCode MCP 工具（除非显式开启直连透传，否则 `mcpServers: []`）。由 OpenCode 插件或宿主（如 OpenChamber）注入的非 MCP 自定义工具仍可正常中转（在 Desktop 中显示为 `Pure ACP (+N)`），重叠的 OpenCode 内置工具仍保持遮蔽。
 - **审批模式（`/agy-mode`）：** 通过 `current_mode_update` 与宿主双向同步——支持 `Turbo`（`--dangerously-skip-permissions`，绕过 `Auto` 的终端沙箱）、`Auto` *（默认）*、`Accept edits`、`Ask` 和 `Plan`。
+  从 `agy 1.5.30` 起，ACP 会应用 `settings.json` 中保存的 `allow`、`deny` 和 `ask` 规则。非 Turbo 模式下，`autoReview` 明确要求审批的 `oc` 中转调用也会交给 OpenCode 做权限检查。
 
 ### MCP 透传与去重
 
@@ -62,6 +63,8 @@ opencode service restart
 
 远程 HTTP MCP 工具 schema（连同 `oc` 中转 schema）会经由插件的认证本地回环代理自动做 Gemini 兼容性清理，自动移除非法空 `enum` 条目并补齐 `type: "array"` 缺失的 `items` 定义，并对非 `tools/list` 流量保持透明流式透传。
 
+代理默认透传客户端的 `User-Agent`，服务器配置中的自定义值优先。工作区配置发现以最近的 Git（`.git`）或 Jujutsu（`.jj`）根目录为边界。
+
 > 在 `agy >= 1.5.26` 上，客户端直连 MCP 默认通过 `call_mcp_tool` 懒加载（如需将特定已挂载服务设为急切加载，可配置 `eagerMcpServers` / `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS` 或 `forceAllToolsEager`）。在旧版 `agy < 1.5.26` 上，直连 MCP 共享约 20k token 的急切 schema 预算——建议优先使用 `dedup` 或 `manual` 避免重复或工具被截断。
 
 ### 回合中段 `steer` 支持
@@ -75,6 +78,7 @@ opencode service restart
 - 在 OpenCode Desktop、TUI 或 OpenChamber 中运行 `/agy-usage`（或 `/agy-usage refresh`）。
 - 在 Desktop 打开 **`ACP`** 弹窗，按需懒加载 5 小时与每周剩余额度条、重置倒计时、低额度高亮（`<= 20%` 警告、`<= 10%` 严重）及订阅等级（来自 ACP 元数据）。
 - 仅百分比额度显示进度条及低额度告警。按次数计的额度显示为 `8 remaining` 或 `0 remaining`，缺失和停用的额度分别显示为 `Unavailable` 和 `Disabled`。
+- 共享额度池未提供个人限额时，命令和 Desktop 弹窗会显示分组名称和 `agy` 返回的说明。
 
 ### 历史分叉与提问
 
@@ -92,6 +96,7 @@ opencode service restart
 - **生命周期与用量追踪：** 实时追踪 token / 上下文用量；本地执行自动标题而不消耗 ACP 回合；将压缩委派给 `agy` 内置 `/compact`（`agy >= 1.3.5`，支持中转期延迟压缩阻断循环与旧版 `agy` 干净会话轮换回退）；自动通过 `--add-dir` 挂载 OpenCode worktree；支持 `agy 1.5.23+` 原生 `session/fork` 与纯文本衔接回退；会话删除或重载时自动回收子进程。
   注：`agy` 1.5.22 的无头工作流用量统计修复尚未覆盖 ACP，单轮 token 用量仍可能漏报 `run_workflow` 子工作流消耗。
 - **长任务的上下文占用：** 插件只读本地 `agy` 会话库，按调用 ID 将工具关联到模型轮次。能确认归属时，工具的 `native.contextUsage` 记录 `generationIndex` 和 `used`（未缓存输入 + 缓存读取）。并行工具共享一次占用，不能相加；工具返回内容在下一次模型请求中计入。纯 `agy` 内部调用会实时更新 ACP 状态，OpenCode 在工具中转或回合结束时判断压缩。
+- **流式用量回退（`agy 1.5.30+`）：** 本地用量记录不可用时，插件用相邻 `turnUsage` 快照的差值还原最近一次模型输入，累计新增的输出，工具中转和 `steer` 时也能上报。整轮累计消耗不会被当作当前上下文占用。
 - **后台预压缩：** 工具中转期间，插件在每个有新用量的步骤上报最新实测输入，OpenCode 按自己的窗口和 `compaction.buffer` 决定何时准备和采纳摘要。只有采纳后，插件才将本回合剩余步骤的输入报为 0，避免旧窗口重复触发压缩；实时占用、输出和推理量仍正常记录。工具结果按调用 ID 交还，原生压缩等到回合结束再执行。
 - **后台命令：** 确认 `run_command` 已转后台后，中转工具可继续执行；`running_in_background` 只表示已转后台，不代表命令执行成功。
 - **按额度池熔断器：** 遇到 `429`/`RESOURCE_EXHAUSTED`/`403`/`PERMISSION_DENIED` 时首次即停并抑制 OpenCode 重试循环，按额度池（`claude-gpt`、`gemini`、`other`；`403`/`PERMISSION_DENIED` 为 `global`）触发持久化 60 秒冷却，未受影响的模型池可立即继续使用。

@@ -682,6 +682,7 @@ describe("Authenticated loopback HTTP MCP sanitizing proxy", () => {
         headers: [
           { name: "Authorization", value: "Bearer upstream-secret-token" },
           { name: "X-Api-Key", value: "k-123" },
+          { name: "User-Agent", value: "custom-mcp-client" },
         ],
       })
 
@@ -714,6 +715,7 @@ describe("Authenticated loopback HTTP MCP sanitizing proxy", () => {
           "content-type": "application/json",
           accept: "application/json, text/event-stream",
           "mcp-session-id": "client-sess-1",
+          "user-agent": "antigravity-client/1.5.30",
           "mcp-protocol-version": "2025-03-26",
         },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
@@ -731,6 +733,7 @@ describe("Authenticated loopback HTTP MCP sanitizing proxy", () => {
       expect(firstUpstreamReq.headers["authorization"]).toBeUndefined()
       expect(firstUpstreamReq.headers["x-upstream-tenant"]).toBe("team-a")
       expect(firstUpstreamReq.headers["mcp-session-id"]).toBe("client-sess-1")
+      expect(firstUpstreamReq.headers["user-agent"]).toBe("antigravity-client/1.5.30")
       expect(firstUpstreamReq.headers["mcp-protocol-version"]).toBe("2025-03-26")
       expect(firstUpstreamReq.headers["accept"]).toBe("application/json, text/event-stream")
 
@@ -744,6 +747,7 @@ describe("Authenticated loopback HTTP MCP sanitizing proxy", () => {
       const authedReq = seenRequests[1]
       expect(authedReq.headers["authorization"]).toBe("Bearer upstream-secret-token")
       expect(authedReq.headers["x-api-key"]).toBe("k-123")
+      expect(authedReq.headers["user-agent"]).toBe("custom-mcp-client")
 
       // 5. Gzipped JSON tools/list response: decoded, sanitized, and Content-Encoding/Length fixed!
       const gzRes = await fetch(`${noAuthProxyUrl}?mode=gzip`, {
