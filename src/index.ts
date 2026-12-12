@@ -336,7 +336,7 @@ export default Plugin.define({
       // is preserved in Code Mode so `mcp_oc_*` round-trips are permitted,
       // cleared (`{}`) in Pure ACP opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
             const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
@@ -350,6 +350,9 @@ export default Plugin.define({
               ? extractApiInstructionsFromSystem(input.system as readonly unknown[])
               : undefined
             bridge.updateContextSnapshot(input.sessionID, {
+              // The session hook carries the location, unlike plugin setup
+              // or a detached ACP callback. TUI needs it on form.created.
+              runInLocation: Effect.runPromiseWith(yield* Effect.context<never>()),
               systemText: "",
               agent: input.agent,
               tools: input.tools,
@@ -871,6 +874,10 @@ export default Plugin.define({
         if (typeof sid !== "string" || sid.length === 0) {
           return Effect.void
         }
+        if (evt.type === "form.replied" || evt.type === "form.cancelled") {
+          bridge.handleFormSettled(sid, evt.data.id, evt.type === "form.replied" ? evt.data.answer : undefined)
+          return Effect.void
+        }
         if (evt.type === "session.instructions.updated") {
           if (hasApiInstructionDelta(evt?.data?.delta) && bridge.hasSession(sid)) {
             bridge.markApiInstructionsDirty(sid)
@@ -960,6 +967,8 @@ export default Plugin.define({
               "session.inbox.enqueued",
               "session.inbox.delivery.changed",
               "session.instructions.updated",
+              ...(bridge.supportsSessionForms()
+                ? ["form.replied", "form.cancelled"] as const : []),
             ],
           })
           .pipe(

@@ -186,6 +186,7 @@ interface AcpSessionLaunch {
 
 export interface AcpSessionUpdate {
   readonly sessionUpdate: string
+  readonly messageId?: string
   readonly content?: { readonly type?: string; readonly text?: string } | ReadonlyArray<unknown>
   readonly toolCallId?: string
   readonly name?: string
@@ -379,12 +380,17 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
       matchedAvailIds.add(m.modelId)
     }
 
-    const defaultAcpModelId = availIds.has(base.value)
-      ? base.value
-      : variants.find((v) => v.id === "medium")?.acpModelId ??
-        variants.find((v) => v.id === "high")?.acpModelId ??
-        variants[0]?.acpModelId ??
-        base.value
+    const current = sessionResult?.models?.currentModelId
+    const selected = variants.find((v) => v.acpModelId === current) ??
+      (modelOpt?.currentValue === base.value && (!current || current === base.value)
+        ? variants.find((v) => v.thoughtLevel === thoughtOpt?.currentValue)
+        : undefined)
+    const defaultAcpModelId = selected?.acpModelId ??
+      (availIds.has(base.value) ? base.value : undefined) ??
+      variants.find((v) => v.id === "medium")?.acpModelId ??
+      variants.find((v) => v.id === "high")?.acpModelId ??
+      variants[0]?.acpModelId ??
+      base.value
 
     return {
       id: base.value,
@@ -777,6 +783,7 @@ export function formatAcpAutoReviewNote(autoReview: AcpAutoReviewMetadata): stri
 export const MIN_AGY_NATIVE_COMPACT_VERSION = "1.3.5"
 export const MIN_AGY_SINGLE_PROCESS_HTTP_MCP_VERSION = "1.5.26"
 export const MIN_AGY_MULTIMODAL_MEDIA_VERSION = "1.5.27"
+export const MIN_AGY_FORK_POINT_VERSION = "1.5.28"
 
 /**
  * Returns true when `agentCapabilities` advertises `mcpCapabilities.http: true`
@@ -903,6 +910,7 @@ export class AcpProcess {
   private _planTier: string | null = null
   private _agentCapabilities?: AcpAgentCapabilities
   private _agentVersion?: string
+  private unifiedGoogleLogin = false
 
   constructor(private readonly options: AcpProcessOptions) {
     const binary = options.binaryPath ?? resolveAgyBinary()
@@ -1333,12 +1341,18 @@ export class AcpProcess {
     if (agentVersion) {
       this._agentVersion = agentVersion
     }
+    // agy 1.5.29 folded Enterprise into "Continue with Google". Leave
+    // explicit selections alone if the server did not report its methods.
+    const methods = res?.authMethods ?? res?.auth_methods
+    this.unifiedGoogleLogin = Array.isArray(methods) &&
+      methods.some((method) => method?.id === "oauth-personal") &&
+      !methods.some((method) => method?.id === "oauth-business")
     return res
   }
 
   private launchSession(
     method: "session/new" | "session/resume" | "session/fork",
-    params: AcpSessionLaunch & { readonly sessionId?: string },
+    params: AcpSessionLaunch & { readonly sessionId?: string; readonly messageId?: string },
     timeoutMs: number,
   ): Promise<any> {
     const append = params.systemPromptAppend?.trim()
@@ -1355,13 +1369,21 @@ export class AcpProcess {
     if (params.forceAllToolsEager === true) {
       antigravityMeta.forceAllToolsEager = true
     }
+    const meta: Record<string, unknown> = {}
+    if (Object.keys(antigravityMeta).length > 0) meta.antigravity = antigravityMeta
+    if (method === "session/fork" && params.messageId !== undefined) {
+      // Older servers silently ignore this extension and copy the *whole*
+      // conversation. Never send an unscoped fork for a historical boundary.
+      if (!params.messageId.trim() || !isAgyVersionAtLeast(this.agentVersion, MIN_AGY_FORK_POINT_VERSION)) {
+        return Promise.reject(new Error("ACP fork point unavailable"))
+      }
+      meta.jetbrains = { air: { fork: { messageId: params.messageId } } }
+    }
     const payload = {
       ...(params.sessionId === undefined ? {} : { sessionId: params.sessionId }),
       cwd: params.cwd,
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
-      ...(Object.keys(antigravityMeta).length > 0
-        ? { _meta: { antigravity: antigravityMeta } }
-        : {}),
+      ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
     }
     return this.request(method, payload, timeoutMs).then((res) => {
       this.capturePlanTier(res)
@@ -1377,7 +1399,7 @@ export class AcpProcess {
     return this.launchSession("session/resume", params, 20_000)
   }
 
-  forkSession(params: AcpSessionLaunch & { readonly sessionId: string }): Promise<any> {
+  forkSession(params: AcpSessionLaunch & { readonly sessionId: string; readonly messageId?: string }): Promise<any> {
     return this.launchSession("session/fork", params, 30_000)
   }
 
@@ -1416,7 +1438,9 @@ export class AcpProcess {
         'ACP auth method "gemini-api-key" requires GEMINI_API_KEY to be set (or pass apiKey). Set GEMINI_API_KEY or choose another method via ANTIGRAVITY_ACP_AUTH_METHOD (oauth-personal | oauth-business | gemini-api-key | agent-platform).',
       )
     }
-    const payload: any = { methodId }
+    const payload: any = {
+      methodId: methodId === "oauth-business" && this.unifiedGoogleLogin ? "oauth-personal" : methodId,
+    }
     if (params?.apiKey) {
       payload._meta = { apiKey: params.apiKey }
     }

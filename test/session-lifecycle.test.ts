@@ -32,6 +32,7 @@ function fakeProc(seq: number, callbacks: AcpProcessOptions) {
   let nextSession = 0
   return {
     isClosed: false,
+    agentVersion: undefined as string | undefined,
     supportsSystemPromptAppend: () => true,
     supportsSessionFork: () => true,
     initialize: async () => {},
@@ -290,6 +291,18 @@ const CHILD_ID = "ses-fork-child"
 const CHILD_STORAGE = `antigravity-acp:session:${CHILD_ID}`
 const MISSING_SESSION = Object.assign(new Error("Session not found (ACP code -32002)"), { acpCode: -32002 })
 
+test.each(["prompt", "generate"])("ACP refusal is a content filter finish for %s", async (kind) => {
+  const h = setup(undefined, (proc) => proc.prompt.mockResolvedValue({ stopReason: "refusal" }))
+  const model = h.bridge.createLanguageModel("gemini-4-neon")
+  const { stream } = await model.doStream({
+    prompt: [history[0]],
+    headers: { "x-opencode-session-id": SESSION_ID, "x-opencode-request-kind": kind },
+  })
+  const finish = (await Array.fromAsync(stream)).find((part) => part.type === "finish")
+  expect(finish?.finishReason).toEqual({ unified: "content-filter", raw: "refusal" })
+  expect(finish?.providerMetadata?.[ACP_PROVIDER_ID]?.forkCheckpoint).toBeUndefined()
+})
+
 async function forkFixture(
   h: ReturnType<typeof setup>,
   options?: { readonly scopedNative?: boolean },
@@ -346,6 +359,71 @@ test("native fork also accepts provider-scoped assistant native metadata", async
   expect(proc?.forkSession.mock.calls.map(([input]) => input.sessionId)).toEqual(["acp-0-1"])
   expect(proc?.newSession).not.toHaveBeenCalled()
 })
+
+async function historicalForkFixture(type: "through" | "before", version = "1.5.28", rejectPoint = false) {
+  const h = setup(undefined, (proc, index) => {
+    proc.agentVersion = index === 0 ? "1.5.28" : version
+    if (index !== 0) {
+      if (rejectPoint) proc.forkSession.mockRejectedValueOnce(new Error("Unknown messageId (ACP code -32602)"))
+      return
+    }
+    let seq = 0
+    proc.prompt.mockImplementation(async (id) => {
+      proc.callbacks.onUpdate!(id, {
+        sessionUpdate: type === "before" ? "agent_thought_chunk" : "agent_message_chunk",
+        messageId: `step-${++seq}`, content: { type: "text", text: "answer" },
+      })
+      return { stopReason: "end_turn" }
+    })
+  })
+  const { parentAnswer, parentUser, childUser } = await forkFixture(h)
+  const laterUser = { id: "msg_later", type: "user", text: "Excluded input" }
+  const later = await h.turn([history[0], history[1], user(laterUser.text)])
+  const finish = later.find((part) => part.type === "finish")
+  const laterAnswer = { ...parentAnswer, id: "msg_later_answer", native: finish?.providerMetadata?.[ACP_PROVIDER_ID] }
+  h.contexts.set(SESSION_ID, [parentUser, parentAnswer, { id: "idle", type: "idle", outcome: "succeeded" }, laterUser, laterAnswer])
+  h.contexts.set(CHILD_ID, [
+    { ...parentUser, id: "copied_user" }, { ...parentAnswer, id: "copied_answer" },
+    { id: `msg_fork_notice_${CHILD_ID}`, type: "synthetic", text: "<fork-notice>...</fork-notice>" },
+    childUser,
+  ])
+  h.forks.set(CHILD_ID, { sessionID: SESSION_ID, boundary: { type, messageID: type === "before" ? laterUser.id : parentAnswer.id } })
+  return { h, parentUser, parentAnswer, childUser }
+}
+
+test.each(["before", "through"] as const)("historical %s fork uses the copied turn, not the head", async (type) => {
+  const { h } = await historicalForkFixture(type)
+  await h.turn(history, CHILD_ID)
+  const proc = h.procs[1]
+  expect(proc.forkSession.mock.calls[0][0]).toMatchObject({ sessionId: "acp-0-1", messageId: "step-1" })
+  expect(proc.newSession).not.toHaveBeenCalled()
+  expect(proc.prompt.mock.calls).toEqual([["acp-fork-1", [{ type: "text", text: "Continue" }]]])
+})
+
+test.each(["old", "unverified", "wrong trajectory", "rejected"] as const)(
+  "historical fork with %s point only hands off the copied text",
+  async (reason) => {
+    const { h, parentUser, parentAnswer, childUser } = await historicalForkFixture(
+      "through", reason === "old" ? "1.5.27" : "1.5.29", reason === "rejected",
+    )
+    if (reason === "unverified") {
+      h.contexts.set(CHILD_ID, [parentUser, { ...parentAnswer, native: { ...parentAnswer.native, forkPoint: undefined } }, childUser])
+    }
+    if (reason === "wrong trajectory") {
+      parentAnswer.native = { ...parentAnswer.native, forkPoint: { sessionId: "a-different-session", messageId: "step-1" } }
+      h.contexts.set(CHILD_ID, [parentUser, parentAnswer, childUser])
+    }
+    await h.turn(history, CHILD_ID)
+    const proc = h.procs[1]
+    expect(proc.forkSession).toHaveBeenCalledTimes(reason === "rejected" ? 1 : 0)
+    if (reason === "rejected") expect(proc.forkSession.mock.calls[0][0].messageId).toBe("step-1")
+    expect(proc.newSession).toHaveBeenCalledTimes(1)
+    const sent = JSON.stringify(proc.prompt.mock.calls[0][1])
+    expect(sent).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect(sent).toContain("Earlier ACP answer")
+    expect(sent).not.toContain("Excluded input")
+  },
+)
 
 test.each(["before", "uncommitted", "child-diverged", "foreign-tail", "desync", "parked"] as const)(
   "uses child text handoff when the native fork source is %s",

@@ -12,6 +12,7 @@ import {
   buildModelCatalog,
   discoverAcpModels,
   resolveAcpAuthMethod,
+  resolveAcpModelTarget,
   resolveAgyBinary,
   type AcpDiscoveredModel,
   type AcpPermissionRequestParams,
@@ -37,7 +38,7 @@ import {
   formatMcpStatusSummary,
   stripAcpNoticeMessages,
 } from "../src/index.js"
-import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
+import { elicitationToQuestions, formAnswers, parseQuestionToolAnswers } from "../src/question-bridge.js"
 import {
   SessionBridgeManager,
   quotaBucketForModel,
@@ -688,6 +689,20 @@ describe("Model catalog & family visibility", () => {
     ])
   })
 
+  test("only the selected model inherits ACP's current effort; explicit variants still win", () => {
+    const configOptions = [
+      { id: "model", currentValue: "neon", options: [{ value: "neon" }, { value: "argon" }] },
+      { id: "thought_level", currentValue: "high", options: [{ value: "medium" }, { value: "high" }] },
+    ]
+    const availableModels = ["neon-medium", "neon-high", "argon-medium", "argon-high"].map((modelId) => ({ modelId }))
+    for (const currentModelId of ["neon-high", "neon", undefined]) {
+      const catalog = buildModelCatalog({ configOptions, models: { currentModelId, availableModels } })
+      expect(resolveAcpModelTarget(catalog, "neon")).toMatchObject({ acpModelId: "neon-high", thoughtLevel: "high" })
+      expect(resolveAcpModelTarget(catalog, "argon").acpModelId).toBe("argon-medium")
+      expect(resolveAcpModelTarget(catalog, "neon", "medium").acpModelId).toBe("neon-medium")
+    }
+  })
+
   test("buildModelCatalog strips (ACP), discovers extra suffixes and standalone models", () => {
     const cat1 = buildModelCatalog({
       models: {
@@ -812,6 +827,54 @@ describe("History sanitizer & cross-model context handoff", () => {
         { role: "user", content: [{ type: "text", text: "follow-up" }] },
       ] as any),
     ).toBe(false)
+  })
+
+  test("negotiates unified Google login only when the separate Enterprise method disappears", async () => {
+    for (const [ids, expected] of [
+      [["oauth-personal"], "oauth-personal"],
+      [["oauth-personal", "oauth-business"], "oauth-business"],
+      [["agent-platform"], "oauth-business"],
+      [undefined, "oauth-business"],
+    ] as const) {
+      const proc = Object.create(AcpProcess.prototype) as AcpProcess
+      const sent: unknown[] = []
+      proc.request = async (method, params): Promise<any> => {
+        if (method === "initialize") return { authMethods: ids?.map((id) => ({ id })) }
+        sent.push(params)
+      }
+      await proc.initialize()
+      await proc.authenticate({ methodId: "oauth-business" })
+      await proc.authenticate({ methodId: "gemini-api-key", apiKey: "fixture" })
+      await proc.authenticate({ methodId: "agent-platform" })
+      expect(sent).toEqual([
+        { methodId: expected },
+        { methodId: "gemini-api-key", _meta: { apiKey: "fixture" } },
+        { methodId: "agent-platform" },
+      ])
+    }
+  })
+
+  test("fork wire format nests the point alongside agy metadata and refuses unsafe versions", async () => {
+    const proc = Object.create(AcpProcess.prototype) as AcpProcess
+    const sent: unknown[] = []
+    let version: string | undefined
+    proc.request = async (method, params): Promise<any> => {
+      if (method === "initialize") return { agentInfo: { version }, agentCapabilities: { sessionCapabilities: { fork: {} } } }
+      sent.push(params)
+      return { sessionId: "child" }
+    }
+    const request = { cwd: "/workspace", sessionId: "parent", messageId: "step-1", forceAllToolsEager: true }
+    for (version of [undefined, "1.5.27"]) {
+      await proc.initialize()
+      await expect(proc.forkSession(request)).rejects.toThrow("fork point unavailable")
+    }
+    version = "1.5.28"
+    await proc.initialize()
+    await proc.forkSession(request)
+    expect(sent).toEqual([{
+      sessionId: "parent", cwd: "/workspace", mcpServers: [],
+      _meta: { antigravity: { forceAllToolsEager: true }, jetbrains: { air: { fork: { messageId: "step-1" } } } },
+    }])
   })
 
   test("resolveAcpAuthMethod honors override, GEMINI_API_KEY, and oauth-personal default", () => {
@@ -3091,6 +3154,20 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     })
     // OpenCode semantics: typed text replaces a single choice.
     expect(bridged.respond([["Purple"], [], []])).toEqual({ q1_other: "Purple" })
+  })
+
+  test("native form answers preserve punctuation and map ordered fields to sparse ACP keys", () => {
+    const bridge = elicitationToQuestions(agyForm)!
+    expect(bridge.fields.map((field) => [field.key, field.type])).toEqual([
+      ["q0", "string"], ["q1", "multiselect"], ["q2", "string"],
+    ])
+    const result = bridge.respond(formAnswers(bridge.fields, {
+      q2: 'a="one", b="two"',
+      q1: ["Dog, small", "other, large"],
+      q0: "Red",
+    }))
+    expect(result).toEqual({ q1: "2", q2: ["2"], q2_other: "other, large", q10_other: 'a="one", b="two"' })
+    expect(bridge.respond(formAnswers(bridge.fields, {}))).toBeUndefined()
   })
 
   test("declines forms it cannot ask", () => {

@@ -39,6 +39,8 @@ async function startTurn(options: {
   readonly mode?: "auto" | "turbo"
   readonly pure?: boolean
   readonly permissionAssert?: () => Effect.Effect<void, unknown>
+  readonly nativeForms?: boolean
+  readonly createForm?: (input: any) => Effect.Effect<unknown, unknown>
   readonly backgroundTextIdleFlushMs?: number
 } = {}) {
   const cwd = process.cwd()
@@ -47,6 +49,7 @@ async function startTurn(options: {
   const storage = new Map<string, unknown>()
   const approvals: string[] = []
   const approvalInputs: Array<Record<string, any>> = []
+  const cancelledForms: string[] = []
   const prompt = deferred<AcpPromptResult>()
   const cancelEntered = deferred<void>()
   const cancelGate = deferred<void>()
@@ -69,7 +72,14 @@ async function startTurn(options: {
   }
   const bridge = new SessionBridgeManager({
     location: { directory: cwd },
-    session: { get: () => Effect.succeed({ location: { directory: cwd } }) },
+    session: {
+      get: () => Effect.succeed({ location: { directory: cwd } }),
+      form: options.createForm && {
+        create: options.createForm,
+        cancel: ({ formID }: { formID: string }) => Effect.sync(() => { cancelledForms.push(formID) }),
+      },
+    },
+    event: { subscribe: () => {} },
     storage: {
       get: (key: string) => Effect.sync(() => storage.get(key)),
       set: (key: string, value: unknown) => Effect.sync(() => { storage.set(key, value) }),
@@ -83,7 +93,7 @@ async function startTurn(options: {
       },
     },
   } as any, cwd, undefined, {
-    pluginConfig: resolvePluginConfig({ defaultMode: options.mode ?? "ask", steerEnabled: true }, {}),
+    pluginConfig: resolvePluginConfig({ defaultMode: options.mode ?? "ask", steerEnabled: true, nativeForms: options.nativeForms }, {}),
     createProc: (opts) => {
       callbacks = opts
       return proc as unknown as AcpProcess
@@ -117,7 +127,7 @@ async function startTurn(options: {
     const { stream } = await model.doStream({ headers, prompt: [user] })
     const session = bridge["sessions"].get(sessionID)!
     return {
-      bridge, sessionID, session, turn: session.activeTurn!, proc, storage, approvals, approvalInputs,
+      bridge, sessionID, session, turn: session.activeTurn!, proc, storage, approvals, approvalInputs, cancelledForms,
       stream, model, headers, user, prompt, cancelEntered, cancelGate, cleanup,
       emit: (update: AcpSessionUpdate) => callbacks.onUpdate!(acpSessionID, update),
       permission: (
@@ -318,12 +328,93 @@ test("trailing steer returns the matched tool result before draining queued call
   }
 })
 
-test("a settled prompt can still flush a question in a non-terminal turn", async () => {
-  const run = await startTurn()
+test("native form accepts an immediate matching reply once without emitting a second question tool", async () => {
+  const run = await startTurn({
+    createForm: (input) => Effect.sync(() => {
+      expect(input).toMatchObject({
+        sessionID: run.sessionID, metadata: { kind: "question" },
+        fields: [{ key: "q0", type: "string", required: true, description: "Pick a color" }],
+      })
+      run.bridge.handleFormSettled("wrong-session", input.id, { q0: "Green" })
+      run.bridge.handleFormSettled(run.sessionID, "wrong-form", { q0: "Green" })
+      run.bridge.handleFormSettled(run.sessionID, input.id, { q0: "Blue" })
+      run.bridge.handleFormSettled(run.sessionID, input.id)
+      return input
+    }),
+  })
+  try {
+    run.emit({ sessionUpdate: "tool_call", toolCallId: "ask", name: "ask_question", status: "in_progress" })
+    expect(await run.elicit("ask")).toEqual({ action: "accept", content: { q0: "blue" } })
+    expect(run.approvalInputs[0]).toMatchObject({ sessionID: run.sessionID, agent: "build", action: "question", resources: ["*"] })
+    run.emit({ sessionUpdate: "tool_call_update", toolCallId: "ask", status: "completed" })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    const parts = await readParts(run.stream)
+    expect(parts.filter((p) => p.type === "tool-call")).toHaveLength(1)
+    expect(parts.filter((p) => p.type === "tool-result")).toHaveLength(1)
+    expect(run.turn.pendingForms?.size).toBe(0)
+    expect(run.cancelledForms).toEqual([])
+  } finally {
+    await run.cleanup()
+  }
+})
+
+test.each(["deny", "dismiss", "interrupt", "steer", "dispose", "late create"] as const)(
+  "native form %s cancels the elicitation without a second prompt",
+  async (stop) => {
+    const started = deferred<string>()
+    const created = deferred<void>()
+    let count = 0
+    const run = await startTurn({
+      permissionAssert: () => stop === "deny" ? Effect.fail(new Error("denied")) : Effect.void,
+      createForm: (input) => Effect.promise(async () => {
+        count++
+        started.resolve(input.id)
+        if (stop === "late create") await created.promise
+        return input
+      }),
+    })
+    try {
+      const response = run.elicit()
+      const id = stop === "deny" ? undefined : await started.promise
+      run.cancelGate.resolve()
+      if (stop === "dismiss") run.bridge.handleFormSettled(run.sessionID, id!)
+      if (stop === "interrupt" || stop === "late create") await run.bridge.handleInterrupt(run.sessionID)
+      if (stop === "dispose") await run.bridge.disposeAll()
+      if (stop === "steer") {
+        await run.bridge.handleSteer(run.sessionID)
+        expect(run.turn.pendingSteerCancel).toBe(true)
+        await run.bridge.handleSteer(run.sessionID)
+      }
+      expect(await response).toEqual({ action: "cancel" })
+      created.resolve()
+      await Bun.sleep(0)
+      expect(count).toBe(stop === "deny" ? 0 : 1)
+      expect(run.cancelledForms).toEqual(stop === "deny" || stop === "dismiss" ? [] : [id])
+      expect(run.turn.pendingMcpCalls.size).toBe(0)
+      expect(run.turn.pendingPermissionCancels.size).toBe(0)
+      expect(run.turn.pendingForms?.size).toBe(0)
+    } finally {
+      created.resolve()
+      await run.cleanup()
+    }
+  },
+)
+
+test.each(["legacy", "disabled", "create failure"] as const)("a non-terminal settled prompt can flush a question (%s)", async (mode) => {
+  let attempts = 0
+  const run = await startTurn({
+    nativeForms: mode !== "disabled",
+    createForm: mode === "legacy" ? undefined : () => {
+      attempts++
+      return Effect.fail(new Error("Form API unavailable"))
+    },
+  })
   try {
     run.emit({ sessionUpdate: "tool_call", toolCallId: "ask", name: "ask_question", status: "in_progress" })
     run.turn.promptSettled = true
     const elicitation = run.elicit("ask")
+    if (mode === "create failure") await Bun.sleep(0)
+    expect(attempts).toBe(mode === "create failure" ? 1 : 0)
     run.bridge["tryFlushToolCalls"](run.session, run.turn)
     expect(run.turn.controller).toBeUndefined()
     const question = (await readParts(run.stream)).find((part) => part.type === "tool-call" && part.toolName === "question")

@@ -7,6 +7,8 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
+import type { Agent } from "@opencode/schema/agent"
+import type { Form } from "@opencode/schema/form"
 import type { Session } from "@opencode/schema/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { randomUUID } from "node:crypto"
@@ -15,6 +17,7 @@ import {
   AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
+  MIN_AGY_FORK_POINT_VERSION,
   MIN_AGY_NATIVE_COMPACT_VERSION,
   buildModelCatalog,
   discoverAcpModels,
@@ -115,6 +118,7 @@ import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
 import {
   elicitationToQuestions,
+  formAnswers,
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
 } from "./question-bridge.js"
@@ -294,8 +298,9 @@ interface ActiveTurn {
   /** In-flight relayed (`mcp_oc_*` / `ask_question`) ACP tool calls awaiting terminal `tool_call_update`. */
   readonly activeRelayedTools: Set<string>
   relayedToolsDrainWaiters?: Array<() => void>
-  /** Cancel hooks for in-flight `session/request_permission` prompts so steer/interrupt never deadlocks `agy`. */
+  /** Cancel hooks for in-flight permission and form prompts. */
   readonly pendingPermissionCancels: Set<() => void>
+  pendingForms?: Map<string, (answer?: Form.Answer) => void>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
   flushTimer?: ReturnType<typeof setTimeout>
@@ -323,6 +328,8 @@ interface ActiveTurn {
   /** ACP session ID bound to this turn for SQLite `gen_metadata` fallback lookup. */
   acpSessionId?: string
   acpGeneration?: number
+  /** Last message/thought step in this ACP prompt, never an OpenCode message ID. */
+  forkMessageId?: string
   sentHandoff?: boolean
   /** An update or client-side tool/permission request makes this attempt unsafe to replay. */
   promptActivity?: boolean
@@ -375,6 +382,7 @@ interface AcpSessionOwner {
 }
 
 interface BridgeSession {
+  runInLocation?: typeof Effect.runPromise
   readonly sessionID: string
   cwd: string
   mode: AcpMode
@@ -567,9 +575,20 @@ function isTurnClosing(turn: ActiveTurn): boolean {
   return !!(turn.finished || turn.aborted || turn.steered || turn.handingOffSteer || turn.abortedOnApiError)
 }
 
+function acpFinishReason(raw = "end_turn"): LanguageModelV3FinishReason {
+  return { unified: raw === "max_tokens" ? "length" : raw === "refusal" ? "content-filter" : "stop", raw }
+}
+
 function isEffectiveForkMessage(message: SessionMessage.Info): boolean {
   return message.metadata?.source !== ACP_NOTICE_METADATA_SOURCE &&
     !(message.type === "idle" && message.outcome === "succeeded")
+}
+
+// OpenCode regenerates IDs on copy and inserts its own fork notice just
+// before the first new user message. Keep it in the prompt, but do not
+// mistake it for a change to the inherited history.
+function isForkNotice(message: SessionMessage.Info, childID: string): boolean {
+  return message.type === "synthetic" && message.id === `msg_fork_notice_${childID}`
 }
 
 /**
@@ -578,19 +597,19 @@ function isEffectiveForkMessage(message: SessionMessage.Info): boolean {
  * directly (`{ acp: true, forkCheckpoint }`); keep the provider-scoped shape
  * as a fallback for callers/hosts that preserve nesting.
  */
-function readForkCheckpoint(native: Readonly<Record<string, unknown>> | undefined): string | undefined {
-  if (!native || typeof native !== "object") return undefined
-  if (typeof native.forkCheckpoint === "string") return native.forkCheckpoint
-  const scoped = native[ACP_PROVIDER_ID]
-  if (
-    scoped &&
-    typeof scoped === "object" &&
-    "forkCheckpoint" in scoped &&
-    typeof (scoped as { readonly forkCheckpoint?: unknown }).forkCheckpoint === "string"
-  ) {
-    return (scoped as { readonly forkCheckpoint: string }).forkCheckpoint
+function readForkCheckpoint(message: SessionMessage.Info | undefined) {
+  if (message?.type !== "assistant" || message.model.providerID !== ACP_PROVIDER_ID || message.error) return
+  const native = message.native
+  const data = native?.forkCheckpoint ? native : native?.[ACP_PROVIDER_ID]
+  if (!data || typeof data !== "object" || !("forkCheckpoint" in data) ||
+    typeof data.forkCheckpoint !== "string" || !data.forkCheckpoint) return
+  const point = "forkPoint" in data ? data.forkPoint : undefined
+  return {
+    checkpoint: data.forkCheckpoint,
+    point: point && typeof point === "object" && "sessionId" in point && "messageId" in point &&
+      typeof point.sessionId === "string" && typeof point.messageId === "string" && point.messageId.trim()
+      ? { sessionId: point.sessionId, messageId: point.messageId } : undefined,
   }
-  return undefined
 }
 
 /**
@@ -1568,6 +1587,7 @@ export class SessionBridgeManager {
   updateContextSnapshot(
     sessionID: string,
     input: {
+      readonly runInLocation?: typeof Effect.runPromise
       readonly systemText: string
       readonly agent: string
       readonly tools: Record<string, { readonly description: string; readonly input: any }>
@@ -1576,6 +1596,7 @@ export class SessionBridgeManager {
     },
   ): void {
     const s = this.getOrCreateSession(sessionID)
+    s.runInLocation = input.runInLocation
     // Fingerprint keys AND descriptions AND schemas: a same-keyed tool whose
     // description or input schema changed must rebuild the descriptors.
     const toolSignature = Object.entries(input.tools)
@@ -1732,7 +1753,8 @@ export class SessionBridgeManager {
   private async resolveNativeFork(
     child: BridgeSession,
     prompt: LanguageModelV3CallOptions["prompt"],
-  ): Promise<{ readonly id: string; readonly isCurrent: () => boolean } | undefined> {
+    proc: AcpProcess,
+  ): Promise<{ readonly id: string; readonly messageId?: string; readonly isCurrent: () => boolean } | undefined> {
     const origin = child.forkOrigin
     if (!origin || hasNonAcpAssistantHistory(prompt)) return
     const parent = this.sessions.get(origin.sessionID)
@@ -1752,18 +1774,25 @@ export class SessionBridgeManager {
     if (!parentContext || !childContext || !isCurrent()) return
     const boundary = parentContext.findIndex((message) => message.id === origin.boundary.messageID)
     const parentEnd = parentContext.findLastIndex(isEffectiveForkMessage)
-    if (boundary < 0 || parentEnd < 0 ||
-      (origin.boundary.type === "through" ? boundary < parentEnd : boundary <= parentEnd)) return
+    if (boundary < 0 || readForkCheckpoint(parentContext[parentEnd])?.checkpoint !== completed.checkpoint) return
     if (parentContext.some((message) => message.type === "assistant" && message.model.providerID !== ACP_PROVIDER_ID)) return
-    const childHistory = childContext.filter(isEffectiveForkMessage)
+    const end = boundary + (origin.boundary.type === "through" ? 1 : 0)
+    const inherited = parentContext.slice(0, end).findLast(isEffectiveForkMessage)
+    const source = readForkCheckpoint(inherited)
+    if (!source) return
+    const childHistory = childContext.filter((message) => isEffectiveForkMessage(message) && !isForkNotice(message, child.sessionID))
     // Only new user input may follow the copied assistant. Its checkpoint
     // proves OpenCode had committed the exact turn that agy is about to copy.
     const childEnd = childHistory.findLast((message) => message.type !== "user")
-    for (const message of [parentContext[parentEnd], childEnd]) {
-      if (message?.type !== "assistant" || message.model.providerID !== ACP_PROVIDER_ID || message.error) return
-      if (readForkCheckpoint(message.native) !== completed.checkpoint) return
-    }
-    return { id: completed.acpSessionId, isCurrent }
+    const copy = readForkCheckpoint(childEnd)
+    if (copy?.checkpoint !== source.checkpoint) return
+    if (end > parentEnd) return { id: completed.acpSessionId, isCurrent }
+    // A step key is only meaningful in the trajectory that emitted it. Never
+    // substitute the parent's head when an earlier turn can't be verified.
+    if (!isAgyVersionAtLeast(proc.agentVersion, MIN_AGY_FORK_POINT_VERSION) ||
+      source.point?.sessionId !== completed.acpSessionId ||
+      copy.point?.sessionId !== source.point.sessionId || copy.point.messageId !== source.point.messageId) return
+    return { id: completed.acpSessionId, messageId: source.point.messageId, isCurrent }
   }
 
   private async forkHandoffUserCount(s: BridgeSession): Promise<number | undefined> {
@@ -1779,10 +1808,12 @@ export class SessionBridgeManager {
     const end = boundary + (origin.boundary.type === "through" ? 1 : 0)
     const inherited = parent.slice(0, end).findLast(isEffectiveForkMessage)
     if (inherited?.type !== "user") return
-    const copied = child.findIndex((message) => message.id === inherited.id)
+    const notice = child.findIndex((message) => isForkNotice(message, s.sessionID))
+    const copied = notice < 0 ? child.findIndex((message) => message.id === inherited.id) : notice - 1
     if (copied < 0) return
     const newEntries = child.slice(copied + 1).filter(isEffectiveForkMessage)
-    if (newEntries.length && newEntries.every((message) => message.type === "user")) return newEntries.length
+    if (newEntries.some((message) => message.type === "user") &&
+      newEntries.every((message) => message.type === "user" || isForkNotice(message, s.sessionID))) return newEntries.length
   }
 
   /**
@@ -3507,6 +3538,7 @@ export class SessionBridgeManager {
     }
     if (
       hasBlockingNativeTools(turn) ||
+      turn.pendingForms?.size ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0
     ) {
@@ -3554,6 +3586,7 @@ export class SessionBridgeManager {
 
     const hasInFlightTools =
       hasBlockingNativeTools(turn) ||
+      turn.pendingForms?.size ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0 ||
       turn.pendingMcpCalls.size > 0
@@ -4319,7 +4352,7 @@ export class SessionBridgeManager {
 
         if (this.disposed) throw new PluginDisposedError()
         if (!storedId && s.forkPending && !s.forkResolved && opts?.forkPrompt && proc.supportsSessionFork?.()) {
-          const source = await this.resolveNativeFork(s, opts.forkPrompt)
+          const source = await this.resolveNativeFork(s, opts.forkPrompt, proc)
           throwIfStale()
           if (this.disposed) throw new PluginDisposedError()
           if (source?.isCurrent()) {
@@ -4327,6 +4360,7 @@ export class SessionBridgeManager {
             try {
               const result = await proc.forkSession({
                 sessionId: source.id,
+                ...(source.messageId ? { messageId: source.messageId } : {}),
                 cwd: s.cwd,
                 mcpServers: launch.mcpServers,
                 systemPromptAppend: launch.systemPromptAppend,
@@ -4713,7 +4747,7 @@ export class SessionBridgeManager {
 
     try {
       const outcome = await Promise.race([
-        Effect.runPromise(
+        (s.runInLocation ?? Effect.runPromise)(
           this.ctx.permission.assert({
             sessionID: s.sessionID as any,
             agent: (s.contextSnapshot?.agent ?? "build") as any,
@@ -4785,7 +4819,17 @@ export class SessionBridgeManager {
       })
       return { action: "decline" }
     }
-    const answers = await this.askOpenCodeQuestions(s, bridged.questions, params.toolCallId)
+    const turn = s.activeTurn
+    if (!turn || isTurnClosing(turn)) return { action: "cancel" }
+    const native = this.supportsSessionForms() && s.contextSnapshot?.tools[OPENCODE_QUESTION_TOOL]
+      ? await this.askSessionForm(s, turn, bridged.fields)
+      : null
+    if (s.activeTurn !== turn || isTurnClosing(turn)) return { action: "cancel" }
+    // Only an unavailable form API or a failed creation can fall back. A
+    // dismissal or permission denial is final and must never prompt twice.
+    const answers = native === null
+      ? await this.askOpenCodeQuestions(s, bridged.questions, params.toolCallId)
+      : native && formAnswers(bridged.fields, native)
     if (!answers) {
       this.diag(s, "question bridge: question cancelled or unavailable")
       return { action: "cancel" }
@@ -4796,6 +4840,81 @@ export class SessionBridgeManager {
       return { action: "cancel" }
     }
     return { action: "accept", content }
+  }
+
+  supportsSessionForms(): boolean {
+    const { session, event, permission } = this.ctx
+    return this.pluginConfig.nativeForms && typeof session.form?.create === "function" &&
+      typeof session.form.cancel === "function" && typeof event?.subscribe === "function" &&
+      typeof permission?.assert === "function"
+  }
+
+  handleFormSettled(sessionID: string, formID: string, answer?: Form.Answer): void {
+    this.sessions.get(sessionID)?.activeTurn?.pendingForms?.get(formID)?.(answer)
+  }
+
+  private async askSessionForm(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    fields: Form.Fields,
+  ): Promise<Form.Answer | undefined | null> {
+    const form = this.ctx.session.form
+    const run = s.runInLocation ?? Effect.runPromise
+    const sessionID = s.sessionID as Session.ID
+    const formID = `frm_${randomUUID()}` as Form.ID
+    const controller = new AbortController()
+    const pending = turn.pendingForms ??= new Map()
+    // Register before create: the client may answer on form.created before
+    // the create effect returns. Only the owning session/turn can settle it.
+    const reply = new Promise<Form.Answer | undefined>((resolve) => pending.set(formID, resolve))
+    let created = false
+    const dismiss = () => {
+      void run(form.cancel({ sessionID, formID })).catch(() => {})
+    }
+    const cancel = () => {
+      controller.abort()
+      pending.get(formID)?.()
+      if (created) dismiss()
+    }
+    turn.pendingPermissionCancels.add(cancel)
+    const open = async () => {
+      try {
+        await run(this.ctx.permission.assert({
+          sessionID,
+          agent: (s.contextSnapshot?.agent ?? "build") as Agent.ID,
+          action: OPENCODE_QUESTION_TOOL,
+          resources: ["*"],
+          metadata: { tool: OPENCODE_QUESTION_TOOL },
+        }), { signal: controller.signal })
+      } catch {
+        return undefined
+      }
+      if (controller.signal.aborted) return undefined
+      try {
+        await run(form.create({
+          id: formID, sessionID, title: "Questions", metadata: { kind: "question" }, fields,
+        }))
+      } catch {
+        return null
+      }
+      created = true
+      // An interrupt can race a still-running create. Close the late form
+      // without delaying the cancellation response to agy.
+      if (controller.signal.aborted) dismiss()
+      return reply
+    }
+    try {
+      return await Promise.race([reply, open()])
+    } finally {
+      pending.delete(formID)
+      turn.pendingPermissionCancels.delete(cancel)
+      if (turn.pendingSteerCancel && !hasBlockingNativeTools(turn)) {
+        // Elicitation can precede tool_call. Let the ACP reply go out first.
+        setImmediate(() => {
+          if (s.activeTurn === turn && !turn.pendingMcpCalls.size) this.maybeTriggerDeferredSteer(s, turn)
+        })
+      }
+    }
   }
 
   /** Non-fatal diagnostic for the question bridge; never surfaces as an error. */
@@ -5220,8 +5339,9 @@ export class SessionBridgeManager {
     if (!turn || turn.abortedOnApiError || turn.steered) return
 
     // Give streaming parent output priority; a progress part closes its text block.
-    if (turn.subagentWatcher && (kind === "agent_thought_chunk" || kind === "agent_message_chunk")) {
-      turn.subagentProgressAfter = Date.now() + 5_000
+    if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
+      if (turn.subagentWatcher) turn.subagentProgressAfter = Date.now() + 5_000
+      if (typeof update.messageId === "string" && update.messageId.trim()) turn.forkMessageId = update.messageId
     }
 
     if (kind === "agent_thought_chunk") {
@@ -5940,15 +6060,17 @@ export class SessionBridgeManager {
       checkpoint = randomUUID()
       s.completedAcpTurn = { proc: s.proc, acpSessionId: turn.acpSessionId, generation: s.startGeneration, checkpoint }
     }
-    const unified: LanguageModelV3FinishReason["unified"] =
-      stopReason === "max_tokens" ? "length" : "stop"
+    const forkPoint = checkpoint && turn.forkMessageId && turn.acpSessionId
+      ? { sessionId: turn.acpSessionId, messageId: turn.forkMessageId } : undefined
 
     this.emitPart(turn, {
       type: "finish",
-      finishReason: { unified, raw: stopReason ?? "end_turn" },
+      finishReason: acpFinishReason(stopReason),
       usage: this.resolveTurnUsage(s, turn),
       // OpenCode stores finish provider metadata in the assistant's native data.
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...(checkpoint ? { forkCheckpoint: checkpoint } : {}) } },
+      providerMetadata: {
+        [ACP_PROVIDER_ID]: { acp: true, ...(checkpoint ? { forkCheckpoint: checkpoint } : {}), ...(forkPoint ? { forkPoint } : {}) },
+      },
     })
 
     const ctrl = this.detachController(turn)
@@ -6318,9 +6440,6 @@ export class SessionBridgeManager {
               } catch {}
               return
             }
-            const stopReason = promptRes?.stopReason
-            const unified: LanguageModelV3FinishReason["unified"] =
-              stopReason === "max_tokens" ? "length" : "stop"
             let resolvedRawUsage = hasPromptUsageMetrics(promptRes?.usage)
               ? promptRes?.usage
               : undefined
@@ -6335,7 +6454,7 @@ export class SessionBridgeManager {
             try {
               controller.enqueue({
                 type: "finish",
-                finishReason: { unified, raw: stopReason ?? "end_turn" },
+                finishReason: acpFinishReason(promptRes?.stopReason),
                 usage: buildUsage(resolvedRawUsage),
                 providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
               })
@@ -6965,6 +7084,7 @@ export class SessionBridgeManager {
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           const dispatchPrompt = (blocks: AcpContentBlock[], request?: Awaited<ReturnType<typeof preparePrompt>>) => {
+            turn.forkMessageId = undefined
             const attemptId = acpSessionId
             const sendsPreamble = !!request && s.pendingPreambleSessionId === attemptId
             const persistsHandoff = !!request && s.deferHandoffStorage === true

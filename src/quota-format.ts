@@ -1,3 +1,5 @@
+import type { AgyQuotaBucket } from "./rpc.js"
+
 export function formatWindowLabel(window: string, { compact = false } = {}): string {
   const label = window.trim()
   const lower = label.toLowerCase()
@@ -15,6 +17,13 @@ export function formatQuotaPercent(percent: number): string {
   const clamped = Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0))
   const rounded = Math.round(clamped * 10) / 10
   return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`
+}
+
+export function formatQuotaBalance(bucket: AgyQuotaBucket): string {
+  if (bucket.disabled) return "Disabled"
+  if (bucket.remainingPercent !== null) return formatQuotaPercent(bucket.remainingPercent)
+  if (bucket.remainingAmount !== undefined) return `${bucket.remainingAmount} remaining`
+  return "Unavailable"
 }
 
 export function formatResetCountdown(

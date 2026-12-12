@@ -28,7 +28,7 @@ import {
   formatTokenCount,
 } from "./context-format.js"
 import { createPopoverActions } from "./gui-warm.js"
-import { formatQuotaPercent, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
+import { formatQuotaBalance, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
 import {
   AcpRpc,
   type AcpContextUsage,
@@ -1651,19 +1651,17 @@ export default Plugin.define({
                           <For each={group.buckets}>
                             {(bucket) => {
                               const winLabel = () => formatWindowLabel(bucket.window)
-                              const pctText = () => formatQuotaPercent(bucket.remainingPercent)
-                              const tone = () => quotaBarTone(bucket.remainingPercent)
+                              const percent = bucket.remainingPercent
+                              const tone = percent === null ? undefined : quotaBarTone(percent)
                               const resetText = () =>
                                 formatResetCountdown(bucket.resetAt, now(), { prefix: "resets " })
-                              const fillWidth = () =>
-                                `${Math.max(0, Math.min(100, bucket.remainingPercent))}%`
                               return (
                                 <div class="agy-quota-row">
                                   <div class="agy-quota-row-meta">
                                     <span class="agy-quota-win">{winLabel()}</span>
                                     <span class="agy-quota-vals">
-                                      <span class="agy-quota-pct" data-tone={tone()}>
-                                        {pctText()}
+                                      <span class="agy-quota-pct" data-tone={tone}>
+                                        {formatQuotaBalance(bucket)}
                                       </span>
                                       <Show when={resetText()}>
                                         {(reset) => (
@@ -1672,20 +1670,18 @@ export default Plugin.define({
                                       </Show>
                                     </span>
                                   </div>
-                                  <div
-                                    role="progressbar"
-                                    aria-label={`${group.name} ${winLabel()} remaining`}
-                                    aria-valuemin={0}
-                                    aria-valuemax={100}
-                                    aria-valuenow={Math.round(bucket.remainingPercent)}
-                                    class="agy-quota-track"
-                                  >
+                                  {percent !== null && (
                                     <div
-                                      class="agy-quota-fill"
-                                      data-tone={tone()}
-                                      style={{ width: fillWidth() }}
-                                    />
-                                  </div>
+                                      role="progressbar"
+                                      aria-label={`${group.name} ${winLabel()} remaining`}
+                                      aria-valuemin={0}
+                                      aria-valuemax={100}
+                                      aria-valuenow={Math.round(percent)}
+                                      class="agy-quota-track"
+                                    >
+                                      <div class="agy-quota-fill" data-tone={tone} style={{ width: `${percent}%` }} />
+                                    </div>
+                                  )}
                                 </div>
                               )
                             }}

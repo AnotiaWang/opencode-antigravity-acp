@@ -230,6 +230,7 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       mcpPassthroughMode: "manual",
       defaultMode: "auto",
       steerEnabled: true,
+      nativeForms: true,
       contextLimits: {},
       outputLimits: {},
     })
@@ -238,6 +239,7 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       {
         turbo: true,
         sandbox: true,
+        nativeForms: false,
         extraDirs: ["/repo/a", "/repo/b"],
         passthroughMcpServers: ["context7", "github"],
       },
@@ -254,15 +256,17 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       mcpPassthroughMode: "manual",
       defaultMode: "turbo",
       steerEnabled: true,
+      nativeForms: false,
       contextLimits: {},
       outputLimits: {},
     })
 
     const envOverride = resolvePluginConfig(
-      { turbo: true, sandbox: true, mcpPassthroughMode: "all" },
+      { turbo: true, sandbox: true, mcpPassthroughMode: "all", nativeForms: true },
       {
         ANTIGRAVITY_ACP_TURBO: "0",
         ANTIGRAVITY_ACP_SANDBOX: "off",
+        ANTIGRAVITY_ACP_NATIVE_FORMS: "0",
         ANTIGRAVITY_ACP_ADD_DIRS: `/x${path.delimiter}/y`,
         ANTIGRAVITY_ACP_MCP_SERVERS: "linear, context7",
         ANTIGRAVITY_ACP_MCP_MODE: "non-duplicate",
@@ -279,6 +283,7 @@ describe("Plugin config, spawn args, and MCP conversion", () => {
       mcpPassthroughMode: "dedup",
       defaultMode: "auto",
       steerEnabled: true,
+      nativeForms: false,
       contextLimits: {},
       outputLimits: {},
     })

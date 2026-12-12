@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.27-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.29-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -74,6 +74,13 @@ Inspect live subscription limits at **0 turns and 0 tokens** via `agy usage --js
 
 - Run `/agy-usage` (or `/agy-usage refresh`) in OpenCode Desktop, TUI, or OpenChamber.
 - Open the Desktop **`ACP`** popover for lazy-loaded 5h & weekly remaining bars, reset countdowns, low-quota highlights (`<= 20%` warning, `<= 10%` critical), and your plan tier (from ACP metadata).
+- Only percentage balances get bars and low-quota alerts. Counts show as `8 remaining` or `0 remaining`; missing or disabled limits show `Unavailable` or `Disabled`.
+
+### Forks and questions
+
+- **Fork:** `agy 1.5.28+` can branch after an earlier completed turn. The plugin checks the live parent and the copied turn's checkpoint before sending its ACP message ID. If the boundary cannot be verified, only the copied text is handed off. A historical fork never retries as a full copy of the parent.
+- **Questions:** When OpenCode exposes session forms and the `question` tool is enabled, `ask_question` uses structured replies for single choice, multiple choice and typed text. Older hosts and failed form creation fall back to the `question` tool. Dismissing a form cancels the request.
+- **Thinking effort:** Without an explicit variant, the current model follows the default reported by `agy`. This setting is specific to that model.
 
 ### Desktop GUI, Native Tools & Safety
 
@@ -108,6 +115,7 @@ Set via OpenCode plugin `options` in `opencode.json` or environment variables (*
 | `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | `false` | `1`/`true` passes `--sandbox` to `agy acp`. |
 | `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` | `processPerSession` | `false` | `1`/`true` forces `--process-per-session` even on `agy >= 1.5.26` (legacy `agy < 1.5.26` falls back automatically when HTTP MCP is needed). |
 | `ANTIGRAVITY_ACP_STEER` | `steer` *(alias: `steerEnabled`)* | `true` | `0`/`false`/`off` disables mid-turn `steer` cancellation (queued prompts wait for turn end). |
+| `ANTIGRAVITY_ACP_NATIVE_FORMS` | `nativeForms` | `true` | Set to `0` or `false` to relay questions through the `question` tool instead of the session form API. |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *(alias: `addDirs`)* | `[]` | Extra `--add-dir` paths (`PATH`-delimited env var or array; OpenCode worktrees auto-included). |
 | `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *(alias: `mcpMode`)* | `"manual"` | Direct MCP mode: `off` (`none`), `manual`, `dedup` (`unique`, `auto`), or `all` (`*`). |
 | `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` *(alias: `mcpServers`)* | `[]` | Allowlist for `manual` mode (comma-separated or array; accepts single-token shorthands `dedup`, `*`/`all`, `off`). |
@@ -119,7 +127,7 @@ Set via OpenCode plugin `options` in `opencode.json` or environment variables (*
 | `ANTIGRAVITY_ACP_OUTPUT_LIMITS` | `outputLimits` *(alias: `modelOutputLimits`)* | `{}` | Per-model or `*`-wildcard output limits (same matching and merge semantics as `contextLimits`). |
 | — | `defaultMode` | `"auto"` | Initial approval mode (`turbo`, `auto`, `accept-edits`, `ask`/`default`, `plan`); `"turbo"` when `turbo` is true. |
 | `AGY_BIN` | — | auto | Explicit path to the `agy` binary. |
-| `ANTIGRAVITY_ACP_AUTH_METHOD` | — | auto | Force auth method (`oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`). |
+| `ANTIGRAVITY_ACP_AUTH_METHOD` | — | auto | Select `oauth-personal`, `oauth-business`, `gemini-api-key` or `agent-platform`. On `agy` versions offering only unified Google sign-in (including 1.5.29), `oauth-business` automatically uses `oauth-personal`. |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | — | on | `off` restores legacy `acp_<name>` tool names and raw inputs. |
 | `ANTIGRAVITY_ACP_PREAMBLE` | — | on (if file exists) | `off` disables the optional preamble. |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | `~/.config/opencode/antigravity-acp-preamble.md` | Custom preamble path (64 KiB file limit, 4,000-char rendered cap). |

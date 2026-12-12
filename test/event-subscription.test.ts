@@ -1,7 +1,76 @@
 import { expect, spyOn, test } from "bun:test"
-import { Deferred, Effect, Queue, Stream } from "effect"
+import { Context, Deferred, Effect, Queue, Stream } from "effect"
+import type { AcpProcess } from "../src/acp-client.js"
+import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
+
+test("live question events carry the session hook's location and settle through the shared subscription", async () => {
+  const location = Context.Reference("test/form-location", { defaultValue: () => "missing" })
+  const directory = "/tmp/acp-form-event-test"
+  const sessionID = "ses_form_event"
+  let onContext!: (input: any) => Effect.Effect<void>
+  let bridge!: SessionBridgeManager
+  const load = spyOn(SessionBridgeManager.prototype, "loadCachedModels").mockImplementation(async function () {
+    bridge = this
+    return { stale: false, changed: false }
+  })
+  try {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const events = yield* Queue.unbounded<any>()
+      const noOp = () => Effect.void
+      const locations: string[] = []
+      const ctx = {
+        location: { directory }, options: {},
+        storage: { get: noOp, set: noOp, remove: noOp },
+        aisdk: { hook: noOp }, provider: { transform: noOp, reload: noOp }, rpc: { register: noOp },
+        permission: { assert: noOp },
+        session: {
+          get: () => Effect.succeed({ location: { directory } }),
+          hook: (name: string, callback: typeof onContext) => {
+            if (name === "context") onContext = callback
+            return Effect.void
+          },
+          form: {
+            create: ({ id }: { id: string }) => Effect.gen(function* () {
+              locations.push(yield* location)
+              yield* Queue.offer(events, { type: "form.replied", data: { sessionID, id, answer: { q0: "Blue" } } })
+            }),
+            cancel: noOp,
+          },
+        },
+        event: { subscribe: ({ types }: { types: string[] }) => Stream.fromQueue(events).pipe(
+          Stream.filter((event) => types.includes(event.type)),
+        ) },
+      }
+      yield* plugin.effect(ctx as any)
+      yield* onContext({
+        sessionID, model: { providerID: ACP_PROVIDER_ID }, agent: "build", messages: [], system: [],
+        tools: { question: { description: "Ask", input: {} } },
+      }).pipe(Effect.provideService(location, directory))
+      let result: unknown
+      bridge["createProcFn"] = ({ onElicitation }) => ({
+        initialize: async () => {}, authenticate: async () => {}, setMode: async () => {}, setModel: async () => {},
+        newSession: async () => ({ sessionId: "acp-form-event" }), dispose: async () => {}, closeSession: async () => {},
+        prompt: async () => {
+          result = await onElicitation!({ requestedSchema: { properties: { q1_other: { type: "string", title: "Color?" } } } })
+          return { stopReason: "end_turn" }
+        },
+      }) as unknown as AcpProcess
+      yield* Effect.promise(async () => {
+        const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          headers: { "x-opencode-session-id": sessionID },
+          prompt: [{ role: "user", content: [{ type: "text", text: "ask" }] }],
+        })
+        await Array.fromAsync(stream)
+      }).pipe(Effect.timeout("2 seconds"))
+      expect(locations).toEqual([directory])
+      expect(result).toEqual({ action: "accept", content: { q1_other: "Blue" } })
+    })))
+  } finally {
+    load.mockRestore()
+  }
+})
 
 for (const failure of ["async rejection", "sync throw"] as const) {
   test(`one session's event ${failure} does not stop the shared subscription`, async () => {

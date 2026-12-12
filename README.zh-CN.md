@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.27-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.29-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -74,6 +74,13 @@ opencode service restart
 
 - 在 OpenCode Desktop、TUI 或 OpenChamber 中运行 `/agy-usage`（或 `/agy-usage refresh`）。
 - 在 Desktop 打开 **`ACP`** 弹窗，按需懒加载 5 小时与每周剩余额度条、重置倒计时、低额度高亮（`<= 20%` 警告、`<= 10%` 严重）及订阅等级（来自 ACP 元数据）。
+- 仅百分比额度显示进度条及低额度告警。按次数计的额度显示为 `8 remaining` 或 `0 remaining`，缺失和停用的额度分别显示为 `Unavailable` 和 `Disabled`。
+
+### 历史分叉与提问
+
+- **分叉：** `agy 1.5.28+` 支持从较早的已完成回合分叉。插件核对仍在线的父会话和子会话复制的回合检查点后，才会发送对应的 ACP 消息 ID。无法验证边界时，仅用已复制的纯文本衔接，不会把父会话后续回合带入子会话。
+- **提问：** OpenCode 提供会话表单且启用了 `question` 工具时，`ask_question` 通过原生表单接收单选、多选和自填答案。旧版宿主或创建表单失败时回退到 `question` 工具；关闭表单即取消提问。
+- **思考档位：** 未指定档位时，当前模型沿用 `agy` 上报的默认档位，该设置仅对当前模型生效。
 
 ### Desktop GUI、原生工具卡与安全机制
 
@@ -108,6 +115,7 @@ opencode service restart
 | `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | `false` | 设为 `1`/`true` 时向 `agy acp` 传入 `--sandbox`。 |
 | `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` | `processPerSession` | `false` | 设为 `1`/`true` 时即使在 `agy >= 1.5.26` 也强制传入 `--process-per-session`（旧版 `agy < 1.5.26` 需要 HTTP MCP 时会自动回退）。 |
 | `ANTIGRAVITY_ACP_STEER` | `steer` *（别名：`steerEnabled`）* | `true` | 设为 `0`/`false`/`off` 时关闭回合中段 `steer` 取消（新消息会等待本轮结束）。 |
+| `ANTIGRAVITY_ACP_NATIVE_FORMS` | `nativeForms` | `true` | 设为 `0` 或 `false` 时，通过 `question` 工具转发提问。 |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *（别名：`addDirs`）* | `[]` | 额外 `--add-dir` 路径（环境变量按 `PATH` 分隔，或传数组；OpenCode worktree 已自动包含）。 |
 | `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *（别名：`mcpMode`）* | `"manual"` | 直连 MCP 模式：`off`（`none`）、`manual`、`dedup`（`unique`、`auto`）或 `all`（`*`）。 |
 | `ANTIGRAVITY_ACP_MCP_SERVERS` | `passthroughMcpServers` *（别名：`mcpServers`）* | `[]` | `manual` 模式白名单（逗号分隔或数组；支持单值简写 `dedup`、`*`/`all`、`off`）。 |
@@ -119,7 +127,7 @@ opencode service restart
 | `ANTIGRAVITY_ACP_OUTPUT_LIMITS` | `outputLimits` *（别名：`modelOutputLimits`）* | `{}` | 按模型或 `*` 通配符配置输出上限（匹配与合并规则同 `contextLimits`）。 |
 | — | `defaultMode` | `"auto"` | 初始审批模式（`turbo`、`auto`、`accept-edits`、`ask`/`default`、`plan`）；开启 `turbo` 时为 `"turbo"`。 |
 | `AGY_BIN` | — | auto | 显式指定 `agy` 可执行文件路径。 |
-| `ANTIGRAVITY_ACP_AUTH_METHOD` | — | auto | 强制指定认证方式（`oauth-personal`、`oauth-business`、`gemini-api-key`、`agent-platform`）。 |
+| `ANTIGRAVITY_ACP_AUTH_METHOD` | — | auto | 指定认证方式（`oauth-personal`、`oauth-business`、`gemini-api-key`、`agent-platform`）。当 `agy` 仅提供统一 Google 登录入口时（如 1.5.29），`oauth-business` 自动使用 `oauth-personal`。 |
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | — | on | 设为 `off` 时恢复旧版 `acp_<name>` 工具名与原始输入结构。 |
 | `ANTIGRAVITY_ACP_PREAMBLE` | — | on（文件存在时） | 设为 `off` 时禁用可选前置说明。 |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | `~/.config/opencode/antigravity-acp-preamble.md` | 自定义前置说明文件路径（文件上限 64 KiB，渲染后上限 4,000 字符）。 |

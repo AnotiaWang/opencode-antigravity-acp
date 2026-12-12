@@ -1,3 +1,4 @@
+import type { Form } from "@opencode/schema/form"
 import type { AcpElicitationRequestParams } from "./acp-client.js"
 
 /**
@@ -17,6 +18,7 @@ export interface OpenCodeQuestion {
 
 export interface BridgedQuestions {
   readonly questions: readonly OpenCodeQuestion[]
+  readonly fields: Form.Fields
   /**
    * Maps answers (labels or typed text, per question) back to elicitation
    * content. Returns `undefined` when nothing was answered, so the caller can
@@ -111,13 +113,30 @@ export function elicitationToQuestions(params: AcpElicitationRequestParams): Bri
   }
   if (plans.length === 0) return undefined
 
+  const questions = plans.map((plan, index) => ({
+    header: plans.length > 1 ? `Question ${index + 1}` : "Question",
+    question: plan.question,
+    options: plan.choices.map((c) => ({ label: c.label, description: "" })),
+    ...(plan.multiple ? { multiple: true } : {}),
+  }))
+  // Mirror the built-in question tool's field keys/values. ACP can start at
+  // q1 or skip numbers; respond() maps the ordered answers back to those keys.
+  const required = asRecord(params.requestedSchema)?.required
+  const field = (plan: QuestionPlan, index: number): Form.Field => {
+    const question = questions[index]
+    return {
+      key: `q${index}`,
+      title: question.header,
+      description: question.question,
+      type: plan.multiple ? "multiselect" : "string",
+      options: question.options.map(({ label }) => ({ label, value: label, description: "" })),
+      custom: !!plan.textKey,
+      required: Array.isArray(required) && required.includes(plan.choiceKey ?? plan.textKey),
+    }
+  }
   return {
-    questions: plans.map((plan, index) => ({
-      header: plans.length > 1 ? `Question ${index + 1}` : "Question",
-      question: plan.question,
-      options: plan.choices.map((c) => ({ label: c.label, description: "" })),
-      ...(plan.multiple ? { multiple: true } : {}),
-    })),
+    questions,
+    fields: [field(plans[0], 0), ...plans.slice(1).map((plan, i) => field(plan, i + 1))],
     respond: (answers) => {
       const content: AcpElicitationContent = {}
       let answered = false
@@ -142,6 +161,15 @@ export function elicitationToQuestions(params: AcpElicitationRequestParams): Bri
       return answered ? content : undefined
     },
   }
+}
+
+export function formAnswers(fields: Form.Fields, answer: Form.Answer): Array<string[] | undefined> {
+  return fields.map(({ key }) => {
+    const value = answer[key]
+    if (typeof value === "string") return [value]
+    if (Array.isArray(value) && value.every((item) => typeof item === "string")) return value
+    return undefined
+  })
 }
 
 const ANSWER_PREFIX = "User has answered your questions: "

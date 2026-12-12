@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { AgyNotFoundError, buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
-import { formatQuotaPercent, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
+import { formatQuotaBalance, formatQuotaPercent, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
 import type { AgyQuotaBucket, AgyQuotaGroup, AgyQuotaSnapshot } from "./rpc.js"
 
 export { formatQuotaPercent, formatResetCountdown, formatWindowLabel }
@@ -335,11 +335,14 @@ export function parseAgyUsageOutput(
           : typeof b.remainingFraction === "number"
             ? b.remainingFraction
             : NaN
-      if (!Number.isFinite(rawFrac)) continue
-
-      const remainingFraction = Math.min(1, Math.max(0, rawFrac))
-      const remainingPercent = Math.round(remainingFraction * 1000) / 10
-      const usedPercent = Math.round((100 - remainingPercent) * 10) / 10
+      // Missing balances are not exhausted. Disabled buckets can even carry
+      // a numeric placeholder, so their status takes priority over both units.
+      const disabled = b.disabled === true
+      const rawAmount = b.remaining_amount ?? b.remainingAmount
+      const amount = typeof rawAmount === "string" && /^\d+$/.test(rawAmount) ? Number(rawAmount) : rawAmount
+      const remainingFraction = !disabled && Number.isFinite(rawFrac) ? Math.min(1, Math.max(0, rawFrac)) : null
+      const remainingPercent = remainingFraction === null ? null : Math.round(remainingFraction * 1000) / 10
+      const usedPercent = remainingPercent === null ? null : Math.round((100 - remainingPercent) * 10) / 10
 
       const windowStr = typeof b.window === "string" && b.window.trim() ? b.window.trim() : "unknown"
       const windowSeconds = parseWindowSeconds(windowStr)
@@ -349,7 +352,7 @@ export function parseAgyUsageOutput(
           : `${groupSlug}-${slugify(windowStr) || "bucket"}`
       const name =
         typeof b.name === "string" && b.name.trim() ? b.name.trim() : defaultBucketName(windowStr)
-      const resetAt = normalizeResetAt(b.reset_time ?? b.resetAt)
+      const resetAt = disabled ? null : normalizeResetAt(b.reset_time ?? b.resetAt)
 
       buckets.push({
         id,
@@ -359,6 +362,9 @@ export function parseAgyUsageOutput(
         remainingFraction,
         remainingPercent,
         usedPercent,
+        ...(disabled ? { disabled: true } : {}),
+        ...(!disabled && remainingFraction === null && typeof amount === "number" && Number.isSafeInteger(amount) && amount >= 0
+          ? { remainingAmount: amount } : {}),
         resetAt,
       })
     }
@@ -640,10 +646,10 @@ export function formatQuotaSummary(
     if (group.buckets.length === 0) continue
     const bucketParts = group.buckets.map((bucket) => {
       const win = formatWindowLabel(bucket.window, { compact: true })
-      const pct = formatQuotaPercent(bucket.remainingPercent)
-      const lowMark = bucket.remainingPercent <= LOW_QUOTA_THRESHOLD_PERCENT ? " ⚠️" : ""
+      const balance = formatQuotaBalance(bucket)
+      const lowMark = bucket.remainingPercent !== null && bucket.remainingPercent <= LOW_QUOTA_THRESHOLD_PERCENT ? " ⚠️" : ""
       const reset = formatResetCountdown(bucket.resetAt, now, { compact: true })
-      return reset ? `${win} ${pct}${lowMark} (${reset})` : `${win} ${pct}${lowMark}`
+      return `${win} ${balance}${lowMark}${reset ? ` (${reset})` : ""}`
     })
     groupParts.push(`${formatCompactGroupName(group.name)} ${bucketParts.join(", ")}`)
   }
@@ -671,11 +677,11 @@ export function formatQuotaMarkdown(
   for (const group of snapshot.groups) {
     for (const bucket of group.buckets) {
       const win = formatWindowLabel(bucket.window)
-      const pct = formatQuotaPercent(bucket.remainingPercent)
-      const lowMark = bucket.remainingPercent <= LOW_QUOTA_THRESHOLD_PERCENT ? " ⚠️" : ""
-      const bar = `\`${renderQuotaBar(bucket.remainingFraction, 10)}\``
+      const balance = formatQuotaBalance(bucket)
+      const lowMark = bucket.remainingPercent !== null && bucket.remainingPercent <= LOW_QUOTA_THRESHOLD_PERCENT ? " ⚠️" : ""
+      const bar = bucket.remainingFraction === null ? "—" : `\`${renderQuotaBar(bucket.remainingFraction, 10)}\``
       const countdown = formatResetCountdown(bucket.resetAt, now) ?? "—"
-      rows.push(`| ${group.name} | ${win} | ${pct}${lowMark} | ${bar} | ${countdown} |`)
+      rows.push(`| ${group.name} | ${win} | ${balance}${lowMark} | ${bar} | ${countdown} |`)
     }
   }
 

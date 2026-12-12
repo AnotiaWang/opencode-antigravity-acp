@@ -25,9 +25,11 @@ export interface AgyQuotaBucket {
   readonly name: string
   readonly window: string
   readonly windowSeconds: number | null
-  readonly remainingFraction: number
-  readonly remainingPercent: number
-  readonly usedPercent: number
+  readonly remainingFraction: number | null
+  readonly remainingPercent: number | null
+  readonly usedPercent: number | null
+  readonly remainingAmount?: number
+  readonly disabled?: boolean
   readonly resetAt: string | null
 }
 
@@ -136,9 +138,11 @@ const quotaBucketSchema = {
     name: { type: "string" },
     window: { type: "string" },
     windowSeconds: nullableNumberSchema,
-    remainingFraction: { type: "number" },
-    remainingPercent: { type: "number" },
-    usedPercent: { type: "number" },
+    remainingFraction: nullableNumberSchema,
+    remainingPercent: nullableNumberSchema,
+    usedPercent: nullableNumberSchema,
+    remainingAmount: { type: "number" },
+    disabled: { type: "boolean" },
     resetAt: nullableStringSchema,
   },
   required: [

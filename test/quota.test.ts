@@ -214,6 +214,34 @@ afterEach(() => {
 })
 
 describe("quota parser & helpers", () => {
+  test("preserves counted, unknown and disabled balances without treating them as zero percent", () => {
+    const buckets = [
+      { window: "count", remaining_amount: 8 },
+      { window: "empty", remainingAmount: "0" },
+      { window: "missing" },
+      { window: "invalid", remaining_amount: -1 },
+      { window: "paused", disabled: true, remaining_fraction: 0, remaining_amount: 2, reset_time: "2030-01-01T00:00:00Z" },
+      { window: "spent", remaining_fraction: 0, remaining_amount: 10 },
+    ]
+    const snapshot = parseAgyUsageOutput(JSON.stringify({
+      status: "SUCCESS", command: { name: "usage", data: { groups: [{ name: "Test", buckets }] } },
+    }))
+    const parsed = snapshot.groups[0].buckets
+    expect(parsed).toHaveLength(6)
+    expect(parsed[0]).toMatchObject({ remainingAmount: 8, remainingFraction: null, usedPercent: null })
+    expect(parsed[4]).toMatchObject({ disabled: true, remainingPercent: null, resetAt: null })
+    expect(parsed[5]).toMatchObject({ remainingFraction: 0, remainingPercent: 0, usedPercent: 100 })
+    for (const text of [formatQuotaSummary(snapshot), formatQuotaMarkdown(snapshot)]) {
+      expect(text).toContain("8 remaining")
+      expect(text).toContain("0 remaining")
+      expect(text.match(/Unavailable/g)).toHaveLength(2)
+      expect(text).toContain("Disabled")
+      expect(text).toContain("0% ⚠️")
+      expect(text.match(/⚠️/g)).toHaveLength(1)
+    }
+    expect(formatQuotaMarkdown(snapshot)).toContain("| paused | Disabled | — | — |")
+  })
+
   test("parseAgyUsageOutput normalizes groups, buckets, epoch-0 reset times, and window ordering", () => {
     const fetchedAt = Date.parse("2026-12-01T11:16:00Z")
     const snap = parseAgyUsageOutput(SAMPLE_LIVE_USAGE_JSON, {

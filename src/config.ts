@@ -28,6 +28,7 @@ export interface ResolvedPluginConfig {
   readonly mcpPassthroughMode: AcpMcpPassthroughMode
   readonly defaultMode: AcpMode
   readonly steerEnabled: boolean
+  readonly nativeForms: boolean
   readonly contextLimit?: number
   readonly contextLimits: Readonly<Record<string, number>>
   readonly outputLimit?: number
@@ -404,6 +405,7 @@ export function resolvePluginConfig(
   const envSteer = parseBoolFlag(env.ANTIGRAVITY_ACP_STEER)
   const optSteer = parseBoolFlag(options?.steer) ?? parseBoolFlag(options?.steerEnabled)
   const steerEnabled = envSteer ?? optSteer ?? true
+  const nativeForms = parseBoolFlag(env.ANTIGRAVITY_ACP_NATIVE_FORMS) ?? parseBoolFlag(options?.nativeForms) ?? true
 
   const extraDirs = uniqueStrings([
     ...parseStringList(options?.extraDirs),
@@ -479,6 +481,7 @@ export function resolvePluginConfig(
     mcpPassthroughMode,
     defaultMode,
     steerEnabled,
+    nativeForms,
     ...(contextLimit !== undefined ? { contextLimit } : {}),
     contextLimits,
     ...(outputLimit !== undefined ? { outputLimit } : {}),
