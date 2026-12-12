@@ -1,6 +1,6 @@
 {
   "name": "opencode-antigravity-plugin",
-  "version": "0.5.13",
+  "version": "0.5.14",
   "description": "Use your Antigravity subscription models in OpenCode via the official agy acp protocol, with seamless cross-model switching via plain-text handoff, Code Mode default, Turbo mode, direct MCP passthrough, and Pure ACP opt-out.",
   "author": "AnotiaWang (forked from system1970)",
   "license": "MIT",

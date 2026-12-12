@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.14 - 2026-12-12
+
+### 更新内容
+
+- **按模型轮次追踪上下文**：通过本地 `agy` 会话库只读核对调用 ID 和生成轮次。能确认归属时，工具的 `native.contextUsage` 记录该轮的输入和缓存读取量。同轮并行工具共享一次占用，迟到的工具不会让实时读数回退。
+- **适配 OpenCode 后台预压缩**：工具中转时继续上报最新实测输入，移除原先提前报零的阈值。准备摘要期间仍可观察上下文增长；确认 OpenCode 采纳摘要后，才对本回合剩余步骤启用防重复压缩保护，并在回合结束后同步原生压缩。
+- **跨压缩恢复工具结果**：按会话和调用 ID 保留在途工具的成功或失败结果，即使 OpenCode 延后采纳摘要、把工具结果合并进检查点，也能把结果交还给原调用，减少重复执行。
+- **后台命令不再阻塞中转**：确认 `agy` 已为 `run_command` 创建对应后台任务后，允许并行的 MCP 调用继续执行。`running_in_background` 表示已转后台，不代表命令成功退出。
+
+### What's Changed
+
+- **Per-generation context tracking:** The plugin reads the local `agy` conversation database in read-only mode to match tool calls to model generations. Verified calls carry input and cache reads in `native.contextUsage`. Parallel calls share one measurement, and late calls don't rewind live usage.
+- **OpenCode background compaction:** Relay steps now report the latest measured input without an early cutoff. Usage stays visible while OpenCode prepares a summary. Only after OpenCode applies it does the plugin guard against repeated compaction for the rest of the turn and schedule native compaction for turn end.
+- **Tool results across checkpoints:** The plugin retains pending successes and failures by session and call ID. It can deliver them to the original caller even when OpenCode applies a cached summary later and folds structured results into checkpoint text, reducing duplicate execution.
+- **Background commands:** Parallel MCP calls can proceed once `agy` records a matching background task for `run_command`. `running_in_background` confirms detachment, not a successful exit.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.13...v0.5.14
+
+---
+
 ## v0.5.13 - 2026-12-12
 
 ### 更新内容
