@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.5.13 - 2026-12-12
+
+### 更新内容
+
+- **兼容 `agy 1.5.29` 与 OpenCode 2.5.1**：根据 ACP 声明的认证方式选择企业或统一 Google 登录；未指定思考档位时尊重当前模型的默认值。普通对话和独立生成均将 `refusal` 标记为 `content-filter`。开发 SDK 升至 2.5.1，保留 OpenCode 2.3.2 起的兼容范围。
+- **历史回合 Fork**：在 `agy 1.5.28+` 上按已验证的消息 ID 分叉，支持 OpenCode 的 `before` 和 `through` 边界。父会话失效、无法核对检查点或上游拒绝分叉时，仅用子会话已有的纯文本衔接。
+- **额度展示**：`/agy-usage`、RPC 与 Desktop 弹窗区分百分比、剩余次数、数据缺失和已停用状态，避免将未知或停用额度误报为耗尽。
+- **原生提问**：优先通过 OpenCode 会话表单传递结构化答案，保留选项和自填文本中的标点。支持取消、中断与 `steer`；旧版宿主自动回退到 `question`，也可设置 `nativeForms: false`。
+
+### What's Changed
+
+- **`agy 1.5.29` and OpenCode 2.5.1 compatibility:** Negotiate Enterprise or unified Google sign-in from ACP's advertised methods, respect the current model's default effort, and report `refusal` as `content-filter` in both chat and isolated generation. The development SDK moves to 2.5.1 while the minimum OpenCode peer version stays at 2.3.2.
+- **Historical forks:** On `agy 1.5.28+`, branch at a verified ACP message ID for OpenCode `before` and `through` boundaries. A stale parent, unverifiable checkpoint or rejected fork falls back to the child's copied text only.
+- **Quota display:** `/agy-usage`, RPC and Desktop distinguish percentage, counted, unavailable and disabled balances. Missing or disabled limits no longer look exhausted.
+- **Native questions:** OpenCode session forms preserve punctuation in structured choices and typed answers, with cancellation, interruption and `steer` handling. Older hosts fall back to the `question` tool. Set `nativeForms: false` to opt out.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.12...v0.5.13
+
+---
+
 ## v0.5.12 - 2026-12-10
 
 ### 更新内容
