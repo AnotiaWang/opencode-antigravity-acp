@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.6.0 - 2026-12-12
+
+### 更新内容
+
+- **适配 `agy 1.5.30` 流式用量**：本地会话库暂时读不到用量时，插件可通过相邻 `turnUsage` 快照计算最近一步输入和新增输出。工具中转和 `steer` 时也能上报用量，避免把整轮累计消耗当成上下文占用，或在最终响应到达时重复计数。旧版 `agy` 仍可使用。
+- **中转工具审批**：非 Turbo 模式下，`agy` 通过 `autoReview` 明确要求审批的 `oc` 工具调用会交给 OpenCode 检查权限，涵盖直接调用和懒加载调用。
+- **共享额度池**：当套餐仅提供分组说明、没有个人限额时，`/agy-usage` 和 Desktop 弹窗会展示分组名称与说明。
+- **MCP 兼容性**：HTTP 代理透传客户端的 `User-Agent`，优先使用服务器配置的自定义值。工作区 MCP 去重支持只有 `.jj` 的 Jujutsu 仓库及次级工作区。
+
+### What's Changed
+
+- **Streaming usage in `agy 1.5.30`:** When local conversation usage is unavailable, the bridge uses consecutive `turnUsage` snapshots to recover the latest model input and newly generated output. This works at relay boundaries and during `steer`, without treating cumulative usage as context occupancy or counting the final response twice. Older `agy` versions remain supported.
+- **Relay permissions:** Outside Turbo, explicit `autoReview` escalations go through OpenCode's permission checks for both eager and lazy `oc` tool calls.
+- **Shared quotas:** `/agy-usage` and the Desktop popover show group names and descriptions for plans that report shared pools without individual limits.
+- **MCP compatibility:** The HTTP proxy forwards the client's `User-Agent` unless the server config sets one. Workspace MCP deduplication now recognizes `.jj`-only Jujutsu repositories and secondary workspaces.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.5.14...v0.6.0
+
+---
+
 ## v0.5.14 - 2026-12-12
 
 ### 更新内容
