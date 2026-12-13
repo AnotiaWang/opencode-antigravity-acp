@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
+import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { Effect, Queue, Scope, Stream } from "effect"
 import {
   AcpProcess,
@@ -141,6 +142,7 @@ interface FakeProcHandle {
 
 function createFakeProcFactory(options: {
   readonly autoSettleOnCancel?: boolean
+  readonly onAuthenticate?: () => Promise<void>
   readonly onCancel?: (handle: FakeProcHandle, sid: string) => void
   readonly onPromptStart?: (handle: FakeProcHandle, callIndex: number, sid: string, blocks: any[]) => void
 } = {}) {
@@ -164,7 +166,10 @@ function createFakeProcFactory(options: {
         proc.agentCapabilities = res.agentCapabilities
         return res
       },
-      authenticate: async () => ({}),
+      authenticate: async () => {
+        await options.onAuthenticate?.()
+        return {}
+      },
       newSession: async (params: any) => {
         newSessionCalls.push(params)
         return { sessionId: `acp-steer-sess-${++seq}` }
@@ -323,6 +328,69 @@ describe("Steer config & capability capture", () => {
 })
 
 describe("SessionBridgeManager.handleSteer", () => {
+  test("steer during authentication yields before dispatch and sends original input, attachment and correction once", async () => {
+    const { ctx } = makeMockCtx()
+    const authenticating = deferred()
+    const resume = deferred()
+    const { createProc, handles } = createFakeProcFactory({
+      onAuthenticate: () => {
+        authenticating.resolve()
+        return resume.promise
+      },
+    })
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      readPreamble: () => "preamble",
+    })
+    const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+    const sid = "sess-steer-startup"
+    const headers = { "x-opencode-session-id": sid }
+    const original: LanguageModelV3Prompt[number] = {
+      role: "user",
+      content: [
+        { type: "text", text: "Check this report" },
+        { type: "file", mediaType: "image/png", data: new Uint8Array([1, 2, 3]) },
+      ],
+    }
+    try {
+      const opening = lm.doStream({ headers, prompt: [original] })
+      await authenticating.promise
+      await bridge.handleSteer(sid, "withdrawn")
+      await bridge.handleSteer(sid, "correction")
+      bridge.clearStartupSteer(sid, "withdrawn")
+      resume.resolve()
+
+      const first = await opening
+      const proc = handles[0]
+      expect(proc.promptCalls).toHaveLength(0)
+      expect(proc.cancelCalls).toHaveLength(0)
+      const parts = await readAllParts(first.stream)
+      expect(parts.map((part) => part.type)).toEqual(["stream-start", "finish"])
+      expect(parts.at(-1).finishReason).toEqual({ unified: "stop", raw: "steered" })
+
+      // OpenCode omits the empty step when it rebuilds the prompt.
+      const next = await lm.doStream({
+        headers,
+        prompt: [original, { role: "user", content: [{ type: "text", text: "Focus on prices" }] }],
+      })
+      expect(handles).toHaveLength(1)
+      expect(proc.newSessionCalls).toHaveLength(1)
+      expect(proc.promptCalls).toHaveLength(1)
+      expect(proc.promptCalls[0].blocks).toEqual([
+        { type: "text", text: "preamble" },
+        { type: "text", text: "Check this report" },
+        { type: "image", mimeType: "image/png", data: "AQID" },
+        { type: "text", text: "Focus on prices" },
+      ])
+      proc.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+      await readAllParts(next.stream)
+    } finally {
+      resume.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
   test("immediate steer when idle-thinking cancels cleanly, closes stream with stop/steered (no error), and continues on same live acpSessionId", async () => {
     const { ctx } = makeMockCtx()
     const { createProc, handles } = createFakeProcFactory({ autoSettleOnCancel: false })
@@ -1709,6 +1777,70 @@ describe("Code Mode & ask_question trailing steer fix", () => {
 })
 
 describe("index.ts inbox steer event subscription", () => {
+  test.each(["promoted", "withdrawn", "interrupted"])("startup steer via inbox events: %s", async (scenario) => {
+    const mock = makeMockCtx()
+    const scope = Effect.runSync(Scope.make())
+    const authenticating = deferred()
+    const resume = deferred()
+    const { createProc, handles } = createFakeProcFactory({
+      onAuthenticate: () => {
+        authenticating.resolve()
+        return resume.promise
+      },
+    })
+    let bridge!: SessionBridgeManager
+    const load = spyOn(SessionBridgeManager.prototype, "loadCachedModels").mockImplementation(async function () {
+      bridge = this
+      return { stale: false, changed: false }
+    })
+    try {
+      await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Effect.provideService(Scope.Scope, scope)))
+      bridge["createProcFn"] = createProc
+      const sessionID = `sess-steer-${scenario}`
+      const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+      const headers = { "x-opencode-session-id": sessionID }
+      const abort = new AbortController()
+      const opening = lm.doStream({
+        headers,
+        abortSignal: abort.signal,
+        prompt: [{ role: "user", content: [{ type: "text", text: "Original" }] }],
+      })
+      await authenticating.promise
+      const inbox = (event: string, inboxID: string, data = {}) =>
+        mock.emitEvent({ type: `session.inbox.${event}`, data: { sessionID, inboxID, ...data } })
+      inbox("enqueued", "correction", { item: { type: "user", delivery: "queue" } })
+      inbox("delivery.changed", "correction", { delivery: "steer" })
+      inbox("enqueued", "cancel", { item: { type: "user", delivery: "steer" } })
+      inbox("enqueued", "delivered", { item: { type: "user", delivery: "steer" } })
+      inbox("cancelled", "cancel")
+      inbox("delivered", "delivered")
+      if (scenario === "withdrawn") inbox("delivery.changed", "correction", { delivery: "queue" })
+      if (scenario === "interrupted") {
+        abort.abort(new Error("stopped during startup"))
+        mock.emitEvent({ type: "session.execution.interrupted", data: { sessionID } })
+      }
+      // This marker passes through the same serial subscription after the inbox events.
+      bridge.handleToolResult = () => resume.resolve()
+      mock.emitEvent({ type: "session.tool.success", data: { sessionID, id: "marker" } })
+      const proc = handles[0]
+      if (scenario === "interrupted") {
+        await expect(opening).rejects.toThrow("stopped during startup")
+        expect(proc.promptCalls).toHaveLength(0)
+      }
+      const { stream } = scenario === "interrupted"
+        ? await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "New request" }] }] })
+        : await opening
+      expect(proc.promptCalls).toHaveLength(scenario === "promoted" ? 0 : 1)
+      expect(proc.cancelCalls).toHaveLength(0)
+      proc.promptCalls[0]?.settle.resolve({ stopReason: "end_turn" })
+      expect((await readAllParts(stream)).at(-1).finishReason.raw).toBe(scenario === "promoted" ? "steered" : "end_turn")
+    } finally {
+      resume.resolve()
+      load.mockRestore()
+      await Effect.runPromise(Scope.close(scope, undefined as any))
+    }
+  })
+
   test("subscribes to session.inbox.enqueued & session.inbox.delivery.changed, filters by user + steer + steerEnabled", async () => {
     const steerCalls: string[] = []
     const origHandleSteer = SessionBridgeManager.prototype.handleSteer

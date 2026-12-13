@@ -158,7 +158,7 @@ for (const failure of ["async rejection", "sync throw"] as const) {
       ])
       expect(compactionEnded.mock.calls).toEqual([["B", "adopted summary"]])
       expect(interrupt.mock.calls).toEqual([["B", "Interrupted by user"]])
-      expect(steer.mock.calls).toEqual([["B"]])
+      expect(steer.mock.calls).toEqual([["B", "user-steer"]])
       if (failure === "sync throw") expect(markDirty.mock.calls).toEqual([["A"]])
       expect(deleteSession.mock.calls).toEqual(
         failure === "async rejection" ? [["A"], ["B"]] : [["B"]],

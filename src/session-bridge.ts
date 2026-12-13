@@ -382,6 +382,8 @@ interface BridgeSession {
   lastTitleSent?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
+  /** Only installed while a foreground request is preparing its first ACP prompt. */
+  startupSteers?: Set<string>
   startLock?: Promise<void>
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
   startGeneration: number
@@ -2990,7 +2992,7 @@ export class SessionBridgeManager {
             await inFlight
           } catch {}
         }
-        await this.handleInterrupt(sessionID, "Session reset for handoff")
+        if (s.activeTurn) await this.handleInterrupt(sessionID, "Session reset for handoff")
         if (s.compactingNative && s.proc && !s.proc.isClosed && s.acpSessionId) {
           try {
             s.proc.notifyCancel(s.acpSessionId)
@@ -3570,10 +3572,16 @@ export class SessionBridgeManager {
     this.maybeTriggerDeferredSteer(s, turn)
   }
 
+  clearStartupSteer(sessionID: string, inboxID: string): void {
+    this.sessions.get(sessionID)?.startupSteers?.delete(inboxID)
+  }
+
   /**
    * Handles OpenCode `steer` inbox notifications (`session.inbox.enqueued` /
    * `session.inbox.delivery.changed` with `delivery === "steer"`).
    *
+   * - Before dispatch: yield the step to OpenCode once setup completes so it
+   *   can deliver all pending user input together, without starting stale work.
    * - If no tool is currently in flight: immediately triggers steer-cancel and
    *   closes the active stream cleanly (`finishReason: { unified: "stop", raw: "steered" }`)
    *   so OpenCode stays alive and drains the steer message into the next
@@ -3584,13 +3592,16 @@ export class SessionBridgeManager {
    *   - Second steer while `pendingSteerCancel` is already armed immediately
    *     cancels (safety hatch for stuck long-running commands).
    */
-  async handleSteer(sessionID: string): Promise<void> {
+  async handleSteer(sessionID: string, inboxID = ""): Promise<void> {
     if (!this.pluginConfig.steerEnabled || this.disposed) return
     const s = this.sessions.get(sessionID)
-    const turn = s?.activeTurn
+    if (!s) return
+    const turn = s.activeTurn
+    if (!turn) {
+      s.startupSteers?.add(inboxID)
+      return
+    }
     if (
-      !s ||
-      !turn ||
       turn.steered ||
       turn.handingOffSteer ||
       turn.promptSettled ||
@@ -3662,6 +3673,7 @@ export class SessionBridgeManager {
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
     const s = this.sessions.get(sessionID)
+    s?.startupSteers?.clear()
     if (s) s.completedAcpTurn = undefined
     if (!s?.activeTurn) return
     const turn = s.activeTurn
@@ -6120,17 +6132,11 @@ export class SessionBridgeManager {
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] })
-        controller.enqueue({
-          type: "text-start",
-          id,
-          ...localMeta,
-        })
-        controller.enqueue({ type: "text-delta", id, delta: text })
-        controller.enqueue({
-          type: "text-end",
-          id,
-          ...localMeta,
-        })
+        if (text) {
+          controller.enqueue({ type: "text-start", id, ...localMeta })
+          controller.enqueue({ type: "text-delta", id, delta: text })
+          controller.enqueue({ type: "text-end", id, ...localMeta })
+        }
         controller.enqueue({
           type: "finish",
           finishReason: { unified: "stop", raw: rawFinish },
@@ -6696,6 +6702,12 @@ export class SessionBridgeManager {
           }
         }
 
+        // Own the inbox window per request, not per proc: warmups and idle
+        // sessions must never arm a steer for the next foreground request.
+        const startupSteers = new Set<string>()
+        s.startupSteers = startupSteers
+        s.foregroundCount = (s.foregroundCount ?? 0) + 1
+        try {
         await bridge.loadPersistedCooldown()
 
         // Per-pool breaker: the global cooldown blocks everything, otherwise
@@ -6717,13 +6729,8 @@ export class SessionBridgeManager {
         // sessions that never ran a turn).
         bridge.untrackWarmedIdle(sessionID)
 
-        // Foreground reservation: protects `s.proc` from idle-LRU eviction
-        // while ensureAcpSession / setModel await. Released once s.activeTurn
-        // is installed (which then protects the session) or on early exit.
-        s.foregroundCount = (s.foregroundCount ?? 0) + 1
         s.completedAcpTurn = undefined
-        try {
-          // A quota-cancelled prompt resolves asynchronously server-side; don't
+        // A quota-cancelled prompt resolves asynchronously server-side; don't
         // fire a new prompt on the same live proc until the previous one has
         // settled. `s.settlingPrompt` stays installed as the shared recovery
         // barrier until the cancelled prompt settles OR the wedged proc is
@@ -7016,6 +7023,12 @@ export class SessionBridgeManager {
         }
         const prepared = await preparePrompt()
 
+        // No ACP work has started yet. Leave the preamble and fresh-session
+        // handoff intact for the next call with the original input + steer.
+        if (startupSteers.size > 0) {
+          return { stream: bridge.createImmediateTextStream("", "steered") }
+        }
+
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
@@ -7295,6 +7308,7 @@ export class SessionBridgeManager {
 
         return { stream }
         } finally {
+          if (s.startupSteers === startupSteers) s.startupSteers = undefined
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
         }
       },

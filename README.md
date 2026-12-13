@@ -69,7 +69,9 @@ The proxy forwards the client's `User-Agent` unless the server config sets one. 
 
 ### Mid-Turn `steer` Support
 
-Enabled by default (`ANTIGRAVITY_ACP_STEER=0` or `options.steer: false` to disable). Sending a steered follow-up while Antigravity is busy waits for any in-flight native or relayed tool call to finish before issuing `session/cancel`, then continues seamlessly on the same live `acpSessionId` with completed tool context intact. A second steer triggers an immediate-cancel safety hatch, and trailing steer messages at Code Mode / `ask_question` boundaries deliver cleanly without mutating tool output.
+Enabled by default (`ANTIGRAVITY_ACP_STEER=0` or `options.steer: false` to disable). If you steer during ACP startup, authentication, or model selection, the plugin lets OpenCode combine the original request and the follow-up before sending them to the model. If you withdraw the follow-up or switch it back to `queue` during startup, the original request proceeds as usual.
+
+Sending a steered follow-up while Antigravity is busy waits for any in-flight native or relayed tool call to finish before issuing `session/cancel`, then continues seamlessly on the same live `acpSessionId` with completed tool context intact. A second steer triggers an immediate-cancel safety hatch, and trailing steer messages at Code Mode / `ask_question` boundaries deliver cleanly without mutating tool output.
 
 ### Quota Display (`/agy-usage`)
 

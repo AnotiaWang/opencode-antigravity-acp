@@ -917,6 +917,12 @@ export default Plugin.define({
           if (!bridge.hasSession(sid)) return Effect.void
           return Effect.promise(() => bridge.deleteSession(sid))
         }
+        if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivered") {
+          const inboxID = evt.data.inboxID
+          nonUserInboxIds.get(sid)?.delete(inboxID)
+          bridge.clearStartupSteer(sid, inboxID)
+          return Effect.void
+        }
         if (evt.type === "session.inbox.enqueued") {
           const item = evt?.data?.item
           recordInboxItemType(sid, evt?.data?.inboxID, item?.type)
@@ -928,11 +934,15 @@ export default Plugin.define({
           ) {
             return Effect.void
           }
-          return Effect.promise(() => bridge.handleSteer(sid))
+          return Effect.promise(() => bridge.handleSteer(sid, evt.data.inboxID))
         }
         if (evt.type === "session.inbox.delivery.changed") {
           const inboxID = evt?.data?.inboxID
           const delivery = evt?.data?.delivery
+          if (delivery === "queue") {
+            bridge.clearStartupSteer(sid, inboxID)
+            return Effect.void
+          }
           const isKnownNonUser =
             typeof inboxID === "string" && (nonUserInboxIds.get(sid)?.has(inboxID) ?? false)
           const explicitType = evt?.data?.item?.type
@@ -946,7 +956,7 @@ export default Plugin.define({
           ) {
             return Effect.void
           }
-          return Effect.promise(() => bridge.handleSteer(sid))
+          return Effect.promise(() => bridge.handleSteer(sid, inboxID))
         }
         if (!bridge.hasSession(sid)) {
           return Effect.void
@@ -977,6 +987,8 @@ export default Plugin.define({
               "session.forked",
               "session.inbox.enqueued",
               "session.inbox.delivery.changed",
+              "session.inbox.cancelled",
+              "session.inbox.delivered",
               "session.instructions.updated",
               ...(bridge.supportsSessionForms()
                 ? ["form.replied", "form.cancelled"] as const : []),

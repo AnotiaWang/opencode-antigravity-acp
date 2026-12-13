@@ -69,7 +69,9 @@ opencode service restart
 
 ### 回合中段 `steer` 支持
 
-默认启用（可通过 `ANTIGRAVITY_ACP_STEER=0` 或 `options.steer: false` 关闭）。当 Antigravity 正在执行回合时发送追问（steer），插件会先等待当前在途的原生或中转工具调用完成，再发起 `session/cancel`，随后在同一活跃 `acpSessionId` 上保留已完成工具上下文无缝续跑。连续第二次 steer 会触发立即取消安全阀；Code Mode 或 `ask_question` 边界处的尾部 steer 也会干净送达而不破坏工具输出。
+默认启用（可通过 `ANTIGRAVITY_ACP_STEER=0` 或 `options.steer: false` 关闭）。如果在 ACP 启动、认证或设置模型时补发 `steer`，插件会等 OpenCode 把原问题和补充说明合在一起再发给模型。启动期间撤回补充或改回排队（`queue`）后，原问题会照常发送。
+
+当 Antigravity 正在执行回合时发送追问（steer），插件会先等待当前在途的原生或中转工具调用完成，再发起 `session/cancel`，随后在同一活跃 `acpSessionId` 上保留已完成工具上下文无缝续跑。连续第二次 steer 会触发立即取消安全阀；Code Mode 或 `ask_question` 边界处的尾部 steer 也会干净送达而不破坏工具输出。
 
 ### 额度展示（`/agy-usage`）
 
