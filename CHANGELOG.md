@@ -5,6 +5,22 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.6.1 - 2026-12-13
+
+### 更新内容
+
+- **ACP 认证超时**：将 `authenticate` 的等待上限从 10 秒延长至 60 秒，减少 `agy` 冷启动、刷新令牌或加载登录后配置时的发送失败。
+- **启动期间补发消息**：在 ACP 启动、认证或设置模型时发送的 `steer` 补充消息会与原问题一起发给模型，无需等到下一回合。撤回补充消息或将其改为排队后，原问题仍会照常发送。
+
+### What's Changed
+
+- **ACP authentication timeout:** Increased the `authenticate` timeout from 10 to 60 seconds to reduce send failures while `agy` starts up, refreshes a token, or loads post-login settings.
+- **Steering during startup:** A `steer` message sent during ACP startup, authentication, or model selection now reaches the model alongside the original prompt in the same turn. Withdrawing or requeuing the follow-up still lets the original prompt through.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.6.0...v0.6.1
+
+---
+
 ## v0.6.0 - 2026-12-12
 
 ### 更新内容
