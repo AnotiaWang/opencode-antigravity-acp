@@ -1459,7 +1459,8 @@ export class AcpProcess {
       payload._meta = { apiKey: params.apiKey }
     }
     try {
-      const res = await this.request("authenticate", payload, 10_000)
+      // agy also boots its backend and refreshes post-login settings during authentication.
+      const res = await this.request("authenticate", payload, 60_000)
       this.capturePlanTier(res)
       return res
     } catch (err) {
