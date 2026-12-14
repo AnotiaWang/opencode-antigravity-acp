@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.6.2 - 2026-12-14
+
+### 更新内容
+
+- **保留长会话原生上下文**：Code Mode 工具目录或签名变化时不再销毁正在运行的 ACP 会话；已有历史的会话在工具面漂移时保留原生轨迹，并通过增量目录提示同步新增的工具命名空间，避免丢失长会话上下文。
+- **插件重载宽限**：插件重载时默认为活跃回合和工具保留 30 秒自然收尾时间，期间拒绝新回合但允许在途工具续跑；可通过 `ANTIGRAVITY_ACP_RELOAD_GRACE_MS` 调整等待时间，设为 `0` 恢复立即取消。
+- **恢复会话不重复系统提示**：`session/resume` 不再重新发送完整 `systemPrompt.append`，因为 `agy` 原生会话已经持久化了初始 catalog 和 `api/*` 指令；恢复后仅在内容实际变化时通过 prompt delta 同步。从原生 OpenCode 会话中途切换到 `agy` 仍通过 `session/new` 携带完整指令。
+- **过滤混合来源指令通知**：来自多个来源的 OpenCode instruction 更新通知只有全部属于 Thin ACP 白名单时才保留，避免将大量 MCP/skill 说明带入上下文；目录和 `api/*` 更新统一通过插件增量路径传递。
+
+### What's Changed
+
+- **Preserve native context in long sessions:** Code Mode catalog or signature drift no longer tears down a running ACP session. Sessions with history keep their native trajectory on tool-surface drift and receive incremental catalog deltas for added namespaces, so long-session context is not lost.
+- **Graceful plugin reload:** On plugin reload, in-flight ACP turns and tools get a 30-second grace window to finish naturally while new turns are rejected and tool continuations remain allowed. Configure it with `ANTIGRAVITY_ACP_RELOAD_GRACE_MS`; set it to `0` for immediate cancellation.
+- **No duplicate system prompt on resume:** `session/resume` no longer resends the full `systemPrompt.append`, because the native `agy` conversation already persisted the initial catalog and `api/*` instructions. After resume, only actual drift is delivered through prompt deltas. Switching mid-session from a native OpenCode model to `agy` still receives the full instructions via `session/new`.
+- **Filter mixed-source instruction notices:** OpenCode instruction-update notices are kept only when every source is on the Thin ACP allowlist, preventing large MCP/skill guidance blocks from entering context. Catalog and `api/*` updates flow through the bridge's single delta path.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.6.1...v0.6.2
+
+---
+
 ## v0.6.1 - 2026-12-13
 
 ### 更新内容
