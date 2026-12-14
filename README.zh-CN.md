@@ -45,7 +45,7 @@ opencode service restart
 
 通过 `/agy-codemode` 或 Desktop 弹窗在 **+ Code Mode** 与 **Pure ACP** 之间切换（切换时自动以纯文本衔接对话，无缝重连）：
 
-- **+ Code Mode *（默认）*：** 挂载单个 `oc` Code Mode MCP 服务（包含 `execute`、`subagent` 等工具，并标记 `antigravity/alwaysLoad: true` 防止被 `agy` 降级为懒加载），同时通过 `_meta.antigravity.systemPrompt.append` 动态传递去重后的 `core/codemode` 目录与客户端 `api/*` 会话指令（支持会话中途增量更新；在旧版 `agy` 上自动回退为紧凑的单行命名空间摘要）。自动遮蔽重叠的 OpenCode 内置工具（`read`、`write`、`edit`、`multiedit`、`apply_patch`、`bash`、`shell`、`grep`、`glob`、`ls`、`list`、`webfetch`、`websearch`、`todowrite`、`todoread`、`codesearch`、`question`）、已直连的 MCP 服务（`401` 需 OAuth 认证的远程服务除外）以及 `dedup` 去重命中项，避免工具重复暴露。
+- **+ Code Mode *（默认）*：** 挂载单个 `oc` Code Mode MCP 服务（包含 `execute`、`subagent` 等工具，并标记 `antigravity/alwaysLoad: true` 防止被 `agy` 降级为懒加载），同时通过 `_meta.antigravity.systemPrompt.append` 动态传递去重后的 `core/codemode` 目录与客户端 `api/*` 会话指令（支持会话中途增量更新 `api/*` 指令与 Code Mode 工具目录变更而不重建活跃 ACP 会话；在旧版 `agy` 上自动回退为紧凑的单行命名空间摘要）。自动遮蔽重叠的 OpenCode 内置工具（`read`、`write`、`edit`、`multiedit`、`apply_patch`、`bash`、`shell`、`grep`、`glob`、`ls`、`list`、`webfetch`、`websearch`、`todowrite`、`todoread`、`codesearch`、`question`）、已直连的 MCP 服务（`401` 需 OAuth 认证的远程服务除外）以及 `dedup` 去重命中项，避免工具重复暴露。
 - **Pure ACP *（可选关闭）*：** 不桥接任何 Code Mode 或 OpenCode MCP 工具（除非显式开启直连透传，否则 `mcpServers: []`）。由 OpenCode 插件或宿主（如 OpenChamber）注入的非 MCP 自定义工具仍可正常中转（在 Desktop 中显示为 `Pure ACP (+N)`），重叠的 OpenCode 内置工具仍保持遮蔽。
 - **审批模式（`/agy-mode`）：** 通过 `current_mode_update` 与宿主双向同步——支持 `Turbo`（`--dangerously-skip-permissions`，绕过 `Auto` 的终端沙箱）、`Auto` *（默认）*、`Accept edits`、`Ask` 和 `Plan`。
   从 `agy 1.5.30` 起，ACP 会应用 `settings.json` 中保存的 `allow`、`deny` 和 `ask` 规则。非 Turbo 模式下，`autoReview` 明确要求审批的 `oc` 中转调用也会交给 OpenCode 做权限检查。
@@ -95,7 +95,7 @@ opencode service restart
 - **原生工具卡与交互桥接：** 将常见 `agy` 工具（`run_command`、`read_file`、`write_to_file`、`edit_file`、`grep_search`、`find_by_name`、`list_dir`、`read_url_content`、`search_web` 等）映射为 OpenCode 原生工具卡（`bash`、`read`、`write`、`edit`、`grep`、`glob`、`list`、`webfetch`；可设 `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` 关闭），并将 `ask_question` 与审批弹窗桥接到 OpenCode 原生 UI。
 - **多段编辑（`agy` 1.5.22+）：** 单张编辑卡保留 `edit_file` 的全部替换片段与最终 diff；OpenChamber 和 OpenCode Desktop 审批框展示每段拟议改动，沿用现有 `antigravity.edit` 权限规则。注：OpenCode TUI 审批框目前不渲染带命名空间操作的 diff。
 - **子会话委派与原生进度追踪：** 在 `+ Code Mode` 下优先引导通用子任务使用 OpenCode 原生 `subagent`（`mcp_oc_subagent`），以获得宿主完整子会话实时 UI 与取消能力；保留 `agy` 原生 `invoke_subagent` 用于 Antigravity 专属能力（`research`、`image-generator`、`workspace: "branch"`、`send_message`）。调用 `invoke_subagent` 时，工具卡完成后即确认派发，插件会增量监听 `agy` 的 `transcript.jsonl` 日志，将子 Agent 步骤序号、工具名与完成状态流式推送到思考区；日志不可用时仍不影响父会话正常返回结果。
-- **生命周期与用量追踪：** 实时追踪 token / 上下文用量；本地执行自动标题而不消耗 ACP 回合；将压缩委派给 `agy` 内置 `/compact`（`agy >= 1.3.5`，支持中转期延迟压缩阻断循环与旧版 `agy` 干净会话轮换回退）；自动通过 `--add-dir` 挂载 OpenCode worktree；支持 `agy 1.5.23+` 原生 `session/fork` 与纯文本衔接回退；会话删除或重载时自动回收子进程。
+- **生命周期与用量追踪：** 实时追踪 token / 上下文用量；本地执行自动标题而不消耗 ACP 回合；将压缩委派给 `agy` 内置 `/compact`（`agy >= 1.3.5`，支持中转期延迟压缩阻断循环与旧版 `agy` 干净会话轮换回退）；自动通过 `--add-dir` 挂载 OpenCode worktree；支持 `agy 1.5.23+` 原生 `session/fork` 与纯文本衔接回退；会话删除或重载时自动回收子进程（插件重载时会为在途回合保留有限的自然收尾等待时间）。
   注：`agy` 1.5.22 的无头工作流用量统计修复尚未覆盖 ACP，单轮 token 用量仍可能漏报 `run_workflow` 子工作流消耗。
 - **长任务的上下文占用：** 插件只读本地 `agy` 会话库，按调用 ID 将工具关联到模型轮次。能确认归属时，工具的 `native.contextUsage` 记录 `generationIndex` 和 `used`（未缓存输入 + 缓存读取）。并行工具共享一次占用，不能相加；工具返回内容在下一次模型请求中计入。纯 `agy` 内部调用会实时更新 ACP 状态，OpenCode 在工具中转或回合结束时判断压缩。
 - **流式用量回退（`agy 1.5.30+`）：** 本地用量记录不可用时，插件用相邻 `turnUsage` 快照的差值还原最近一次模型输入，累计新增的输出，工具中转和 `steer` 时也能上报。整轮累计消耗不会被当作当前上下文占用。
@@ -141,6 +141,7 @@ opencode service restart
 | `ANTIGRAVITY_ACP_NATIVE_TOOLS` | — | on | 设为 `off` 时恢复旧版 `acp_<name>` 工具名与原始输入结构。 |
 | `ANTIGRAVITY_ACP_PREAMBLE` | — | on（文件存在时） | 设为 `off` 时禁用可选前置说明。 |
 | `ANTIGRAVITY_ACP_PREAMBLE_FILE` | — | `~/.config/opencode/antigravity-acp-preamble.md` | 自定义前置说明文件路径（文件上限 64 KiB，渲染后上限 4,000 字符）。 |
+| `ANTIGRAVITY_ACP_RELOAD_GRACE_MS` | — | `30000` | 插件重载时为进行中的 ACP 回合/工具保留的自然收尾等待时间（毫秒）；设为 `0` 恢复立即取消。 |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS` | — | off | 设为 `1` 时开启脱敏 JSONL 原生工具结构日志。 |
 | `ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE` | — | `<tmpdir>/antigravity-acp-toolcalls.jsonl` | 自定义工具结构调试日志输出路径。 |
 

@@ -99,6 +99,7 @@ function makeFakeProc(opts?: {
   const resumeSessionCalls: any[] = []
   const closedSessionIds: string[] = []
   const promptCalls: Array<{ readonly sessionId: string }> = []
+  const promptBlocks: any[][] = []
   const supportsAppend = opts?.supportsAppend ?? true
   const proc: any = {
     isClosed: false,
@@ -106,6 +107,7 @@ function makeFakeProc(opts?: {
     resumeSessionCalls,
     closedSessionIds,
     promptCalls,
+    promptBlocks,
     agentCapabilities: supportsAppend
       ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
       : {},
@@ -129,8 +131,9 @@ function makeFakeProc(opts?: {
     },
     setMode: async () => {},
     setModel: async () => {},
-    prompt: async (sessionId: string) => {
+    prompt: async (sessionId: string, blocks: any[] = []) => {
       promptCalls.push({ sessionId })
+      promptBlocks.push(blocks)
       return { stopReason: "end_turn" }
     },
     notifyCancel: () => {},
@@ -574,7 +577,8 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
       expect(execTool.description).not.toContain("Available Code Mode namespaces:")
       expect(execTool._meta).toEqual({ "antigravity/alwaysLoad": true })
 
-      // Trigger 401 on figma's loopback proxy -> figma should reappear in Code Mode catalog & refresh on SAME proc!
+      // Trigger 401 on figma's loopback proxy -> figma should reappear in the
+      // Code Mode catalog via an in-band delta WITHOUT tearing down the live session!
       figmaStatus = 401
       const figmaMcp = procs[0].newSessionCalls[0].mcpServers.find((m: any) => m.name === "figma")
       const probe401 = await fetch(figmaMcp.url, {
@@ -589,13 +593,15 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
 
       await runTurn("Turn 2 after 401")
       expect(procs).toHaveLength(1) // Same live proc reused!
-      expect(procs[0].newSessionCalls).toHaveLength(2)
-      const append2 = String(procs[0].newSessionCalls[1].systemPromptAppend ?? "")
-      expect(append2).toContain("- figma (50 tools, 2 shown)")
-      expect(append2).not.toContain("- tapd (")
-      expect(append2).toContain("- openchamber (1 tool)")
+      expect(procs[0].newSessionCalls).toHaveLength(1) // Native session preserved!
+      expect(procs[0].promptCalls).toHaveLength(2)
+      expect(procs[0].promptCalls[1].sessionId).toBe(procs[0].promptCalls[0].sessionId)
+      const delta2 = String(procs[0].promptBlocks[1]?.[0]?.text ?? "")
+      expect(delta2).toContain("Code Mode tool catalog has changed")
+      expect(delta2).toContain("- figma (50 tools, 2 shown)")
+      expect(delta2).not.toContain("- tapd (")
 
-      // Trigger 200 on figma -> figma excluded again on next turn
+      // Trigger 200 on figma -> figma excluded again via a removal delta on next turn
       figmaStatus = 200
       const probe200 = await fetch(figmaMcp.url, {
         method: "POST",
@@ -609,9 +615,10 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
 
       await runTurn("Turn 3 after 200")
       expect(procs).toHaveLength(1)
-      expect(procs[0].newSessionCalls).toHaveLength(3)
-      const append3 = String(procs[0].newSessionCalls[2].systemPromptAppend ?? "")
-      expect(append3).not.toContain("- figma (")
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      const delta3 = String(procs[0].promptBlocks[2]?.[0]?.text ?? "")
+      expect(delta3).toContain("no longer available")
+      expect(delta3).toContain("figma")
     } finally {
       await bridge.disposeAll()
       await upstream.close()
@@ -1297,25 +1304,116 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
         expect(proc2.newSessionCalls).toHaveLength(0)
         expect(proc2.promptCalls).toEqual([{ sessionId: "acp-persisted-9" }])
 
-        // Turn 2 detects pre-401 appliedSignature != post-401 live signature and refreshes cleanly!
+        // Turn 2 detects pre-401 appliedSignature != post-401 live signature:
+        // it keeps the resumed native session and delivers figma via catalog delta!
         await readAllParts(
           (
             await lm2.doStream({
-              prompt: [{ role: "user", content: [{ type: "text", text: "Turn 2" }] }],
+              prompt: [
+                { role: "user", content: [{ type: "text", text: "Resumed Turn 1" }] },
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: "ok" }],
+                  providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+                },
+                { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+              ],
               headers: { "x-opencode-session-id": sidResume },
             } as any)
           ).stream,
         )
-        expect(proc2.newSessionCalls).toHaveLength(1)
-        expect(String(proc2.newSessionCalls[0].systemPromptAppend ?? "")).toContain(
-          "- figma (50 tools, 2 shown)",
-        )
+        expect(proc2.newSessionCalls).toHaveLength(0)
+        expect(proc2.promptCalls).toHaveLength(2)
+        expect(proc2.promptCalls[1].sessionId).toBe("acp-persisted-9")
+        // The 401 tripped during resumeSession, so the first prompt already
+        // carries the figma catalog delta (native trajectory stays intact).
+        const resumeDelta = String(proc2.promptBlocks[0]?.[0]?.text ?? "")
+        expect(resumeDelta).toContain("- figma (50 tools, 2 shown)")
+        expect(proc2.promptBlocks[1]?.[0]).toEqual({ type: "text", text: "Turn 2" })
       } finally {
         await bridge2.disposeAll()
       }
     } finally {
       await bridge.disposeAll()
       await upstream.close()
+    }
+  })
+})
+
+describe("Code Mode live catalog delta without destroying native ACP sessions", () => {
+  test("catalog-only changes keep the same acpSessionId and inject added/removed namespace deltas", async () => {
+    const { ctx } = makeMockCtx()
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-codemode-delta-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      const sid = "ses-catalog-delta"
+      const catalog1 = [
+        "# Code Mode",
+        "## Code Mode tools (call only inside `execute`)",
+        "- opencode (6 tools)",
+        "  - tools.opencode.session.search(args: { query: string }): Promise<unknown>",
+      ].join("\n")
+      const catalog2 = [
+        "# Code Mode",
+        "## Code Mode tools (call only inside `execute`)",
+        "- cloudbase (34 tools, none shown)",
+        "  - tools.cloudbase.list(args?: Record<string, unknown>): Promise<unknown>",
+        "- opencode (6 tools)",
+        "  - tools.opencode.session.search(args: { query: string }): Promise<unknown>",
+      ].join("\n")
+
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: catalog1,
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const runTurn = async (text: string) =>
+        readAllParts(
+          (
+            await lm.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text }] }],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+
+      await runTurn("Turn 1")
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(String(procs[0].newSessionCalls[0].systemPromptAppend ?? "")).not.toContain("cloudbase")
+
+      // OpenCode connects a new MCP server and updates the Code Mode catalog.
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: catalog2,
+      })
+
+      await runTurn("Turn 2")
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(procs[0].closedSessionIds).toEqual([])
+      expect(procs[0].promptCalls).toHaveLength(2)
+      expect(procs[0].promptCalls[1].sessionId).toBe(procs[0].promptCalls[0].sessionId)
+      const delta = String(procs[0].promptBlocks[1]?.[0]?.text ?? "")
+      expect(delta).toContain("Code Mode tool catalog has changed")
+      expect(delta).toContain("cloudbase (34 tools, none shown)")
+      expect(delta).toContain("tools.cloudbase.list")
+
+      // Subsequent turns with no catalog change get only the user prompt.
+      await runTurn("Turn 3")
+      expect(procs[0].promptBlocks[2]).toEqual([{ type: "text", text: "Turn 3" }])
+    } finally {
+      await bridge.disposeAll()
     }
   })
 })

@@ -271,10 +271,14 @@ export default Plugin.define({
         getPlanTier: () => bridge.getPlanTier(),
       })
 
+      let setupComplete = false
+      // Safety fallback if plugin setup fails before the graceful reload
+      // finalizer below is registered.
       yield* Effect.addFinalizer(() =>
-        Effect.promise(() => {
+        Effect.promise(async () => {
+          if (setupComplete) return
           emitStateChanged = undefined
-          return bridge.disposeAll()
+          await bridge.disposeAll()
         }),
       )
 
@@ -1012,6 +1016,18 @@ export default Plugin.define({
             Effect.catch(() => Effect.void),
           ),
       )
+
+      // Registered AFTER the event subscription so scope teardown runs this
+      // finalizer first, while the old event subscription is still live. That
+      // gives active turns and in-flight tools a bounded grace window to finish
+      // cleanly on plugin reload instead of being cancelled mid-tool.
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => {
+          emitStateChanged = undefined
+          return bridge.disposeForReload()
+        }),
+      )
+      setupComplete = true
 
       yield* Effect.logInfo("Antigravity ACP plugin loaded", {
         directory: ctx.location.directory,

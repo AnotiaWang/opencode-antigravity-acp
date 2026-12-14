@@ -361,3 +361,110 @@ export function summarizeCodeModeNamespaces(filteredCatalog: string): string | u
   const remaining = items.length - MAX_SUMMARY_NAMESPACES
   return `Available Code Mode namespaces: ${shown}, +${remaining} more`
 }
+
+interface ParsedCodeModeNamespaceBlock {
+  readonly name: string
+  readonly text: string
+}
+
+function parseCodeModeNamespaceBlocks(catalog: string): Map<string, ParsedCodeModeNamespaceBlock> {
+  const blocks = new Map<string, ParsedCodeModeNamespaceBlock>()
+  const lines = catalog.split(/\r?\n/)
+  const hasToolsHeading = lines.some((line) => TOOLS_HEADING_RE.test(line))
+  let inToolsSection = !hasToolsHeading
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (line.startsWith("## ")) {
+      inToolsSection = TOOLS_HEADING_RE.test(line)
+      i++
+      continue
+    }
+    const ns = parseNamespaceHeader(line, inToolsSection, hasToolsHeading)
+    if (!ns) {
+      i++
+      continue
+    }
+    const blockLines = [line]
+    const scan: SignatureScanState = { depth: 0, inBlockComment: false }
+    i++
+    while (i < lines.length) {
+      const candidate = lines[i]
+      if (scan.depth === 0 && !scan.inBlockComment) {
+        if (MARKDOWN_HEADING_RE.test(candidate)) break
+        if (parseNamespaceHeader(candidate, inToolsSection, hasToolsHeading)) break
+      }
+      if (candidate.trim() === "") {
+        if (scan.depth === 0 && !scan.inBlockComment) break
+        blockLines.push(candidate)
+        i++
+        continue
+      }
+      const belongs =
+        isIndentedChildLine(candidate) ||
+        (blockLines.length > 1 &&
+          (scan.depth > 0 ||
+            scan.inBlockComment ||
+            UNINDENTED_SIGNATURE_CLOSER_RE.test(candidate)))
+      if (!belongs) break
+      blockLines.push(candidate)
+      advanceSignatureScan(candidate, scan)
+      i++
+    }
+    blocks.set(ns.normalizedName, { name: ns.name, text: blockLines.join("\n") })
+  }
+  return blocks
+}
+
+/**
+ * Builds a concise mid-session prompt delta when the effective Code Mode
+ * catalog changes for a live ACP session. Catalog updates are delivered as
+ * prompt text instead of tearing down the native ACP trajectory (which would
+ * drop the whole conversation context).
+ */
+export function buildCodeModeCatalogDelta(
+  previous: string | undefined,
+  current: string | undefined,
+): string | undefined {
+  const next = current?.trim()
+  const prev = previous?.trim()
+  if (!next || next === prev) return undefined
+  if (!prev) {
+    return `The Code Mode tool catalog is now available and supersedes any earlier catalog:\n\n${next}`
+  }
+
+  const prevBlocks = parseCodeModeNamespaceBlocks(prev)
+  const nextBlocks = parseCodeModeNamespaceBlocks(next)
+  const added: string[] = []
+  const updated: string[] = []
+  const removed: string[] = []
+  for (const [key, block] of nextBlocks) {
+    const old = prevBlocks.get(key)
+    if (!old) added.push(block.text)
+    else if (old.text !== block.text) updated.push(block.text)
+  }
+  for (const [key, block] of prevBlocks) {
+    if (!nextBlocks.has(key)) removed.push(block.name)
+  }
+
+  const chunks: string[] = []
+  const additions = [...added, ...updated]
+  if (additions.length > 0) {
+    chunks.push(
+      [
+        "The Code Mode tool catalog has changed. The following namespaces are now available (call them inside `execute`):",
+        "",
+        additions.join("\n\n"),
+      ].join("\n"),
+    )
+  }
+  if (removed.length > 0) {
+    chunks.push(
+      `The following Code Mode namespaces are no longer available: ${removed.join(", ")}. Disregard their previous tool signatures.`,
+    )
+  }
+  if (chunks.length === 0) {
+    return `The Code Mode tool catalog has changed and supersedes the previous catalog:\n\n${next}`
+  }
+  return chunks.join("\n\n")
+}

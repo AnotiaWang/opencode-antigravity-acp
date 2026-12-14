@@ -69,7 +69,11 @@ import {
   type DecodedGenMetadataUsage,
 } from "./agy-usage-db.js"
 import { acpEditDiffs } from "./acp-edit-diff.js"
-import { filterCodeModeCatalog, summarizeCodeModeNamespaces } from "./codemode-catalog.js"
+import {
+  buildCodeModeCatalogDelta,
+  filterCodeModeCatalog,
+  summarizeCodeModeNamespaces,
+} from "./codemode-catalog.js"
 import {
   apiInstructionsSignature,
   buildApiInstructionsDelta,
@@ -435,6 +439,19 @@ interface BridgeSession {
   acpToolsSignature?: string
   /** Cached `supportsSystemPromptAppend()` capability of the active/starting `agy` proc. */
   systemPromptAppendSupported?: boolean
+  /**
+   * Effective Code Mode catalog last delivered to `acpSessionId` (either via
+   * `systemPrompt.append` on launch or via an in-band prompt delta).
+   */
+  deliveredCodeModeCatalog?: string
+  /**
+   * Direct MCP server names attached at the last `session/new` /
+   * `session/resume` for this session. Used to compute the live catalog without
+   * excluding servers that are only desired for a future launch.
+   */
+  acpAttachedServerNames?: string[]
+  /** Signature for which the live-session drift diagnostic was already logged. */
+  softToolDriftSignature?: string
   /** Latest `api/*` instruction entries already delivered to `acpSessionId` (`systemPrompt.append` + deltas). */
   deliveredApiInstructions?: Map<string, string>
   /** True when `deliveredApiInstructions` was populated from live `session.instructions.entry.list`. */
@@ -542,6 +559,21 @@ const BACKGROUND_TEXT_IDLE_FLUSH_MS = 4000
  * (empirically ~2ms on live `agy acp`).
  */
 const RELAYED_TOOL_DRAIN_TIMEOUT_MS = 500
+
+/**
+ * How long a plugin reload waits for active turns (including in-flight tool
+ * calls) to finish naturally before force-cancelling them.
+ */
+const PLUGIN_RELOAD_GRACE_MS_DEFAULT = 30_000
+
+function resolvePluginReloadGraceMs(): number {
+  const raw = process.env.ANTIGRAVITY_ACP_RELOAD_GRACE_MS
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed
+  }
+  return PLUGIN_RELOAD_GRACE_MS_DEFAULT
+}
 
 function isTerminalToolStatus(status: string): boolean {
   return (
@@ -1016,7 +1048,11 @@ function acpToolsSignatureFor(s: BridgeSession): string {
     return `pure:host:${descriptorSignature(snap.mcpDescriptors)}`
   }
   if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}`
+  // Only fingerprint the actual `oc` relay tool surface that `agy` sees.
+  // `snap.toolSignature` includes every host tool (built-ins, shadowed MCPs),
+  // so a newly connected OpenCode MCP server or dynamic catalog refresh used
+  // to force a full ACP session recreation and wipe native conversation state.
+  return `code:relay:${descriptorSignature(snap.mcpDescriptors)}`
 }
 
 function extractToolContentText(update: AcpSessionUpdate, displayName: string): unknown {
@@ -1056,6 +1092,9 @@ export class SessionBridgeManager {
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
+  private reloadDraining = false
+  private reloadDisposePromise?: Promise<void>
+  private disposePromise?: Promise<void>
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private procTurboFlag = new WeakMap<AcpProcess, boolean>()
@@ -2508,13 +2547,42 @@ export class SessionBridgeManager {
     const excludedSig = s.codeModeEnabled
       ? this.buildExcludedMcpPrefixes(true, resolved).signature
       : ""
-    const catalog = s.codeModeEnabled ? (s.contextSnapshot?.effectiveCodeModeCatalog ?? "") : ""
     const passthrough = resolved.activeAcpServers.map((srv) => JSON.stringify(srv)).join("\0")
     const parts = [base, `mcpMode:${resolved.mode}`]
     if (excludedSig) parts.push(`excl:${excludedSig}`)
-    if (catalog) parts.push(`cm:${catalog}`)
     if (passthrough) parts.push(`mcp:${passthrough}`)
     return parts.join("\0")
+  }
+
+  /**
+   * Computes the Code Mode catalog that reflects what the *live* ACP session
+   * can actually call right now. Servers merely desired for a future launch are
+   * not excluded yet, so their namespaces stay reachable inside `execute` and
+   * can be advertised via an in-band catalog delta without destroying history.
+   */
+  private liveCodeModeCatalogForSession(
+    s: BridgeSession,
+    preResolved?: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
+  ): string | undefined {
+    if (!s.codeModeEnabled) return undefined
+    const raw = s.contextSnapshot?.rawCodeModeCatalog
+    if (!raw) return undefined
+    const resolved = preResolved ?? this.resolveEffectivePassthroughMcps(s.cwd)
+    const excluded = new Set<string>(resolved.duplicateServerNames)
+    for (const name of s.acpAttachedServerNames ?? []) {
+      if (!this.mcpRelay.isHttpProxyAuthRequired(name)) excluded.add(name)
+    }
+    return this.computeEffectiveCodeModeCatalog(true, raw, excluded)
+  }
+
+  private canSoftAcceptAcpToolDrift(s: BridgeSession): boolean {
+    return (
+      s.codeModeEnabled === true &&
+      s.acpSessionHasDispatchedPrompt === true &&
+      Boolean(s.acpSessionId) &&
+      Boolean(s.proc) &&
+      !s.proc!.isClosed
+    )
   }
 
   private async resolveSessionExtraDirs(cwd: string): Promise<string[]> {
@@ -2924,6 +2992,8 @@ export class SessionBridgeManager {
         this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
+        s.deliveredCodeModeCatalog = undefined
+        s.acpAttachedServerNames = undefined
         s.deliveredApiInstructions = undefined
         s.deliveredApiFromLiveList = undefined
         s.deliveredApiInstructionsVersion = 0
@@ -3048,6 +3118,8 @@ export class SessionBridgeManager {
         this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
+        s.deliveredCodeModeCatalog = undefined
+        s.acpAttachedServerNames = undefined
         s.deliveredApiInstructions = undefined
         s.deliveredApiFromLiveList = undefined
         s.deliveredApiInstructionsVersion = 0
@@ -3742,8 +3814,44 @@ export class SessionBridgeManager {
     }
   }
 
+  /**
+   * Graceful shutdown used when the host reloads the plugin (e.g. config
+   * update): stop accepting new turns, let in-flight turns and tool calls
+   * finish naturally for up to `graceMs`, then dispose whatever remains.
+   */
+  async disposeForReload(graceMs = resolvePluginReloadGraceMs()): Promise<void> {
+    if (this.disposed) return this.disposeAll()
+    if (this.reloadDisposePromise) return this.reloadDisposePromise
+    this.reloadDraining = true
+    this.reloadDisposePromise = (async () => {
+      if (graceMs > 0) {
+        const deadline = Date.now() + graceMs
+        while (!this.disposed && Date.now() < deadline) {
+          const busy = [...this.sessions.values()].some(
+            (s) =>
+              Boolean(s.activeTurn) ||
+              (s.foregroundCount ?? 0) > 0 ||
+              Boolean(s.compactingPromise),
+          )
+          if (!busy) break
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, Math.min(50, Math.max(1, deadline - Date.now()))),
+          )
+        }
+      }
+      await this.disposeAll()
+    })()
+    return this.reloadDisposePromise
+  }
+
   async disposeAll(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
     this.disposed = true
+    this.disposePromise = this.finalizeDispose()
+    return this.disposePromise
+  }
+
+  private async finalizeDispose(): Promise<void> {
     process.removeListener("exit", this.onProcessExit)
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
@@ -3902,6 +4010,8 @@ export class SessionBridgeManager {
     readonly appliedApiInstructions: ReadonlyMap<string, string> | undefined
     readonly appliedApiFromLiveList: boolean
     readonly observedApiVersion: number
+    readonly effectiveCodeModeCatalog: string | undefined
+    readonly attachedServerNames: readonly string[]
   }> {
     s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
     const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
@@ -3949,6 +4059,10 @@ export class SessionBridgeManager {
       appliedApiInstructions,
       appliedApiFromLiveList,
       observedApiVersion,
+      effectiveCodeModeCatalog: s.codeModeEnabled
+        ? s.contextSnapshot?.effectiveCodeModeCatalog
+        : undefined,
+      attachedServerNames: mcpServers.map((srv) => srv.name).filter((name) => name !== "oc"),
     }
   }
 
@@ -4060,6 +4174,8 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = candidateId
         s.pendingFreshHandoff = true
         s.acpToolsSignature = launch.appliedSignature
+        s.deliveredCodeModeCatalog = launch.effectiveCodeModeCatalog
+        s.acpAttachedServerNames = [...launch.attachedServerNames]
         s.deliveredApiInstructions = launch.appliedApiInstructions
           ? new Map(launch.appliedApiInstructions)
           : undefined
@@ -4078,6 +4194,8 @@ export class SessionBridgeManager {
       checkCurrent()
       if (s.acpSessionId) throw err
       s.acpToolsSignature = undefined
+      s.deliveredCodeModeCatalog = undefined
+      s.acpAttachedServerNames = undefined
       s.deliveredApiInstructions = undefined
       s.deliveredApiFromLiveList = undefined
       s.deliveredApiInstructionsVersion = 0
@@ -4132,14 +4250,21 @@ export class SessionBridgeManager {
         // (warmed empty list, or mid-session tool/agent/MCP change), refresh the
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
+        const currentToolSignature = this.acpToolsSignatureForSession(s)
+        const toolSurfaceDrift =
+          s.acpToolsSignature !== undefined &&
+          s.acpToolsSignature !== currentToolSignature
         if (
           (s.lostAcpSessionId === s.acpSessionId && !s.settlingPrompt) ||
-          (s.acpToolsSignature !== undefined &&
-            s.acpToolsSignature !== this.acpToolsSignatureForSession(s)) ||
+          (toolSurfaceDrift && !this.canSoftAcceptAcpToolDrift(s)) ||
           this.needsWarmZeroTurnApiRefresh(s)
         ) {
           refresh = { proc: s.proc, staleId: s.acpSessionId }
         } else {
+          if (toolSurfaceDrift && s.softToolDriftSignature !== currentToolSignature) {
+            s.softToolDriftSignature = currentToolSignature
+            this.diag(s, "tool surface drift detected on live Code Mode session; keeping native ACP session")
+          }
           return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
         }
       }
@@ -4553,6 +4678,8 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId =
           freshSession || forked || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         s.acpToolsSignature = appliedSignature
+        s.deliveredCodeModeCatalog = launch.effectiveCodeModeCatalog
+        s.acpAttachedServerNames = [...launch.attachedServerNames]
         s.deliveredApiInstructions = launch.appliedApiInstructions
           ? new Map(launch.appliedApiInstructions)
           : undefined
@@ -4610,6 +4737,8 @@ export class SessionBridgeManager {
           s.acpSessionId = undefined
           s.acpToolsSignature = undefined
           s.systemPromptAppendSupported = undefined
+          s.deliveredCodeModeCatalog = undefined
+          s.acpAttachedServerNames = undefined
           s.deliveredApiInstructions = undefined
           s.deliveredApiFromLiveList = undefined
           s.deliveredApiInstructionsVersion = 0
@@ -4684,6 +4813,8 @@ export class SessionBridgeManager {
     this.releaseSessionLease(exitedAcpSid, s)
     s.acpToolsSignature = undefined
     s.systemPromptAppendSupported = undefined
+    s.deliveredCodeModeCatalog = undefined
+    s.acpAttachedServerNames = undefined
     s.deliveredApiInstructions = undefined
     s.deliveredApiFromLiveList = undefined
     s.deliveredApiInstructionsVersion = 0
@@ -6161,7 +6292,7 @@ export class SessionBridgeManager {
   }): Promise<{ readonly stream: ReadableStream<LanguageModelV3StreamPart> }> {
     const { modelID, variant, parentSessionID, options } = input
     options.abortSignal?.throwIfAborted()
-    if (this.disposed) {
+    if (this.disposed || this.reloadDraining) {
       return {
         stream: this.createImmediateTextStream(
           "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
@@ -6596,6 +6727,20 @@ export class SessionBridgeManager {
         }
         const sessionID = rawSessionID
         const s = bridge.getOrCreateSession(sessionID)
+        // During a graceful reload drain, reject brand-new turns but allow the
+        // continuation step of an already-active turn (e.g. after tool execution).
+        if (bridge.reloadDraining) {
+          const ongoing = s.activeTurn
+          const isToolContinuation = Boolean(ongoing && ongoing.dispatchedCallIds.size > 0)
+          if (!isToolContinuation) {
+            return {
+              stream: bridge.createImmediateTextStream(
+                "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
+                "plugin_disposed",
+              ),
+            }
+          }
+        }
         s.lastOpenCodeModelId = modelID
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -7017,9 +7162,22 @@ export class SessionBridgeManager {
           const observedApiVersion = s.apiInstructionsVersion
           const liveApi = s.codeModeEnabled && bridge.procSupportsSystemPromptAppend(proc) &&
             bridge.isApiInstructionsDirty(s) ? await bridge.fetchLiveApiInstructions(s) : undefined
+          const liveCodeModeCatalog = s.codeModeEnabled
+            ? bridge.liveCodeModeCatalogForSession(s)
+            : undefined
+          const codeModeCatalogDelta = s.codeModeEnabled
+            ? buildCodeModeCatalogDelta(s.deliveredCodeModeCatalog, liveCodeModeCatalog)
+            : undefined
           options.abortSignal?.throwIfAborted()
           if (isStaleInstall() || s.resetLock) throw new StaleAcpStartError()
-          return { blocks, liveApi, observedApiVersion, useHandoff }
+          return {
+            blocks,
+            liveApi,
+            observedApiVersion,
+            useHandoff,
+            liveCodeModeCatalog,
+            codeModeCatalogDelta,
+          }
         }
         const prepared = await preparePrompt()
 
@@ -7066,6 +7224,12 @@ export class SessionBridgeManager {
                 s.deliveredApiInstructions = new Map(request.liveApi)
                 s.deliveredApiFromLiveList = true
                 s.deliveredApiInstructionsVersion = request.observedApiVersion
+              }
+              if (request.codeModeCatalogDelta) {
+                blocks.unshift({ type: "text", text: request.codeModeCatalogDelta })
+              }
+              if (request.liveCodeModeCatalog !== undefined) {
+                s.deliveredCodeModeCatalog = request.liveCodeModeCatalog
               }
               if (sendsPreamble) {
                 s.pendingPreambleSessionId = undefined

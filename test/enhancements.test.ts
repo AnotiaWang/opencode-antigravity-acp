@@ -1167,7 +1167,8 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         "context7",
       ])
 
-      // Live change: user disables `Figma` in agy -> next turn refreshes session on same proc with `figma` added!
+      // Live change: user disables `Figma` in agy -> the live Code Mode session
+      // keeps its native ACP trajectory instead of being recreated mid-conversation.
       activeAgyMcps = activeAgyMcps.filter((s) => s.name !== "Figma")
       await readAllParts(
         (
@@ -1186,13 +1187,12 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         ).stream,
       )
       expect(procs).toHaveLength(1)
-      expect(procs[0].newSessionCalls[1].mcpServers.map((m: any) => m.name)).toEqual([
-        "oc",
-        "context7",
-        "figma",
-      ])
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(procs[0].promptCalls).toHaveLength(2)
+      expect(procs[0].promptCalls[1].sid).toBe(procs[0].promptCalls[0].sid)
 
-      // 3. all mode: injects every enabled OpenCode MCP regardless of agy duplicates
+      // 3. all mode: explicit user change rotates the session (handoff) and injects
+      // every enabled OpenCode MCP regardless of agy duplicates
       const allState = await bridge.setMcpPassthroughMode("ses-modes", "all")
       expect(allState.passthroughMcpServers).toEqual(["context7", "figma", "localfs"])
       await readAllParts(
@@ -1203,7 +1203,7 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           } as any)
         ).stream,
       )
-      expect(procs[0].newSessionCalls[2].mcpServers.map((m: any) => m.name)).toEqual([
+      expect(procs[0].newSessionCalls[1].mcpServers.map((m: any) => m.name)).toEqual([
         "oc",
         "context7",
         "figma",
@@ -1221,7 +1221,7 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           } as any)
         ).stream,
       )
-      expect(procs[0].newSessionCalls[3].mcpServers.map((m: any) => m.name)).toEqual(["oc"])
+      expect(procs[0].newSessionCalls[2].mcpServers.map((m: any) => m.name)).toEqual(["oc"])
     } finally {
       await bridge.disposeAll()
     }
@@ -1357,8 +1357,9 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         "linear",
       ])
 
-      // Live change: github disabled in agy -> github moves to direct mcpServers and turn 2 refreshes ACP session,
-      // while remaining excluded from `oc` relay so it is never double-injected!
+      // Live change: github disabled in agy -> desired passthrough would attach
+      // github directly, but the already-dispatched Code Mode session keeps its
+      // native ACP trajectory instead of being rotated mid-conversation.
       activeAgyMcps = []
       expect(await listTools()).toEqual(["execute", "search", "subagent"])
       await readAllParts(
@@ -1377,12 +1378,9 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           } as any)
         ).stream,
       )
-      expect(procs[0].newSessionCalls).toHaveLength(2)
-      expect(procs[0].newSessionCalls[1].mcpServers.map((s: any) => s.name)).toEqual([
-        "oc",
-        "github",
-        "linear",
-      ])
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(procs[0].promptCalls).toHaveLength(2)
+      expect(procs[0].promptCalls[1].sid).toBe(procs[0].promptCalls[0].sid)
 
       // Switching to manual mode (empty allowlist) does NOT attach github/linear directly,
       // so both top-level MCP tool prefixes return to the `oc` relay.
@@ -1802,7 +1800,9 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         "subagent",
       ])
 
-      // 5. Turn 2 sees the updated excluded-prefix signature and refreshes the ACP session.
+      // 5. Turn 2 sees the updated excluded-prefix signature but keeps the native
+      // ACP session; figma's error hides its direct tools and the catalog delta
+      // re-advertises figma via Code Mode execute.
       await readAllParts(
         (
           await lm.doStream({
@@ -1819,7 +1819,9 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           } as any)
         ).stream,
       )
-      expect(procs[0].newSessionCalls).toHaveLength(2)
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(procs[0].promptCalls).toHaveLength(2)
+      expect(procs[0].promptCalls[1].sid).toBe(procs[0].promptCalls[0].sid)
 
       // 6. Subsequent 200 clears authRequired and re-excludes figma_* from `oc`.
       figmaStatus = 200
@@ -2042,7 +2044,9 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       expect(append1).not.toContain("- tapd")
       expect(append1).not.toContain("- linear")
 
-      // 3. Removing `gongfeng` completely from agy (not active and not disabled) restores dedup passthrough.
+      // 3. Removing `gongfeng` completely from agy (not active and not disabled) makes
+      // it desired for direct passthrough, but the live Code Mode session keeps its
+      // native trajectory; the catalog delta re-advertises gongfeng via execute.
       agyMcps = agyMcps.filter((s) => s.name !== "gongfeng")
       await readAllParts(
         (
@@ -2060,12 +2064,12 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           } as any)
         ).stream,
       )
-      expect(procs[0].newSessionCalls).toHaveLength(2)
-      expect(procs[0].newSessionCalls[1].mcpServers.map((s: any) => s.name)).toEqual([
-        "oc",
-        "gongfeng",
-        "linear",
-      ])
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(procs[0].promptCalls).toHaveLength(2)
+      expect(procs[0].promptCalls[1].sid).toBe(procs[0].promptCalls[0].sid)
+      // gongfeng was already advertised in the initial Code Mode catalog, so no
+      // delta is needed; the live session stays intact and can still call it via execute.
+      expect(procs[0].promptCalls[1].blocks[0]).toEqual({ type: "text", text: "turn 2" })
 
       // 4. Manual mode still lets users explicitly opt in to a server that is disabled in agy.
       agyMcps = [

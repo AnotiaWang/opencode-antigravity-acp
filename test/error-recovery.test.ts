@@ -299,6 +299,66 @@ describe("contextual toolFallback for finishUnconfirmedNativeTools", () => {
     expect(toolResult.result.message).not.toContain("ACP did not report a final status")
   })
 
+  test("disposeForReload lets an active turn finish naturally within the grace window", async () => {
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "finish me" }] }],
+      headers: { "x-opencode-session-id": "ses-grace-finish" },
+    } as any)
+    const readerPromise = readAllParts(res.stream)
+    await waitUntil(() => handles[0]?.promptCalls.length === 1)
+    const h = handles[0]
+
+    const shutdown = bridge.disposeForReload(500)
+    // New turns on the old bridge instance are rejected while draining.
+    const rejected = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "new turn" }] }],
+      headers: { "x-opencode-session-id": "ses-grace-finish" },
+    } as any)
+    const rejectedText = collectText(await readAllParts(rejected.stream))
+    expect(rejectedText).toContain("plugin was disabled or reloaded")
+
+    await new Promise((r) => setTimeout(r, 30))
+    h.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+    const parts = await readerPromise
+    await shutdown
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("end_turn")
+    expect(parts.some((p) => p.type === "error")).toBe(false)
+    expect(h.proc.disposed).toBe(true)
+    expect(h.cancelCalls).toEqual([])
+  })
+
+  test("disposeForReload force-cancels an unfinished turn after the grace window expires", async () => {
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hang" }] }],
+      headers: { "x-opencode-session-id": "ses-grace-timeout" },
+    } as any)
+    const readerPromise = readAllParts(res.stream)
+    await waitUntil(() => handles[0]?.promptCalls.length === 1)
+    const h = handles[0]
+
+    const shutdown = bridge.disposeForReload(60)
+    const parts = await readerPromise
+    await shutdown
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("plugin_unloaded")
+    expect(h.proc.disposed).toBe(true)
+  })
+
   test("API/quota halt in streaming agent_message_chunk reports upstream API/quota interruption", async () => {
     const { ctx } = makeMockCtx()
     const { handles, createProc } = createFakeProcFactory({ autoSettleOnCancel: true })
