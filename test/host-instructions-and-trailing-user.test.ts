@@ -496,7 +496,7 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
     }
   })
 
-  test("resumeSession forwards latest live api/* snapshot instead of stale initial_values", async () => {
+  test("resumeSession omits systemPromptAppend because agy already persists the original append", async () => {
     const { ctx, storage } = makeMockCtx({
       liveEntries: () => [
         { key: "openchamber.lead", value: LEAD_VALUE },
@@ -541,10 +541,101 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
       )
 
       expect(procs[0].resumeSessionCalls).toHaveLength(1)
-      const resumedAppend = String(procs[0].resumeSessionCalls[0].systemPromptAppend ?? "")
-      expect(resumedAppend).toContain(LEAD_BRIEF_V2)
-      expect(resumedAppend).toContain(CHECKOUT_V2)
-      expect(resumedAppend).not.toContain(LEAD_BRIEF_V1)
+      expect(procs[0].resumeSessionCalls[0].systemPromptAppend).toBeUndefined()
+      expect(procs[0].newSessionCalls).toHaveLength(0)
+      // Fresh bridge has no prior delivered state, so live values become the
+      // baseline without re-injecting a full catalog/api delta into the prompt.
+      expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Resume work" }])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("parked session resume sends catalog/api drift as prompt deltas without resending systemPromptAppend", async () => {
+    let liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true })
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      const sid = "ses-resume-delta-after-park"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(String(procs[0].newSessionCalls[0].systemPromptAppend ?? "")).toContain(LEAD_BRIEF_V1)
+
+      expect(await bridge.parkSessionProc(sid)).toBe(true)
+
+      // Drift while parked: lead-brief updates and a new catalog namespace arrives.
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      ]
+      bridge.markApiInstructionsDirty(sid)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: `${SAMPLE_CODEMODE_CATALOG}\n- figma (1 tool, 1 shown)\n  - tools.figma.get_file(): Promise<unknown>`,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+
+      const resumedProc = procs[1]
+      expect(resumedProc.resumeSessionCalls).toHaveLength(1)
+      expect(resumedProc.resumeSessionCalls[0].sessionId).toBe("acp-sess-1")
+      expect(resumedProc.resumeSessionCalls[0].systemPromptAppend).toBeUndefined()
+      const blocks = resumedProc.promptCalls[0].blocks
+      expect(blocks.at(-1)).toEqual({ type: "text", text: "Turn 2" })
+      const prelude = blocks.slice(0, -1).map((b: any) => b.text).join("\n")
+      expect(prelude).toContain("figma")
+      expect(prelude).toContain(
+        'The context under "openchamber.lead-brief" changed and supersedes the previous value:',
+      )
+      expect(prelude).toContain(LEAD_BRIEF_V2)
+      expect(prelude).not.toContain(LEAD_BRIEF_V1)
     } finally {
       await bridge.disposeAll()
     }
@@ -1080,13 +1171,16 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
     })
     const userMsg = { id: "u1", role: "user", content: [{ type: "text", text: "可以" }] }
 
-    // Code Mode ON: strips core/mcp-guidance, core/instructions, core/date, etc.; keeps core/codemode & api/*
+    // Code Mode ON: keeps only notices whose sources are ALL allowlisted
+    // (core/codemode & api/*); mixed notices are dropped so catalog/api updates
+    // flow through the bridge's single delta path.
     const codeModeMsgs: any[] = [
       mkNotice("mcp", ["core/mcp-guidance"]),
       mkNotice("multi-core", ["core/mcp-guidance", "core/instructions", "core/date"]),
       mkNotice("codemode", ["core/codemode"]),
       mkNotice("api", ["api/openchamber.memory"]),
-      mkNotice("mixed", ["core/date", "api/openchamber.checkout"]),
+      mkNotice("mixed-api", ["core/date", "api/openchamber.checkout"]),
+      mkNotice("mixed-codemode", ["core/codemode", "core/mcp-guidance", "core/skill-guidance"]),
       mkNotice("unknown-empty", []),
       mkNotice("unknown-missing"),
       userMsg,
@@ -1095,7 +1189,6 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
     expect(codeModeMsgs.map((m) => m.id)).toEqual([
       "codemode",
       "api",
-      "mixed",
       "unknown-empty",
       "unknown-missing",
       "u1",

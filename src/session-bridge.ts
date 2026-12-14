@@ -4470,9 +4470,10 @@ export class SessionBridgeManager {
                 sessionId: storedId,
                 cwd: s.cwd,
                 mcpServers: launch.mcpServers,
-                ...(launch.systemPromptAppend
-                  ? { systemPromptAppend: launch.systemPromptAppend }
-                  : {}),
+                // Never resend systemPromptAppend on resume: agy persists the
+                // original append in its native conversation, so sending the
+                // full catalog + api/* block again adds a duplicate copy.
+                // Any drift is delivered through the normal prompt deltas.
                 ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
                 ...(launch.forceAllToolsEager ? { forceAllToolsEager: true } : {}),
               })
@@ -4664,6 +4665,11 @@ export class SessionBridgeManager {
         if (this.disposed) throw new PluginDisposedError()
         throwIfStale()
         const prevAcpSid = s.acpSessionId
+        const resumedExisting = !freshSession && !forked
+        const previousDeliveredCatalog = s.deliveredCodeModeCatalog
+        const previousDeliveredApi = s.deliveredApiInstructions
+        const previousDeliveredApiFromLiveList = s.deliveredApiFromLiveList
+        const previousDeliveredApiVersion = s.deliveredApiInstructionsVersion
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
         s.lostAcpSessionId = undefined
@@ -4678,13 +4684,32 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId =
           freshSession || forked || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         s.acpToolsSignature = appliedSignature
-        s.deliveredCodeModeCatalog = launch.effectiveCodeModeCatalog
         s.acpAttachedServerNames = [...launch.attachedServerNames]
-        s.deliveredApiInstructions = launch.appliedApiInstructions
-          ? new Map(launch.appliedApiInstructions)
-          : undefined
-        s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
-        s.deliveredApiInstructionsVersion = launch.observedApiVersion
+        // On resume, agy already owns the persisted systemPrompt.append from
+        // session/new. Preserve the last delivered snapshot when known so the
+        // normal delta path can send any drift; after a plugin reload with no
+        // in-memory state, baseline against current live values instead of
+        // re-injecting the full append.
+        if (resumedExisting && prevAcpSid !== undefined) {
+          s.deliveredCodeModeCatalog = previousDeliveredCatalog
+          s.deliveredApiInstructions = previousDeliveredApi
+          s.deliveredApiFromLiveList = previousDeliveredApiFromLiveList
+          s.deliveredApiInstructionsVersion = previousDeliveredApiVersion
+          if (
+            apiInstructionsSignature(previousDeliveredApi) !==
+              apiInstructionsSignature(launch.appliedApiInstructions) &&
+            s.apiInstructionsVersion <= previousDeliveredApiVersion
+          ) {
+            s.apiInstructionsVersion = previousDeliveredApiVersion + 1
+          }
+        } else {
+          s.deliveredCodeModeCatalog = launch.effectiveCodeModeCatalog
+          s.deliveredApiInstructions = launch.appliedApiInstructions
+            ? new Map(launch.appliedApiInstructions)
+            : undefined
+          s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
+          s.deliveredApiInstructionsVersion = launch.observedApiVersion
+        }
         s.acpSessionHasDispatchedPrompt = !freshSession
         s.lastModelId = undefined
         s.lastModeApplied = modeApplied ? mode : undefined

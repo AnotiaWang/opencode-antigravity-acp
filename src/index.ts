@@ -67,8 +67,10 @@ function isAllowedThinAcpInstructionSource(source: unknown, codeModeEnabled: boo
 
 /**
  * Strips OpenCode mid-session `notice: "instructions"` messages (serialized as
- * `<system-update>` user blocks) whose `instructionSources` are all outside the
- * Thin ACP allowlist (`core/codemode` and `api/*` in Code Mode; none in Pure ACP).
+ * `<system-update>` user blocks) unless every `instructionSources` entry is in
+ * the Thin ACP allowlist (`core/codemode` and `api/*` in Code Mode; none in
+ * Pure ACP). Mixed-source notices are dropped because the bridge already
+ * forwards catalog/`api/*` updates through its single delta path.
  * Preserves the original array if stripping would leave `messages` empty.
  */
 export function stripDisallowedAcpInstructionMessages<
@@ -80,7 +82,7 @@ export function stripDisallowedAcpInstructionMessages<
     if (meta?.notice !== "instructions") return true
     const sources = meta.instructionSources
     if (!Array.isArray(sources) || sources.length === 0) return true
-    return sources.some((source) => isAllowedThinAcpInstructionSource(source, codeModeEnabled))
+    return sources.every((source) => isAllowedThinAcpInstructionSource(source, codeModeEnabled))
   })
   if (filtered.length === messages.length || filtered.length === 0) return
   messages.splice(0, messages.length, ...filtered)

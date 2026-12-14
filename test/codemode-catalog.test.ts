@@ -625,7 +625,7 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
     }
   })
 
-  test("pre-warmed session refreshes on same proc when Code Mode catalog arrives, and resumeSession forwards systemPromptAppend", async () => {
+  test("pre-warmed session refreshes on same proc when Code Mode catalog arrives, and resumeSession omits systemPromptAppend", async () => {
     const { ctx, store } = makeMockCtx()
     const procs: any[] = []
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-codemode-test", undefined, {
@@ -670,7 +670,8 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
       expect(procs[0].newSessionCalls).toHaveLength(2)
       expect(procs[0].newSessionCalls[1].systemPromptAppend).toContain("- figma (50 tools, 2 shown)")
 
-      // 2. Stored sessionId -> resumeSession receives systemPromptAppend
+      // 2. Stored sessionId -> resumeSession must NOT resend the persisted
+      // systemPrompt.append (agy already owns the original copy).
       const sidResume = "ses-resume-append"
       store.set(`antigravity-acp:session:${sidResume}`, "acp-persisted-42")
       bridge.updateContextSnapshot(sidResume, {
@@ -690,8 +691,7 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
       const resumeProc = procs[1]
       expect(resumeProc.resumeSessionCalls).toHaveLength(1)
       expect(resumeProc.resumeSessionCalls[0].sessionId).toBe("acp-persisted-42")
-      expect(resumeProc.resumeSessionCalls[0].systemPromptAppend).toContain(CODEMODE_BRIDGE_HEADER)
-      expect(resumeProc.resumeSessionCalls[0].systemPromptAppend).toContain("- opencode (6 tools)")
+      expect(resumeProc.resumeSessionCalls[0].systemPromptAppend).toBeUndefined()
     } finally {
       await bridge.disposeAll()
     }
