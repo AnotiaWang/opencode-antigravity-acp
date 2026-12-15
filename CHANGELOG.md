@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.6.3 - 2026-12-15
+
+### 更新内容
+
+- **压缩与重载后双基线增量同步**：改用「不可变初始基线 `S0` + 当前活跃态 `D_cur`」的纯 SHA-256 指纹模型持久化 Code Mode 目录与宿主 `api/*` 指令状态（不落盘任何提示词明文）。原生 `/compact` 或 `agy` 内部自动压缩（`step_type = 23`）后仅将 `D_cur` 回退至 `S0`，下一回合只补发相对 `S0` 的真实变更与失效移除通知，既不再遗失压缩前的动态更新，也避免重复注入 `agy` 系统提示中已保留的未变上下文。
+- **插件重载与冷热身零误判**：热身或空闲压缩先于 `context` hook 恢复会话时，不再因缺少快照误判漂移或重复注入完整目录；兼容无 `S0` 记录的存量旧会话（仅在发生压缩后执行一次兜底刷新），且 `entry.list` 瞬时失败时保持脏标记待下轮重试，不再回退为同 epoch 旧快照。
+- **兼容外部插件提供的压缩摘要**：当其它插件（如 OpenChamber）已在 `compaction` hook 中设置 `input.result` 时，插件不再提前返回跳过原生 `/compact` 副作用，而是保留对方摘要并同步执行原生压缩（回合中延迟压缩按实际采纳的外部摘要指纹匹配）。
+- **指令 Epoch 自愈**：在 `session.compaction.ended` 或 `input.system` 的 `api/*` 集合变化时自动触发实时校验，弥补漏接 `session.instructions.updated` 事件的场景。
+
+### What's Changed
+
+- **Dual-baseline incremental sync across compaction and reloads:** Track Code Mode catalog and host `api/*` instruction state using an immutable initial `S0` baseline plus active `D_cur` state persisted strictly as SHA-256 fingerprints (zero plaintext stored). After native `/compact` or `agy` internal auto-compaction (`step_type = 23`), only `D_cur` reverts to `S0`, so the next turn delivers only `diff(S0, Live)` updates and removal notices without duplicating unchanged context already retained in `agy`'s system prompt.
+- **No false drift on plugin reload or cold warm-up:** Resuming a session via `warmSession` or idle compaction before the `context` hook runs no longer treats an empty snapshot as catalog/instruction drift or re-injects duplicate baselines. Legacy sessions without an `S0` record fall back to a one-time refresh only after compaction, and transient `entry.list` errors retry on the next turn instead of regressing mid-epoch updates to stale snapshots.
+- **Preserve external compaction summaries while running native `/compact`:** When another plugin already populates `input.result` in the `compaction` hook, the bridge still executes native `/compact` side effects (and matches mid-turn deferred compaction against the adopted external summary) without overwriting the other plugin's summary.
+- **Instruction epoch self-healing:** Re-check live `api/*` instructions on `session.compaction.ended` and when `input.system` `api/*` snapshots change on dispatched sessions, recovering cleanly even if a `session.instructions.updated` event was missed.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.6.2...v0.6.3
+
+---
+
 ## v0.6.2 - 2026-12-14
 
 ### 更新内容
