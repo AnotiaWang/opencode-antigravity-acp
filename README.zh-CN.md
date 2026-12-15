@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.30-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.31-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -75,7 +75,7 @@ opencode service restart
 
 ### 额度展示（`/agy-usage`）
 
-通过 `agy usage --json`（需 `agy` 1.5.22+）以 **0 轮次、0 token** 消耗查询实时订阅额度；旧版 CLI 自动回退至 `agy -p "/usage" --output-format json --print-timeout 15s`。并发请求自动合并，结果缓存 90 秒，无后台轮询。
+以 **0 轮次、0 token** 消耗查询实时用量与订阅额度：在 `agy >= 1.5.31` 上，当前会话存在空闲的活跃 ACP 连接时，`/agy-usage` 会直接调用 ACP 原生 `/usage` 命令（同步返回实时会话上下文占用、累计 token 与刷新后配额，无需额外冷启动子进程）；会话忙碌、尚未启动或 Desktop 弹窗拉取结构化数据时自动走 `agy usage --json`（需 `agy` 1.5.22+，更旧版回退 `agy -p "/usage" --output-format json --print-timeout 15s`）。并发请求自动合并，结果缓存 90 秒（`/agy-reset` 与 `/agy-reload` 时自动清空缓存），无后台轮询。
 
 - 在 OpenCode Desktop、TUI 或 OpenChamber 中运行 `/agy-usage`（或 `/agy-usage refresh`）。
 - 在 Desktop 打开 **`ACP`** 弹窗，按需懒加载 5 小时与每周剩余额度条、重置倒计时、低额度高亮（`<= 20%` 警告、`<= 10%` 严重）及订阅等级（来自 ACP 元数据）。
@@ -86,12 +86,12 @@ opencode service restart
 
 - **分叉：** `agy 1.5.28+` 支持从较早的已完成回合分叉。插件核对仍在线的父会话和子会话复制的回合检查点后，才会发送对应的 ACP 消息 ID。无法验证边界时，仅用已复制的纯文本衔接，不会把父会话后续回合带入子会话。
 - **提问：** OpenCode 提供会话表单且启用了 `question` 工具时，`ask_question` 通过原生表单接收单选、多选和自填答案。旧版宿主或创建表单失败时回退到 `question` 工具；关闭表单即取消提问。
-- **思考档位：** 未指定档位时，当前模型沿用 `agy` 上报的默认档位，该设置仅对当前模型生效。
+- **思考档位：** 未显式指定档位时，`agy 1.5.31+` 下发基础模型家族 ID，由 `agy` 按各模型家族的服务端默认推理强度及已保存偏好决定档位（旧版 `agy` 回退到发现时的默认档位）；显式指定档位时始终按所选档位覆盖。
 
 ### Desktop GUI、原生工具卡与安全机制
 
 - **`ACP` 状态胶囊与弹窗：** 选中模型时预热 `agy acp`（`Standby` → `Starting...` → `Connected`），通过 OpenCode v2 的 `gui-experimental` API 提供审批模式、ACP/Code Mode、MCP 开关、按需额度条与模型重载，不影响其他 provider。
-- **动态模型、多模态输入与思考档位发现：** 从 `agy acp` 动态拉取可用模型与每模型推理档位（支持 `low`、`medium`、`high`、`xhigh`），缓存 6 小时，可通过 `/agy-reload` 强制刷新。全版本原生透传图片附件，并在 `agy >= 1.5.27` 上支持内联音频（`audio/*`）与嵌入视频（`video/*`）/ PDF（`application/pdf`）多模态输入（旧版 `agy` 自动文本降级，畸形/超限媒体返回 `-32602` 且不触发无效重试）。
+- **动态模型、多模态输入与思考档位发现：** 从 `agy acp` 动态拉取可用模型与每模型推理档位（支持 `low`、`medium`、`high`、`xhigh`），缓存 6 小时，可通过 `/agy-reload` 强制刷新。全版本原生透传图片附件，并在 `agy >= 1.5.27` 上支持内联音频（`audio/*`）与嵌入视频（`video/*`）/ PDF（`application/pdf`）多模态输入（旧版 `agy` 自动文本降级，对 `-32602`、`INVALID_ARGUMENT`、空/零时长视频及不支持/超限媒体报错直接阻断无效重试）。
 - **原生工具卡与交互桥接：** 将常见 `agy` 工具（`run_command`、`read_file`、`write_to_file`、`edit_file`、`grep_search`、`find_by_name`、`list_dir`、`read_url_content`、`search_web` 等）映射为 OpenCode 原生工具卡（`bash`、`read`、`write`、`edit`、`grep`、`glob`、`list`、`webfetch`；可设 `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` 关闭），并将 `ask_question` 与审批弹窗桥接到 OpenCode 原生 UI。
 - **多段编辑（`agy` 1.5.22+）：** 单张编辑卡保留 `edit_file` 的全部替换片段与最终 diff；OpenChamber 和 OpenCode Desktop 审批框展示每段拟议改动，沿用现有 `antigravity.edit` 权限规则。注：OpenCode TUI 审批框目前不渲染带命名空间操作的 diff。
 - **子会话委派与原生进度追踪：** 在 `+ Code Mode` 下优先引导通用子任务使用 OpenCode 原生 `subagent`（`mcp_oc_subagent`），以获得宿主完整子会话实时 UI 与取消能力；保留 `agy` 原生 `invoke_subagent` 用于 Antigravity 专属能力（`research`、`image-generator`、`workspace: "branch"`、`send_message`）。调用 `invoke_subagent` 时，工具卡完成后即确认派发，插件会增量监听 `agy` 的 `transcript.jsonl` 日志，将子 Agent 步骤序号、工具名与完成状态流式推送到思考区；日志不可用时仍不影响父会话正常返回结果。
@@ -111,7 +111,7 @@ opencode service restart
 | `/agy-mode [turbo\|auto\|accept-edits\|ask\|plan]` | Desktop, TUI, OpenChamber | 查看或切换 ACP 审批模式。 |
 | `/agy-codemode [on\|off]` | Desktop, TUI, OpenChamber | 查看或切换 `+ Code Mode` / `Pure ACP`。 |
 | `/agy-mcp [list \| mode <off\|manual\|dedup\|all> \| off \| manual \| dedup \| all \| on <name> \| off <name> \| toggle <name> \| clear]` | Desktop, TUI, OpenChamber | 查看或配置 MCP 直连透传与去重模式。 |
-| `/agy-usage [refresh\|force]` | Desktop, TUI, OpenChamber | 展示 5 小时与每周额度进度条及重置时间（0 token）；加 `refresh`/`force` 跳过 90 秒缓存。 |
+| `/agy-usage [refresh\|force]` | Desktop, TUI, OpenChamber | `agy 1.5.31+` 空闲会话直调 ACP `/usage` 展示会话上下文、累计 token 与刷新配额，其余场景展示 5 小时与每周额度（0 token）；加 `refresh`/`force` 跳过 90 秒缓存。 |
 | `/agy-reload` | Desktop | 强制重新发现实时模型与思考档位并重载 provider。 |
 | `/agy-reset` | Desktop | 销毁并重置当前对话对应的活跃 Antigravity ACP 会话。 |
 

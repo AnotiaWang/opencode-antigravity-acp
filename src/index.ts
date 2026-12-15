@@ -686,7 +686,7 @@ export default Plugin.define({
           editor.add({
             name: "agy-usage",
             description:
-              "Show Antigravity subscription quota (5h & weekly limits); pass 'refresh' or 'force' to bypass cache",
+              "Show live Antigravity session usage and account quota; pass 'refresh' or 'force' to bypass cache",
             execute: (input) =>
               Effect.gen(function* () {
                 const args = parseCommandArgs("agy-usage", input.prompt?.text)
@@ -697,6 +697,14 @@ export default Plugin.define({
                   return
                 }
                 const force = arg0 === "refresh" || arg0 === "force"
+                if (force) quotaService.clearCache()
+                const nativeUsage = yield* Effect.promise(() =>
+                  bridge.queryNativeUsage(String(input.sessionID)).catch(() => null),
+                )
+                if (nativeUsage) {
+                  yield* postNotice(input.sessionID, nativeUsage.markdown, nativeUsage.summary)
+                  return
+                }
                 const result = yield* Effect.promise(() =>
                   quotaService
                     .getSnapshot({ force })
@@ -726,6 +734,7 @@ export default Plugin.define({
               "Reset the current Antigravity ACP session (reconnects cleanly on next turn)",
             execute: (input) =>
               Effect.gen(function* () {
+                quotaService.clearCache()
                 const result = yield* Effect.promise(() =>
                   bridge
                     .resetSession(input.sessionID)
@@ -751,6 +760,7 @@ export default Plugin.define({
               "Refresh the Antigravity ACP model catalog from agy and reload provider models",
             execute: (input) =>
               Effect.gen(function* () {
+                quotaService.clearCache()
                 const result = yield* Effect.promise(() =>
                   bridge
                     .refreshModels({ force: true })
@@ -814,6 +824,7 @@ export default Plugin.define({
         },
         resetSession: (input) => {
           const { sessionID } = input as { sessionID: string }
+          quotaService.clearCache()
           return Effect.promise(() => bridge.resetSession(sessionID))
         },
         warmSession: (input) => {
@@ -822,6 +833,7 @@ export default Plugin.define({
         },
         reloadModels: () =>
           Effect.gen(function* () {
+            quotaService.clearCache()
             const { models } = yield* Effect.promise(() => bridge.refreshModels({ force: true }))
             yield* ctx.provider.reload()
             return { modelCount: models.length }

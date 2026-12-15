@@ -242,16 +242,95 @@ function parseJsonObjectFromStdout(stdout: string): Record<string, unknown> {
   }
 }
 
+function extractSafeHttpsUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== "https:" || !parsed.hostname || parsed.username || parsed.password) {
+      return null
+    }
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+function extractEligibilityInfo(payload: Record<string, unknown>): string {
+  const cmdData = (payload.command as { readonly data?: unknown } | undefined)?.data
+  const data =
+    cmdData && typeof cmdData === "object" && !Array.isArray(cmdData)
+      ? (cmdData as Record<string, unknown>)
+      : undefined
+  const eligibilityObj =
+    data?.eligibility && typeof data.eligibility === "object" && !Array.isArray(data.eligibility)
+      ? (data.eligibility as Record<string, unknown>)
+      : undefined
+
+  const msgCandidates = [
+    data?.eligibilityMessage,
+    data?.eligibility_message,
+    eligibilityObj?.message,
+    eligibilityObj?.reason,
+    data?.ineligibleReason,
+    data?.ineligible_reason,
+    data?.error,
+    data?.message,
+  ]
+  let message = ""
+  for (const c of msgCandidates) {
+    if (typeof c === "string" && c.trim().length > 0) {
+      message = c.trim()
+      break
+    }
+  }
+
+  const urlCandidates = [
+    data?.appealUrl,
+    data?.appeal_url,
+    data?.verificationUrl,
+    data?.verification_url,
+    eligibilityObj?.appealUrl,
+    eligibilityObj?.appeal_url,
+    eligibilityObj?.verificationUrl,
+    eligibilityObj?.verification_url,
+    eligibilityObj?.url,
+    data?.upgradeUri,
+    data?.upgrade_uri,
+  ]
+  let link: string | null = null
+  for (const c of urlCandidates) {
+    const safe = extractSafeHttpsUrl(c)
+    if (safe) {
+      link = safe
+      break
+    }
+  }
+
+  if (message && link && !message.includes(link)) return `${message} (${link})`
+  return message || link || ""
+}
+
 function extractPayloadErrorText(payload: Record<string, unknown>): string {
+  const eligibility = extractEligibilityInfo(payload)
   const candidates = [
     payload.error,
     (payload.error as { readonly message?: unknown } | undefined)?.message,
     payload.message,
-    payload.response,
     (payload.command as { readonly error?: unknown } | undefined)?.error,
+    eligibility,
+    payload.response,
   ]
   for (const c of candidates) {
-    if (typeof c === "string" && c.trim().length > 0) return c.trim()
+    if (typeof c === "string" && c.trim().length > 0) {
+      const trimmed = c.trim()
+      if (eligibility && !trimmed.includes(eligibility) && trimmed !== eligibility) {
+        const linkOnly = extractSafeHttpsUrl(eligibility)
+        if (linkOnly) return `${trimmed} (${linkOnly})`
+      }
+      return trimmed
+    }
   }
   return ""
 }
@@ -308,7 +387,18 @@ export function parseAgyUsageOutput(
   const command = payload.command as Record<string, unknown> | undefined
   const data = command?.data as Record<string, unknown> | undefined
   const rawGroups = data?.groups
+  const eligibilityInfo = extractEligibilityInfo(payload)
   if (!Array.isArray(rawGroups)) {
+    const detail = eligibilityInfo || extractPayloadErrorText(payload)
+    if (detail) {
+      if (isAuthErrorText(detail)) {
+        throw new AgyQuotaError(
+          "auth_required",
+          'Antigravity authentication required. Run "agy" in your terminal to sign in, then retry.',
+        )
+      }
+      throw new AgyQuotaError("command_failed", detail)
+    }
     throw new AgyQuotaError(
       "invalid_payload",
       'Antigravity /usage JSON did not contain "command.data.groups".',
@@ -380,6 +470,14 @@ export function parseAgyUsageOutput(
       name: groupName,
       description: groupDesc,
       buckets,
+    })
+  }
+
+  if (groups.length === 0 && eligibilityInfo) {
+    groups.push({
+      name: "Account Eligibility",
+      description: eligibilityInfo,
+      buckets: [],
     })
   }
 

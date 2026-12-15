@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.30-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.5.31-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -75,7 +75,7 @@ Sending a steered follow-up while Antigravity is busy waits for any in-flight na
 
 ### Quota Display (`/agy-usage`)
 
-Inspect live subscription limits at **0 turns and 0 tokens** via `agy usage --json` (agy 1.5.22+). Older versions fall back to `agy -p "/usage" --output-format json --print-timeout 15s`. Concurrent checks share one request, results are cached for 90s, and there is no background polling.
+Inspect live subscription limits at **0 turns and 0 tokens**: on `agy >= 1.5.31`, `/agy-usage` calls ACP's built-in `/usage` command directly when the thread has an idle live ACP session (showing live session context, cumulative tokens, and refreshed quota without spawning another CLI process), and falls back to `agy usage --json` (agy 1.5.22+; older versions fall back to `agy -p "/usage" --output-format json --print-timeout 15s`) when busy, idle-unstarted, or used by the Desktop popover. Concurrent checks share one request, results are cached for 90s (cleared on `/agy-reset` and `/agy-reload`), and there is no background polling.
 
 - Run `/agy-usage` (or `/agy-usage refresh`) in OpenCode Desktop, TUI, or OpenChamber.
 - Open the Desktop **`ACP`** popover for lazy-loaded 5h & weekly remaining bars, reset countdowns, low-quota highlights (`<= 20%` warning, `<= 10%` critical), and your plan tier (from ACP metadata).
@@ -86,12 +86,12 @@ Inspect live subscription limits at **0 turns and 0 tokens** via `agy usage --js
 
 - **Fork:** `agy 1.5.28+` can branch after an earlier completed turn. The plugin checks the live parent and the copied turn's checkpoint before sending its ACP message ID. If the boundary cannot be verified, only the copied text is handed off. A historical fork never retries as a full copy of the parent.
 - **Questions:** When OpenCode exposes session forms and the `question` tool is enabled, `ask_question` uses structured replies for single choice, multiple choice and typed text. Older hosts and failed form creation fall back to the `question` tool. Dismissing a form cancels the request.
-- **Thinking effort:** Without an explicit variant, the current model follows the default reported by `agy`. This setting is specific to that model.
+- **Thinking effort:** Without an explicit variant, `agy 1.5.31+` receives the base model family ID so `agy` honors each family's server-configured default reasoning effort and saved per-family choice (older `agy` falls back to the discovered default). Selecting an explicit variant always overrides it.
 
 ### Desktop GUI, Native Tools & Safety
 
 - **`ACP` pill & popover:** Pre-warms `agy acp` on model selection (`Standby` → `Starting...` → `Connected`), exposing approval/ACP/MCP controls, lazy quota bars, and model reload via OpenCode v2's `gui-experimental` API without affecting other providers.
-- **Dynamic models, multimodal input & thinking variants:** Discovers live models and per-model reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) from `agy acp` (6h cache; `/agy-reload` forces refresh). Forwards image attachments natively on all versions plus inline audio (`audio/*`) and embedded video (`video/*`) / PDF (`application/pdf`) attachments on `agy >= 1.5.27` (with graceful text fallback on older `agy` and non-retryable `-32602` handling for malformed/oversized media).
+- **Dynamic models, multimodal input & thinking variants:** Discovers live models and per-model reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) from `agy acp` (6h cache; `/agy-reload` forces refresh). Forwards image attachments natively on all versions plus inline audio (`audio/*`) and embedded video (`video/*`) / PDF (`application/pdf`) attachments on `agy >= 1.5.27` (with graceful text fallback on older `agy` and non-retryable handling for `-32602`, `INVALID_ARGUMENT`, empty/zero-duration video, or unsupported/oversized media errors).
 - **Native tool cards & prompts:** Maps known `agy` tools (`run_command`, `read_file`, `write_to_file`, `edit_file`, `grep_search`, `find_by_name`, `list_dir`, `read_url_content`, `search_web`, etc.) to native OpenCode cards (`bash`, `read`, `write`, `edit`, `grep`, `glob`, `list`, `webfetch`; disable with `ANTIGRAVITY_ACP_NATIVE_TOOLS=off`). Bridges `ask_question` and approvals to OpenCode's native UI.
 - **Multi-edit (agy 1.5.22+):** One edit card retains every replacement and the final patch. OpenChamber and Desktop approvals include all proposed changes under the existing `antigravity.edit` permission. OpenCode TUI's permission prompt does not render diffs for namespaced actions.
 - **Subagent delegation & native progress:** In `+ Code Mode`, the plugin steers general delegation toward OpenCode's native `subagent` (`mcp_oc_subagent`) for full live child-session UI and cancellation, reserving `agy`'s native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: "branch"`, `send_message`). When `invoke_subagent` is used (in Pure ACP or for native capabilities), a completed card acknowledges dispatch and the plugin incrementally watches `agy`'s documented `transcript.jsonl` to stream child step numbers, tool names, and completion into the reasoning view; if transcripts are unavailable, the parent still returns its answer normally.
@@ -111,7 +111,7 @@ Inspect live subscription limits at **0 turns and 0 tokens** via `agy usage --js
 | `/agy-mode [turbo\|auto\|accept-edits\|ask\|plan]` | Desktop, TUI, OpenChamber | Show or switch the ACP approval mode. |
 | `/agy-codemode [on\|off]` | Desktop, TUI, OpenChamber | Show or toggle `+ Code Mode` vs `Pure ACP`. |
 | `/agy-mcp [list \| mode <off\|manual\|dedup\|all> \| off \| manual \| dedup \| all \| on <name> \| off <name> \| toggle <name> \| clear]` | Desktop, TUI, OpenChamber | Inspect or configure direct MCP passthrough and deduplication. |
-| `/agy-usage [refresh\|force]` | Desktop, TUI, OpenChamber | Display 5h & weekly quota bars and reset times (0 tokens); `refresh`/`force` bypasses the 90s cache. |
+| `/agy-usage [refresh\|force]` | Desktop, TUI, OpenChamber | Show live session usage + refreshed quota via ACP `/usage` (`agy 1.5.31+` on idle live sessions) or 5h & weekly quota bars (0 tokens); `refresh`/`force` bypasses the 90s cache. |
 | `/agy-reload` | Desktop | Force live model & reasoning-effort discovery and reload providers. |
 | `/agy-reset` | Desktop | Dispose and reset the active Antigravity ACP session for the current thread. |
 

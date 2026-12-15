@@ -415,26 +415,37 @@ export function buildModelCatalog(sessionResult: any): readonly AcpDiscoveredMod
   return catalog
 }
 
+export interface ResolvedAcpModelTarget {
+  readonly acpModelId: string
+  readonly baseModelId: string
+  readonly thoughtLevel?: string
+  /** True when the caller explicitly selected a reasoning-effort variant. */
+  readonly explicitVariant: boolean
+}
+
 export function resolveAcpModelTarget(
   models: readonly AcpDiscoveredModel[],
   baseModelId: string,
   variant?: string,
-): { acpModelId: string; baseModelId: string; thoughtLevel?: string } {
+): ResolvedAcpModelTarget {
+  const normalizedVariant = variant?.trim() || undefined
   const found = models.find((m) => m.id === baseModelId)
   if (!found) {
     return {
       baseModelId,
-      acpModelId: variant ? `${baseModelId}-${variant}` : baseModelId,
-      thoughtLevel: variant || undefined,
+      acpModelId: normalizedVariant ? `${baseModelId}-${normalizedVariant}` : baseModelId,
+      thoughtLevel: normalizedVariant,
+      explicitVariant: Boolean(normalizedVariant),
     }
   }
-  if (variant) {
-    const matched = found.variants.find((v) => v.id === variant)
+  if (normalizedVariant) {
+    const matched = found.variants.find((v) => v.id === normalizedVariant)
     if (matched) {
       return {
         baseModelId: found.id,
         acpModelId: matched.acpModelId,
         thoughtLevel: matched.thoughtLevel,
+        explicitVariant: true,
       }
     }
   }
@@ -442,6 +453,7 @@ export function resolveAcpModelTarget(
     baseModelId: found.id,
     acpModelId: found.defaultAcpModelId,
     thoughtLevel: found.variants.find((v) => v.acpModelId === found.defaultAcpModelId)?.thoughtLevel,
+    explicitVariant: false,
   }
 }
 
@@ -798,6 +810,8 @@ export const MIN_AGY_NATIVE_COMPACT_VERSION = "1.3.5"
 export const MIN_AGY_SINGLE_PROCESS_HTTP_MCP_VERSION = "1.5.26"
 export const MIN_AGY_MULTIMODAL_MEDIA_VERSION = "1.5.27"
 export const MIN_AGY_FORK_POINT_VERSION = "1.5.28"
+export const MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION = "1.5.31"
+export const MIN_AGY_NATIVE_USAGE_VERSION = "1.5.31"
 
 /**
  * Returns true when `agentCapabilities` advertises `mcpCapabilities.http: true`
@@ -1042,6 +1056,14 @@ export class AcpProcess {
 
   supportsNativeCompactVersion(): boolean {
     return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_NATIVE_COMPACT_VERSION)
+  }
+
+  supportsFamilyDefaultEffort(): boolean {
+    return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION)
+  }
+
+  supportsNativeUsageVersion(): boolean {
+    return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_NATIVE_USAGE_VERSION)
   }
 
   supportsHttpMcp(): boolean {

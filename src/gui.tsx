@@ -1262,6 +1262,7 @@ export default Plugin.define({
         const sid = sessionID()
         const dir = directory()
         setActionError(null)
+        setUsageError(null)
         setReloading(true)
         await runAction(
           async (isCurrentVisit) => {
@@ -1782,6 +1783,7 @@ export default Plugin.define({
               { sessionID: target.sessionID },
               buildOpts(target.directory),
             )
+            setUsageError(null)
             updateSessionState(target.sessionID, next, gen, target.directory)
             ctx.toast.show({ title: "Antigravity ACP session reset", variant: "success" })
           } catch (err) {
@@ -1808,6 +1810,7 @@ export default Plugin.define({
           const target = currentSessionTarget()
           try {
             const res = await getRpc().reloadModels({}, buildOpts(target?.directory))
+            setUsageError(null)
             if (target) void fetchState(target.sessionID, target.directory, true)
             ctx.toast.show({
               title: "Antigravity models refreshed",

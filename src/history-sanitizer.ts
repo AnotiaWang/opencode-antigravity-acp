@@ -1714,10 +1714,13 @@ export function buildLocalCompactionSummary(
   return `${header}\n\n${kept.join("\n\n")}`
 }
 
+const NON_RETRYABLE_MEDIA_ERROR_PATTERN =
+  /\bINVALID_ARGUMENT\b|invalid[- ]media|zero[- ]duration\b|empty\s+(?:video|mp4|mov|media)\b|unsupported\s+(?:media|image|audio|video|file)(?:\s+(?:format|type|mime))?|(?:media|image|audio|video|attachment)\s+(?:too\s+large|exceeds\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:size|limit)|is\s+not\s+supported)|\(code 400\)/i
+
 /**
  * Identifies Antigravity ACP errors that must not be automatically retried by
  * OpenCode's outer retry loop (quota/rate limits, auth/permission denials,
- * missing `agy` binary, or disposed plugin).
+ * invalid/unsupported media payloads, missing `agy` binary, or disposed plugin).
  */
 export function isNonRetryableAcpError(error: unknown): boolean {
   if (!error) return false
@@ -1742,13 +1745,14 @@ export function isNonRetryableAcpError(error: unknown): boolean {
     }
     if (typeof obj.statusCode === "number" || typeof obj.status === "number") {
       const code = Number(obj.statusCode ?? obj.status)
-      if (code === 429 || code === 403 || code === 401) return true
+      if (code === 429 || code === 403 || code === 401 || code === 400) return true
     }
   }
   const combined = parts.join(" ")
   if (!combined) return false
   return (
     API_ERROR_ABORT_PATTERN.test(combined) ||
+    NON_RETRYABLE_MEDIA_ERROR_PATTERN.test(combined) ||
     /\(ACP code -(?:32002|32602)\)/.test(combined) ||
     /AgyNotFoundError|PluginDisposedError|not found.*agy|ENOENT|quota|rate.?limit|usage.?limit|\b429\b|\b403\b|unauthorized|unauthenticated/i.test(
       combined,

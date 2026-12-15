@@ -17,8 +17,10 @@ import {
   AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
+  MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION,
   MIN_AGY_FORK_POINT_VERSION,
   MIN_AGY_NATIVE_COMPACT_VERSION,
+  MIN_AGY_NATIVE_USAGE_VERSION,
   buildModelCatalog,
   discoverAcpModels,
   extractAcpAutoReview,
@@ -521,6 +523,16 @@ interface BridgeSession {
    * `agentInfo.version >= 1.3.5` check).
    */
   nativeCompactSupported?: boolean
+  /**
+   * Whether the active `agy acp` session advertised `/usage` via
+   * `available_commands_update`. `undefined` until received (falls back to
+   * `agentInfo.version >= 1.5.31` check).
+   */
+  nativeUsageSupported?: boolean
+  /** In-flight native `/usage` barrier awaited by foreground turns, compaction, and resets. */
+  nativeUsagePromise?: Promise<void>
+  /** Active text capture buffer while a native `/usage` command is executing on an idle session. */
+  nativeUsageCapture?: string[]
   /** True while a native `/compact` prompt is actively executing on this session. */
   compactingNative?: boolean
   /**
@@ -1159,7 +1171,7 @@ export class SessionBridgeManager {
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private procTurboFlag = new WeakMap<AcpProcess, boolean>()
-  private procAvailableCompactBySession = new WeakMap<AcpProcess, Map<string, boolean>>()
+  private procAvailableCommandsBySession = new WeakMap<AcpProcess, Map<string, ReadonlySet<string>>>()
   private warmSpare?: WarmSpare
   private warmSpareLock?: Promise<void>
   /**
@@ -2038,6 +2050,7 @@ export class SessionBridgeManager {
       s.startLock ||
       s.settlingPrompt ||
       s.compactingPromise ||
+      s.nativeUsagePromise ||
       (s.foregroundCount && s.foregroundCount > 0)
     ) {
       return false
@@ -2110,6 +2123,7 @@ export class SessionBridgeManager {
       s.startLock ||
       s.settlingPrompt ||
       s.compactingPromise ||
+      s.nativeUsagePromise ||
       (s.foregroundCount && s.foregroundCount > 0)
     ) {
       return
@@ -2832,25 +2846,70 @@ export class SessionBridgeManager {
     }
   }
 
+  private supportsProcFamilyDefaultEffort(proc: AcpProcess): boolean {
+    if (typeof (proc as any).supportsFamilyDefaultEffort === "function") {
+      return Boolean((proc as any).supportsFamilyDefaultEffort())
+    }
+    const ver = (proc as any).agentVersion
+    return typeof ver === "string" && isAgyVersionAtLeast(ver, MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION)
+  }
+
+  private resolveAppliedModelId(
+    proc: AcpProcess,
+    target: ReturnType<typeof resolveAcpModelTarget>,
+  ): string {
+    if (
+      !target.explicitVariant &&
+      target.baseModelId !== target.acpModelId &&
+      this.supportsProcFamilyDefaultEffort(proc)
+    ) {
+      return target.baseModelId
+    }
+    return target.acpModelId
+  }
+
   private async applyAcpModelTarget(
     proc: AcpProcess,
     acpSessionId: string,
     target: ReturnType<typeof resolveAcpModelTarget>,
-  ): Promise<void> {
+  ): Promise<string> {
+    const keepSessionError = (error: unknown) => {
+      if (isAcpSessionNotFound(error)) throw error
+    }
+    // agy >= 1.5.31 honors each model family's server-configured default
+    // reasoning effort and saved per-family preference when given the base
+    // model family ID without an explicit effort suffix.
+    if (
+      !target.explicitVariant &&
+      target.baseModelId !== target.acpModelId &&
+      this.supportsProcFamilyDefaultEffort(proc)
+    ) {
+      try {
+        await proc.setModel(acpSessionId, target.baseModelId)
+        return target.baseModelId
+      } catch (err) {
+        if (isAcpSessionNotFound(err)) throw err
+      }
+      try {
+        await proc.setConfigOption(acpSessionId, "model", target.baseModelId)
+        return target.baseModelId
+      } catch (err) {
+        if (isAcpSessionNotFound(err)) throw err
+      }
+    }
     try {
       await proc.setModel(acpSessionId, target.acpModelId)
+      return target.acpModelId
     } catch (err) {
       if (isAcpSessionNotFound(err)) throw err
       // Fallback to configOptions if combined ID isn't accepted on a model update
-      const keepSessionError = (error: unknown) => {
-        if (isAcpSessionNotFound(error)) throw error
-      }
       await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(keepSessionError)
       if (target.thoughtLevel) {
         await proc
           .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
           .catch(keepSessionError)
       }
+      return target.acpModelId
     }
   }
 
@@ -2860,7 +2919,7 @@ export class SessionBridgeManager {
     // Only genuinely idle warmed sessions count: an in-flight start, a live
     // turn, a foreground reservation, a dead proc, or a torn-down session
     // means there's nothing to bound.
-    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || s.resetLock || s.settlingPrompt || s.compactingPromise || !s.acpSessionId) return
+    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || s.resetLock || s.settlingPrompt || s.compactingPromise || s.nativeUsagePromise || !s.acpSessionId) return
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
@@ -2873,6 +2932,7 @@ export class SessionBridgeManager {
           !v.startLock &&
           !v.settlingPrompt &&
           !v.compactingPromise &&
+          !v.nativeUsagePromise &&
           !(v.foregroundCount && v.foregroundCount > 0) &&
           v.proc &&
           !v.proc.isClosed
@@ -3038,20 +3098,21 @@ export class SessionBridgeManager {
           } catch {}
         }
         await this.handleInterrupt(sessionID, "Session reset by user")
-        if (s.compactingNative && s.proc && !s.proc.isClosed && s.acpSessionId) {
+        if ((s.compactingNative || s.nativeUsageCapture) && s.proc && !s.proc.isClosed && s.acpSessionId) {
           try {
             s.proc.notifyCancel(s.acpSessionId)
           } catch {}
         }
-        if (s.compactingPromise) {
-          let compactTimer: ReturnType<typeof setTimeout> | undefined
+        for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
+          if (!pendingOp) continue
+          let opTimer: ReturnType<typeof setTimeout> | undefined
           await Promise.race([
-            s.compactingPromise.catch(() => {}),
+            pendingOp.catch(() => {}),
             new Promise<void>((resolve) => {
-              compactTimer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
+              opTimer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
             }),
           ])
-          if (compactTimer) clearTimeout(compactTimer)
+          if (opTimer) clearTimeout(opTimer)
         }
         const prevAcpSid = s.acpSessionId
         if (s.proc) {
@@ -3138,20 +3199,21 @@ export class SessionBridgeManager {
           } catch {}
         }
         if (s.activeTurn) await this.handleInterrupt(sessionID, "Session reset for handoff")
-        if (s.compactingNative && s.proc && !s.proc.isClosed && s.acpSessionId) {
+        if ((s.compactingNative || s.nativeUsageCapture) && s.proc && !s.proc.isClosed && s.acpSessionId) {
           try {
             s.proc.notifyCancel(s.acpSessionId)
           } catch {}
         }
-        if (s.compactingPromise) {
-          let compactTimer: ReturnType<typeof setTimeout> | undefined
+        for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
+          if (!pendingOp) continue
+          let opTimer: ReturnType<typeof setTimeout> | undefined
           await Promise.race([
-            s.compactingPromise.catch(() => {}),
+            pendingOp.catch(() => {}),
             new Promise<void>((resolve) => {
-              compactTimer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
+              opTimer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
             }),
           ])
-          if (compactTimer) clearTimeout(compactTimer)
+          if (opTimer) clearTimeout(opTimer)
         }
         const prevAcpSid = s.acpSessionId
         const settling = s.settlingPrompt
@@ -3220,6 +3282,7 @@ export class SessionBridgeManager {
 
   private clearNativeCompactState(s: BridgeSession): void {
     s.nativeCompactSupported = undefined
+    s.nativeUsageSupported = undefined
     s.pendingNativeCompact = undefined
     s.pendingCompactHandoff = undefined
     s.hasPromptSinceLastCompact = undefined
@@ -3227,36 +3290,41 @@ export class SessionBridgeManager {
     s.lastNativeCompactFailedAt = undefined
   }
 
+  private extractAvailableCommandNames(update: AcpSessionUpdate): ReadonlySet<string> | undefined {
+    if (update.sessionUpdate !== "available_commands_update") return undefined
+    const rawCommands = update.availableCommands ?? update.available_commands
+    if (!Array.isArray(rawCommands)) return undefined
+    const names = new Set<string>()
+    for (const cmd of rawCommands) {
+      if (cmd && typeof cmd === "object" && typeof cmd.name === "string") {
+        const normalized = cmd.name.trim().replace(/^\//, "").toLowerCase()
+        if (normalized) names.add(normalized)
+      }
+    }
+    return names
+  }
+
   private recordProcAvailableCompact(
     proc: AcpProcess,
     acpSessionId: string,
     update: AcpSessionUpdate,
   ): void {
-    if (update.sessionUpdate !== "available_commands_update") return
-    const rawCommands = update.availableCommands ?? update.available_commands
-    if (!Array.isArray(rawCommands)) return
-    const hasCompact = rawCommands.some(
-      (cmd) =>
-        cmd &&
-        typeof cmd === "object" &&
-        typeof cmd.name === "string" &&
-        cmd.name.trim().replace(/^\//, "").toLowerCase() === "compact",
-    )
-    let bySession = this.procAvailableCompactBySession.get(proc)
+    const names = this.extractAvailableCommandNames(update)
+    if (!names) return
+    let bySession = this.procAvailableCommandsBySession.get(proc)
     if (!bySession) {
-      bySession = new Map<string, boolean>()
-      this.procAvailableCompactBySession.set(proc, bySession)
+      bySession = new Map<string, ReadonlySet<string>>()
+      this.procAvailableCommandsBySession.set(proc, bySession)
     }
-    bySession.set(acpSessionId, hasCompact)
+    bySession.set(acpSessionId, names)
   }
 
   private canRunNativeCompact(s: BridgeSession, proc: AcpProcess | undefined): boolean {
     if (s.nativeCompactSupported === true) return true
     if (s.nativeCompactSupported === false) return false
     if (proc && s.acpSessionId) {
-      const observed = this.procAvailableCompactBySession.get(proc)?.get(s.acpSessionId)
-      if (observed === true) return true
-      if (observed === false) return false
+      const observed = this.procAvailableCommandsBySession.get(proc)?.get(s.acpSessionId)
+      if (observed) return observed.has("compact")
     }
     if (!proc) return false
     if (typeof (proc as any).supportsNativeCompactVersion === "function") {
@@ -3264,6 +3332,91 @@ export class SessionBridgeManager {
     }
     const ver = (proc as any).agentVersion
     return typeof ver === "string" && isAgyVersionAtLeast(ver, MIN_AGY_NATIVE_COMPACT_VERSION)
+  }
+
+  private canRunNativeUsage(s: BridgeSession, proc: AcpProcess | undefined): boolean {
+    if (s.nativeUsageSupported === true) return true
+    if (s.nativeUsageSupported === false) return false
+    if (proc && s.acpSessionId) {
+      const observed = this.procAvailableCommandsBySession.get(proc)?.get(s.acpSessionId)
+      if (observed) return observed.has("usage")
+    }
+    if (!proc) return false
+    if (typeof (proc as any).supportsNativeUsageVersion === "function") {
+      return Boolean((proc as any).supportsNativeUsageVersion())
+    }
+    const ver = (proc as any).agentVersion
+    return typeof ver === "string" && isAgyVersionAtLeast(ver, MIN_AGY_NATIVE_USAGE_VERSION)
+  }
+
+  /**
+   * Runs `agy acp`'s built-in `/usage` command (`agy >= 1.5.31`) against an
+   * already-live, idle ACP session without making a model call. Returns live
+   * session context usage, cumulative token counts, and refreshed account quota.
+   * Returns `null` when no live idle session supports `/usage` (or on failure),
+   * allowing `/agy-usage` to fall back cleanly to `agy usage --json`.
+   */
+  async queryNativeUsage(
+    sessionID: string,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<{ readonly markdown: string; readonly summary: string } | null> {
+    if (this.disposed) return null
+    const s = this.sessions.get(sessionID)
+    if (
+      !s ||
+      s.resetLock ||
+      s.startLock ||
+      s.activeTurn ||
+      s.settlingPrompt ||
+      s.compactingPromise ||
+      s.nativeUsagePromise
+    ) {
+      return null
+    }
+    const proc = s.proc
+    const acpSessionId = s.acpSessionId
+    if (!proc || proc.isClosed || !acpSessionId) return null
+    if (!this.canRunNativeUsage(s, proc)) return null
+
+    const generation = s.startGeneration
+    let releaseUsage!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseUsage = resolve
+    })
+    const capture: string[] = []
+    s.nativeUsagePromise = gate
+    s.nativeUsageCapture = capture
+    s.foregroundCount = (s.foregroundCount ?? 0) + 1
+    try {
+      await proc.prompt(acpSessionId, [{ type: "text", text: "/usage" }], {
+        timeoutMs: options?.timeoutMs ?? 15_000,
+      })
+      if (this.disposed || s.startGeneration !== generation || s.acpSessionId !== acpSessionId) {
+        return null
+      }
+      const rawText = capture.join("").trim()
+      if (!rawText) return null
+      const planTier = this.getPlanTier()
+      return {
+        markdown: formatNativeUsageMarkdown(rawText, planTier),
+        summary: formatNativeUsageSummary(rawText, planTier),
+      }
+    } catch (err) {
+      if ((err as any)?.acpTimeout && !proc.isClosed) {
+        try {
+          proc.notifyCancel(acpSessionId)
+        } catch {}
+      }
+      if (isAcpSessionNotFound(err)) {
+        this.markAcpSessionLost(s, { proc, acpSessionId, generation })
+      }
+      return null
+    } finally {
+      if (s.nativeUsageCapture === capture) s.nativeUsageCapture = undefined
+      s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
+      if (s.nativeUsagePromise === gate) s.nativeUsagePromise = undefined
+      releaseUsage()
+    }
   }
 
   private isNativeCompactInFailureBackoff(s: BridgeSession): boolean {
@@ -3287,36 +3440,37 @@ export class SessionBridgeManager {
     s: BridgeSession,
     abortSignal?: AbortSignal,
   ): Promise<void> {
-    const inFlight = s.compactingPromise
-    if (!inFlight) return
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let onAbort: (() => void) | undefined
-    try {
-      await Promise.race([
-        inFlight.catch(() => {}),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, this.nativeCompactTimeoutMs + 1_000)
-          timer.unref?.()
-        }),
-        ...(abortSignal
-          ? [
-              new Promise<void>((_, reject) => {
-                if (abortSignal.aborted) {
-                  reject(abortSignal.reason ?? new Error("Aborted"))
-                  return
-                }
-                onAbort = () => reject(abortSignal.reason ?? new Error("Aborted"))
-                abortSignal.addEventListener("abort", onAbort, { once: true })
-              }),
-            ]
-          : []),
-      ])
-    } finally {
-      if (timer) clearTimeout(timer)
-      if (abortSignal && onAbort) {
-        try {
-          abortSignal.removeEventListener("abort", onAbort)
-        } catch {}
+    for (const inFlight of [s.compactingPromise, s.nativeUsagePromise]) {
+      if (!inFlight) continue
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let onAbort: (() => void) | undefined
+      try {
+        await Promise.race([
+          inFlight.catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, this.nativeCompactTimeoutMs + 1_000)
+            timer.unref?.()
+          }),
+          ...(abortSignal
+            ? [
+                new Promise<void>((_, reject) => {
+                  if (abortSignal.aborted) {
+                    reject(abortSignal.reason ?? new Error("Aborted"))
+                    return
+                  }
+                  onAbort = () => reject(abortSignal.reason ?? new Error("Aborted"))
+                  abortSignal.addEventListener("abort", onAbort, { once: true })
+                }),
+              ]
+            : []),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+        if (abortSignal && onAbort) {
+          try {
+            abortSignal.removeEventListener("abort", onAbort)
+          } catch {}
+        }
       }
     }
   }
@@ -3355,6 +3509,16 @@ export class SessionBridgeManager {
     s.compactingPromise = gate
     s.foregroundCount = (s.foregroundCount ?? 0) + 1
     try {
+      if (s.nativeUsagePromise) {
+        let usageTimer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          s.nativeUsagePromise.catch(() => {}),
+          new Promise<void>((resolve) => {
+            usageTimer = setTimeout(resolve, SETTLING_PROMPT_TIMEOUT_MS)
+          }),
+        ])
+        if (usageTimer) clearTimeout(usageTimer)
+      }
       if (s.settlingPrompt) {
         let timer: ReturnType<typeof setTimeout> | undefined
         await Promise.race([
@@ -3404,11 +3568,12 @@ export class SessionBridgeManager {
       const compactGeneration = s.startGeneration
       if (options?.modelID) {
         const target = resolveAcpModelTarget(this.catalog, options.modelID, options.variant)
-        if (s.lastModelId !== target.acpModelId) {
+        const desiredModelId = this.resolveAppliedModelId(proc, target)
+        if (s.lastModelId !== desiredModelId) {
           try {
-            await this.applyAcpModelTarget(proc, acpSessionId, target)
+            const appliedModelId = await this.applyAcpModelTarget(proc, acpSessionId, target)
             if (s.startGeneration === compactGeneration && s.lostAcpSessionId !== acpSessionId) {
-              s.lastModelId = target.acpModelId
+              s.lastModelId = appliedModelId
             }
           } catch (err) {
             if (isAcpSessionNotFound(err)) {
@@ -3491,6 +3656,7 @@ export class SessionBridgeManager {
       s.resetLock ||
       s.pendingDesyncReset ||
       s.compactingPromise ||
+      s.nativeUsagePromise ||
       !s.proc ||
       s.proc.isClosed ||
       !s.acpSessionId
@@ -3920,7 +4086,8 @@ export class SessionBridgeManager {
             (s) =>
               Boolean(s.activeTurn) ||
               (s.foregroundCount ?? 0) > 0 ||
-              Boolean(s.compactingPromise),
+              Boolean(s.compactingPromise) ||
+              Boolean(s.nativeUsagePromise),
           )
           if (!busy) break
           await new Promise<void>((resolve) =>
@@ -5242,9 +5409,11 @@ export class SessionBridgeManager {
           this.clearContextSyncState(s)
           s.acpSessionHasDispatchedPrompt = undefined
           s.nativeCompactSupported = undefined
+          s.nativeUsageSupported = undefined
         } else if (!s.proc) {
           s.systemPromptAppendSupported = undefined
           s.nativeCompactSupported = undefined
+          s.nativeUsageSupported = undefined
         }
         await proc.dispose()
         if (leasedAcpSessionId) {
@@ -5315,6 +5484,7 @@ export class SessionBridgeManager {
     this.clearContextSyncState(s, { preservePendingLegacy: true })
     s.acpSessionHasDispatchedPrompt = undefined
     s.nativeCompactSupported = undefined
+    s.nativeUsageSupported = undefined
     s.lastModelId = undefined
     s.lastModeApplied = undefined
     s.settlingPrompt = undefined
@@ -5953,15 +6123,10 @@ export class SessionBridgeManager {
     if (s.activeTurn) s.activeTurn.promptActivity = true
     const kind = update.sessionUpdate
     if (kind === "available_commands_update") {
-      const rawCommands = update.availableCommands ?? update.available_commands
-      if (Array.isArray(rawCommands)) {
-        s.nativeCompactSupported = rawCommands.some(
-          (cmd) =>
-            cmd &&
-            typeof cmd === "object" &&
-            typeof cmd.name === "string" &&
-            cmd.name.trim().replace(/^\//, "").toLowerCase() === "compact",
-        )
+      const names = this.extractAvailableCommandNames(update)
+      if (names) {
+        s.nativeCompactSupported = names.has("compact")
+        s.nativeUsageSupported = names.has("usage")
       }
       return
     }
@@ -5982,7 +6147,7 @@ export class SessionBridgeManager {
     }
 
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
-      if (s.compactingNative) return
+      if (s.compactingNative || s.nativeUsageCapture) return
       const title = update.title.trim()
       if (s.lastTitleSent !== title) {
         s.lastTitleSent = title
@@ -6010,7 +6175,16 @@ export class SessionBridgeManager {
     }
 
     const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError || turn.steered) return
+    if (!turn) {
+      if (kind === "agent_message_chunk" && s.nativeUsageCapture) {
+        const text = (update.content as any)?.text
+        if (typeof text === "string" && text.length > 0) {
+          s.nativeUsageCapture.push(text)
+        }
+      }
+      return
+    }
+    if (turn.abortedOnApiError || turn.steered) return
 
     // Give streaming parent output priority; a progress part closes its text block.
     if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
@@ -7433,10 +7607,9 @@ export class SessionBridgeManager {
           // follow-up still joins it rather than racing past.
         }
 
-        // Wait for any in-flight native `/compact` (e.g. deferred after a mid-turn
-        // auto-compaction) so the follow-up prompt runs against the freshly compacted
-        // trajectory instead of racing on the same `acpSessionId`.
-        if (s.compactingPromise) {
+        // Wait for any in-flight native `/compact` or `/usage` command so the
+        // follow-up prompt never races on the same `acpSessionId`.
+        if (s.compactingPromise || s.nativeUsagePromise) {
           await bridge.waitForCompactingBarrier(s, options.abortSignal)
         }
         options.abortSignal?.throwIfAborted()
@@ -7535,9 +7708,10 @@ export class SessionBridgeManager {
         // Apply model + thinking level target
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
         const applyModelTarget = async (): Promise<void> => {
-          if (s.lastModelId !== target.acpModelId) {
-            await bridge.applyAcpModelTarget(proc, acpSessionId, target)
-            if (!isStaleInstall() && s.lostAcpSessionId !== acpSessionId) s.lastModelId = target.acpModelId
+          const desiredModelId = bridge.resolveAppliedModelId(proc, target)
+          if (s.lastModelId !== desiredModelId) {
+            const appliedModelId = await bridge.applyAcpModelTarget(proc, acpSessionId, target)
+            if (!isStaleInstall() && s.lostAcpSessionId !== acpSessionId) s.lastModelId = appliedModelId
           }
         }
 
@@ -8080,4 +8254,103 @@ export class SessionBridgeManager {
       },
     }
   }
+}
+
+function compactNativeUsageGroupName(raw: string): string {
+  const cleaned = raw.replace(/\*\*/g, "").trim()
+  if (/^gemini\s+models?$/i.test(cleaned)) return "Gemini"
+  if (/^claude\s+and\s+gpt\s+models?$/i.test(cleaned)) return "Claude/GPT"
+  return cleaned.replace(/\s+models?$/i, "").trim() || cleaned
+}
+
+function compactNativeUsageBucket(line: string): string | null {
+  const trimmed = line.replace(/^[-*]\s*/, "").trim()
+  const match = /^([^:]+):\s*([^(]+?)(?:\s*\([^)]*\))?$/.exec(trimmed)
+  if (!match) return null
+  const label = match[1].trim()
+  const value = match[2].trim()
+  if (!value) return null
+  if (/five\s+hour|5h/i.test(label)) return `5h ${value}`
+  if (/weekly|7d|1w/i.test(label)) return `wk ${value}`
+  if (/daily|24h|1d/i.test(label)) return `1d ${value}`
+  return `${label.replace(/\s+Limit\s+Remaining$/i, "").trim()} ${value}`
+}
+
+export function formatNativeUsageMarkdown(rawMarkdown: string, planTier?: string | null): string {
+  const body = rawMarkdown.trim()
+  const tier = planTier?.trim()
+  const sections: string[] = []
+  if (tier && !body.toLowerCase().includes(tier.toLowerCase())) {
+    sections.push(`### Antigravity Usage (${tier})`)
+  }
+  sections.push(body)
+  sections.push("_Live via `agy acp /usage` · `/agy-usage refresh` to refresh._")
+  return sections.join("\n\n")
+}
+
+export function formatNativeUsageSummary(rawMarkdown: string, planTier?: string | null): string {
+  const tier = planTier?.trim()
+  const prefix = tier ? `Antigravity Usage (${tier})` : "Antigravity Usage"
+  const parts: string[] = []
+  const lines = rawMarkdown.split(/\r?\n/)
+
+  let inQuota = false
+  let currentGroup: { name: string; buckets: string[] } | null = null
+  const groups: Array<{ name: string; buckets: string[] }> = []
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed) continue
+    if (/^#{1,6}\s+quota\b/i.test(trimmed)) {
+      inQuota = true
+      continue
+    }
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      inQuota = false
+      continue
+    }
+    if (!inQuota) {
+      const ctxMatch = /^[-*]\s*Context:\s*(.+)$/i.exec(trimmed)
+      if (ctxMatch) {
+        parts.push(`Context ${ctxMatch[1].trim()}`)
+        continue
+      }
+      const totalMatch = /^[-*]\s*Total\s+tokens:\s*(.+)$/i.exec(trimmed)
+      if (totalMatch && totalMatch[1].trim() !== "0") {
+        parts.push(`Total ${totalMatch[1].trim()}`)
+        continue
+      }
+      continue
+    }
+
+    const groupMatch = /^[-*]\s*\*\*(.+?)\*\*\s*$/.exec(trimmed)
+    if (groupMatch) {
+      currentGroup = { name: compactNativeUsageGroupName(groupMatch[1]), buckets: [] }
+      groups.push(currentGroup)
+      continue
+    }
+    if (currentGroup && /^\s{2,}[-*]\s*/.test(rawLine)) {
+      const bucket = compactNativeUsageBucket(trimmed)
+      if (bucket) currentGroup.buckets.push(bucket)
+    }
+  }
+
+  for (const group of groups) {
+    if (group.buckets.length > 0) {
+      parts.push(`${group.name} ${group.buckets.join(", ")}`)
+    } else {
+      parts.push(group.name)
+    }
+  }
+
+  if (parts.length === 0) {
+    const fallback = lines
+      .map((l) => l.replace(/^#{1,6}\s*/, "").replace(/^[-*]\s*/, "").replace(/\*\*/g, "").trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(" · ")
+    return fallback ? `${prefix}: ${fallback.replace(/\s+/g, " ")}` : prefix
+  }
+
+  return `${prefix}: ${parts.join(" · ").replace(/\s+/g, " ")}`
 }
