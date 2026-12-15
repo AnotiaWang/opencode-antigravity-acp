@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.7.0 - 2026-12-15
+
+### 更新内容
+
+- **适配 `agy 1.5.31` 模型家族默认推理强度**：区分「显式选择 variant 档位」与「未指定档位」。在 `agy >= 1.5.31` 上未指定档位时优先向 `session/set_model` / `session/set_config_option("model")` 下发基础模型家族 ID，不再强塞 `-medium`，从而遵循各家族服务端默认推理强度与用户已保存偏好；失败或旧版 `agy` 自动回退到发现时的默认档位。
+- **接入 `agy acp` 原生 `/usage` 命令**：追踪 `available_commands_update` 中广播的 `usage` 能力；在当前会话存在空闲活跃 ACP 连接时，`/agy-usage` 直接调用原生 `/usage`（0 模型调用、0 token），同时展示实时会话上下文占用、累计 token 与刷新后的账号配额，并与前景回合、原生 `/compact` 及重置串行化避免竞态；会话忙碌、未启动、旧版 `agy` 及 Desktop 弹窗继续无缝走 `agy usage --json`。
+- **不可重试媒体错误拦截**：在 `isNonRetryableAcpError()` 中补充识别 `INVALID_ARGUMENT`、空/零时长 MP4/MOV 视频、不支持或超限媒体及 HTTP `400` 报错，避免 OpenCode 外层对明确不可重试的媒体错误反复重试。
+- **配额资格提示与缓存复位**：增强 `parseAgyUsageOutput()` 提取账号资格/验证/申诉提示与安全 `https://` 链接（过滤非 `https` 链接）；`/agy-usage refresh`、`/agy-reset`、`/agy-reload` 及对应 RPC 清空配额缓存，Desktop 弹窗 reset/reload 时清除旧错误；同步更新中英文 README 至 `agy CLI 1.5.31`。
+
+### What's Changed
+
+- **Model family default reasoning effort (`agy 1.5.31+`):** Distinguish explicit variant selection from default model selection. When no variant is explicitly chosen on `agy >= 1.5.31`, send the base model family ID via `session/set_model` / `session/set_config_option("model")` instead of forcing `-medium`, honoring each family's server-configured default effort and saved per-family preference (with automatic fallback for older `agy` versions).
+- **Native ACP `/usage` command (`agy 1.5.31+`):** Track `usage` in `available_commands_update`. When the thread has an idle live ACP session advertising `/usage`, `/agy-usage` queries ACP's built-in `/usage` directly (0 model calls, 0 tokens) to show live session context usage, cumulative tokens, and refreshed account quota, serialized cleanly against foreground turns, native `/compact`, and resets. Busy/unstarted sessions, older `agy` versions, and the Desktop popover continue using `agy usage --json`.
+- **Non-retryable media error guard:** Extend `isNonRetryableAcpError()` to catch `INVALID_ARGUMENT`, empty/zero-duration MP4/MOV video, unsupported or oversized media, and HTTP `400` errors so OpenCode's outer retry loop stops immediately on unrecoverable media failures.
+- **Quota eligibility messaging & cache invalidation:** Extract account eligibility/verification/appeal messages and safe `https://` links (ignoring non-`https` URLs) in `parseAgyUsageOutput()`, clear cached quota snapshots on `/agy-usage refresh`, `/agy-reset`, `/agy-reload`, and their RPCs (plus stale GUI `usageError` on reset/reload), and update the English/Chinese README badges and docs to `agy CLI 1.5.31`.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.6.3...v0.7.0
+
+---
+
 ## v0.6.3 - 2026-12-15
 
 ### 更新内容
