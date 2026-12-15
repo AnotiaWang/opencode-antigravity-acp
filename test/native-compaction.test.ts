@@ -1923,4 +1923,79 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       await bridge.disposeAll()
     }
   })
+
+  test("mid-turn compaction with an externally supplied summary still defers native /compact on adoption", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    let finishMainPrompt!: () => void
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.23",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (sid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") return { stopReason: "end_turn" }
+            h.emitUpdate(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "working" },
+            })
+            await new Promise<void>((r) => {
+              finishMainPrompt = r
+            })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+    try {
+      const sid = "ses-mid-external-summary"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object" } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": sid }
+      const { stream } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Do work" }] }],
+        headers,
+      } as any)
+      const partsPromise = readAllParts(stream)
+      for (let i = 0; i < 100 && harness.prompts.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Do work"])
+      const active = (bridge as any).sessions.get(sid).activeTurn
+      active.dispatchedCallIds.add("call-1")
+
+      const externalSummary = "external summary from another compaction hook"
+      const mid = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "local fallback summary",
+        adoptedSummary: externalSummary,
+      })
+      expect(mid).toEqual({
+        summary: "local fallback summary",
+        compactedNative: false,
+        deferred: true,
+      })
+      bridge.handleCompactionEnded(sid, externalSummary)
+      expect((bridge as any).sessions.get(sid).pendingNativeCompact).toBe(true)
+      active.dispatchedCallIds.delete("call-1")
+
+      finishMainPrompt()
+      await partsPromise
+      for (let i = 0; i < 100 && !harness.prompts.some((p) => p.text === "/compact"); i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Do work", "/compact"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })

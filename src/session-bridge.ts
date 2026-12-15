@@ -70,15 +70,22 @@ import {
 } from "./agy-usage-db.js"
 import { acpEditDiffs } from "./acp-edit-diff.js"
 import {
-  buildCodeModeCatalogDelta,
+  buildCodeModeCatalogDeltaFromFingerprint,
+  codeModeCatalogFingerprintsEqual,
   filterCodeModeCatalog,
+  fingerprintCodeModeCatalog,
   summarizeCodeModeNamespaces,
+  type CodeModeCatalogFingerprint,
 } from "./codemode-catalog.js"
 import {
+  apiInstructionHashesEqual,
   apiInstructionsSignature,
-  buildApiInstructionsDelta,
+  buildApiInstructionsBaseline,
+  buildApiInstructionsDeltaFromHashes,
+  hashApiInstructionEntries,
   normalizeApiInstructionEntries,
   renderApiInstructionsAppend,
+  type ApiInstructionHashes,
 } from "./host-instructions.js"
 import {
   DEFAULT_CONTEXT_LIMIT,
@@ -155,6 +162,12 @@ export interface CompactSessionOptions {
   readonly modelID?: string
   readonly variant?: string
   readonly fallbackSummary: string
+  /**
+   * Summary already supplied by another compaction hook. The hook preserves it
+   * as the committed summary, so deferred native compaction must fingerprint it
+   * instead of the locally generated fallback.
+   */
+  readonly adoptedSummary?: string
 }
 
 export interface CompactSessionResult {
@@ -440,10 +453,16 @@ interface BridgeSession {
   /** Cached `supportsSystemPromptAppend()` capability of the active/starting `agy` proc. */
   systemPromptAppendSupported?: boolean
   /**
-   * Effective Code Mode catalog last delivered to `acpSessionId` (either via
-   * `systemPrompt.append` on launch or via an in-band prompt delta).
+   * Immutable `S0` Code Mode catalog fingerprint delivered via `systemPrompt.append`
+   * when `acpSessionId` was created (`agy` persists it in `trajectory_metadata_blob`
+   * across `/compact` and `session/resume`).
    */
-  deliveredCodeModeCatalog?: string
+  baselineCodeModeCatalog?: CodeModeCatalogFingerprint
+  /**
+   * Effective Code Mode catalog fingerprint last delivered to `acpSessionId`
+   * (`S0` overlaid with any post-checkpoint in-band prompt deltas).
+   */
+  deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
   /**
    * Direct MCP server names attached at the last `session/new` /
    * `session/resume` for this session. Used to compute the live catalog without
@@ -452,14 +471,44 @@ interface BridgeSession {
   acpAttachedServerNames?: string[]
   /** Signature for which the live-session drift diagnostic was already logged. */
   softToolDriftSignature?: string
-  /** Latest `api/*` instruction entries already delivered to `acpSessionId` (`systemPrompt.append` + deltas). */
-  deliveredApiInstructions?: Map<string, string>
-  /** True when `deliveredApiInstructions` was populated from live `session.instructions.entry.list`. */
+  /**
+   * Immutable `S0` per-key SHA-256 hashes of `api/*` entries delivered via
+   * `systemPrompt.append` when `acpSessionId` was created. `undefined` only for
+   * legacy sessions without a recorded `S0` baseline.
+   */
+  baselineApiHashes?: ApiInstructionHashes
+  /** Latest per-key SHA-256 hashes of `api/*` entries visible in the active epoch (`D_cur`). */
+  deliveredApiHashes?: ApiInstructionHashes
+  /** True when `deliveredApiHashes` was populated from live `session.instructions.entry.list`. */
   deliveredApiFromLiveList?: boolean
-  /** Monotonic version bumped whenever `session.instructions.updated` touches any `api/*` key. */
+  /** Monotonic version bumped whenever `api/*` entries may have drifted and should be re-read. */
   apiInstructionsVersion: number
   /** Highest `apiInstructionsVersion` whose state has been applied to `acpSessionId`. */
   deliveredApiInstructionsVersion: number
+  /**
+   * True ONLY when a legacy session (without a recorded `S0` baseline) goes
+   * through compaction and needs a one-time conservative refresh on the next prompt.
+   */
+  pendingLegacyContextRebaseline?: boolean
+  /**
+   * Set when a legacy session without a persisted context-sync record is
+   * resumed before any `context` hook has delivered a catalog snapshot, so the
+   * first prompt adopts the live catalog instead of re-emitting a duplicate copy.
+   */
+  adoptUnrecordedCatalogBaseline?: boolean
+  /**
+   * Set when a legacy session without a persisted context-sync record is
+   * resumed before `entry.list` or a `context` hook has delivered `api/*`
+   * entries, so the first prompt adopts them without emitting a duplicate copy.
+   */
+  adoptUnrecordedApiBaseline?: boolean
+  /**
+   * Highest `steps.idx` of `step_type = 23` (CHECKPOINT) already accounted for
+   * on `acpSessionId`, so `agy`'s internal auto-compactions are also detected.
+   */
+  lastCheckpointStepIdx?: number
+  /** Serializes durable context-sync writes for this session. */
+  contextSyncWrite?: Promise<void>
   /** True once the current `acpSessionId` has dispatched at least one real `proc.prompt` (or was resumed). */
   acpSessionHasDispatchedPrompt?: boolean
   /** Latest live context-window occupancy observed for this session (shown in ComposerPill / popover). */
@@ -506,6 +555,17 @@ interface BridgeSession {
   lastNativeCompactFailedAt?: number
 }
 
+interface PersistedContextSyncState {
+  readonly version: 2
+  readonly acpSessionId: string
+  readonly baselineApiHashes?: ApiInstructionHashes
+  readonly baselineCodeModeCatalog?: CodeModeCatalogFingerprint
+  readonly deliveredApiHashes?: ApiInstructionHashes
+  readonly deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
+  readonly pendingLegacyContextRebaseline?: boolean
+  readonly lastCheckpointStepIdx?: number
+}
+
 interface WarmSpare {
   proc: AcpProcess
   cwd: string
@@ -519,6 +579,7 @@ interface WarmSpare {
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const FORK_STORAGE_KEY_PREFIX = "antigravity-acp:fork-ready:"
+const CONTEXT_SYNC_STORAGE_KEY_PREFIX = "antigravity-acp:context-sync:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const PASSTHROUGH_MCP_STORAGE_KEY_V1 = "antigravity-acp:passthrough-mcp:v1"
 const PASSTHROUGH_MCP_STORAGE_KEY = "antigravity-acp:passthrough-mcp:v2"
@@ -1578,6 +1639,10 @@ export class SessionBridgeManager {
     return s.apiInstructionsVersion > s.deliveredApiInstructionsVersion
   }
 
+  private hasLiveApiInstructionsEndpoint(): boolean {
+    return typeof (this.ctx.session as any)?.instructions?.entry?.list === "function"
+  }
+
   private async fetchLiveApiInstructions(
     s: BridgeSession,
   ): Promise<ReadonlyMap<string, string> | undefined> {
@@ -1624,7 +1689,7 @@ export class SessionBridgeManager {
     if (s.deliveredApiFromLiveList) return false
     const snapApi = s.contextSnapshot?.initialApiInstructions
     if (!snapApi || snapApi.size === 0) return false
-    return apiInstructionsSignature(snapApi) !== apiInstructionsSignature(s.deliveredApiInstructions)
+    return !apiInstructionHashesEqual(hashApiInstructionEntries(snapApi), s.deliveredApiHashes)
   }
 
   private systemPromptAppendForSession(
@@ -1730,6 +1795,19 @@ export class SessionBridgeManager {
       tools: input.tools,
       mcpDescriptors,
       mcpSafeToOriginal,
+    }
+    // Self-heal if OpenCode's `input.system` `api/*` snapshot changed on an
+    // already-dispatched ACP session (e.g. OpenCode advanced its instruction
+    // epoch after compaction, or a `session.instructions.updated` event was
+    // missed). Bumping the dirty counter triggers a live `entry.list` check on
+    // the next turn without letting stale same-epoch `initial_values` regress
+    // mid-epoch deltas.
+    if (
+      s.codeModeEnabled &&
+      s.acpSessionHasDispatchedPrompt &&
+      (prev ? prev.apiInstructionsSignature !== apiSig : apiSig.length > 0)
+    ) {
+      s.apiInstructionsVersion++
     }
   }
 
@@ -2992,11 +3070,8 @@ export class SessionBridgeManager {
         this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
-        s.deliveredCodeModeCatalog = undefined
         s.acpAttachedServerNames = undefined
-        s.deliveredApiInstructions = undefined
-        s.deliveredApiFromLiveList = undefined
-        s.deliveredApiInstructionsVersion = 0
+        this.clearContextSyncState(s)
         s.acpSessionHasDispatchedPrompt = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
@@ -3118,11 +3193,8 @@ export class SessionBridgeManager {
         this.releaseSessionLease(prevAcpSid, s)
         s.acpToolsSignature = undefined
         s.systemPromptAppendSupported = undefined
-        s.deliveredCodeModeCatalog = undefined
         s.acpAttachedServerNames = undefined
-        s.deliveredApiInstructions = undefined
-        s.deliveredApiFromLiveList = undefined
-        s.deliveredApiInstructionsVersion = 0
+        this.clearContextSyncState(s)
         s.acpSessionHasDispatchedPrompt = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
@@ -3348,12 +3420,7 @@ export class SessionBridgeManager {
         }
       }
 
-      let stepBaseline: number | undefined
-      try {
-        stepBaseline = this.readCheckpointStepBaselineFn?.(acpSessionId)
-      } catch {
-        stepBaseline = undefined
-      }
+      const stepBaseline = this.safeReadCheckpointStepBaseline(acpSessionId)
 
       s.compactingNative = true
       try {
@@ -3390,6 +3457,14 @@ export class SessionBridgeManager {
       s.completedAcpTurn = undefined
       s.contextUsage = undefined
       s.lastContextNotifyAt = undefined
+      // agy's native `/compact` keeps `S0` (`systemPrompt.append`) in its
+      // trajectory metadata, but summarizes/drops pre-compact `<USER_REQUEST>`
+      // deltas. Revert `D_cur` back to `S0` so the next prompt re-delivers ONLY
+      // `diff(S0, Live)` (restoring updates and invalidating removed keys without
+      // duplicating unchanged system-prompt context).
+      const latestCheckpointIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
+      this.revertDeliveredContextToBaseline(s, latestCheckpointIdx)
+      await this.persistContextSyncState(s, acpSessionId)
       this.notifyChanged(s.sessionID)
 
       let nativeSummary: string | undefined
@@ -3434,8 +3509,18 @@ export class SessionBridgeManager {
   /** Background preparation does not publish this event; adoption does. */
   handleCompactionEnded(sessionID: string, summary: string): void {
     const s = this.sessions.get(sessionID)
-    const turn = s?.activeTurn
-    if (!s?.unobservedCompactionSummaryFp || !turn?.dispatchedCallIds.size || typeof summary !== "string") return
+    if (!s) return
+    // OpenCode advances its instruction epoch when compaction ends (and
+    // another compaction hook such as Lead compaction may have refreshed
+    // `api/*` entries). Re-check live `entry.list` on the next prompt for
+    // dispatched ACP sessions; ACP trajectory checkpoints themselves are
+    // tracked via `runNativeCompact` and `steps` (`step_type = 23`).
+    if (s.acpSessionHasDispatchedPrompt) {
+      s.apiInstructionsVersion++
+    }
+    const turn = s.activeTurn
+    if (!turn) return
+    if (!s.unobservedCompactionSummaryFp || !turn.dispatchedCallIds.size || typeof summary !== "string") return
     if (hashCompactionSummary(summary) === s.unobservedCompactionSummaryFp) {
       this.deferNativeCompact(s, turn)
     }
@@ -3477,7 +3562,11 @@ export class SessionBridgeManager {
     // Snapshot relays before a checkpoint can flatten them, but keep reporting
     // occupancy until the summary actually lands (possibly many steps later).
     if (existing?.activeTurn) {
-      existing.unobservedCompactionSummaryFp = hashCompactionSummary(fallback)
+      // OpenCode commits the summary supplied by other hooks unchanged, so the
+      // deferred native `/compact` must match that exact summary later.
+      existing.unobservedCompactionSummaryFp = hashCompactionSummary(
+        options.adoptedSummary ?? fallback,
+      )
       await this.snapshotDispatchedToolResultsFromContext(existing, existing.activeTurn)
       return { summary: fallback, compactedNative: false, deferred: true }
     }
@@ -3521,7 +3610,7 @@ export class SessionBridgeManager {
     })
     if (outcome.compactedNative) {
       const summary = outcome.summary ?? fallback
-      s.unobservedCompactionSummaryFp = hashCompactionSummary(summary)
+      s.unobservedCompactionSummaryFp = hashCompactionSummary(options.adoptedSummary ?? summary)
       return {
         summary,
         compactedNative: true,
@@ -3534,7 +3623,7 @@ export class SessionBridgeManager {
       await this.softResetForHandoff(sessionID)
       s.pendingFreshHandoff = true
       s.hasPromptSinceLastCompact = false
-      s.unobservedCompactionSummaryFp = hashCompactionSummary(fallback)
+      s.unobservedCompactionSummaryFp = hashCompactionSummary(options.adoptedSummary ?? fallback)
     }
     return { summary: fallback, compactedNative: false }
   }
@@ -3915,7 +4004,9 @@ export class SessionBridgeManager {
         } catch {}
       }),
     )
-    await Promise.allSettled(snapshot.flatMap((s) => [s.promptStorageWrite, s.lostStorageCleanup]))
+    await Promise.allSettled(
+      snapshot.flatMap((s) => [s.promptStorageWrite, s.lostStorageCleanup, s.contextSyncWrite]),
+    )
     this.activeProcs.clear()
     this.sessions.clear()
     this.warmedIdleSessions.length = 0
@@ -3962,14 +4053,304 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  private safeReadCheckpointStepBaseline(acpSessionId: string | undefined): number | undefined {
+    if (!acpSessionId || !this.readCheckpointStepBaselineFn) return undefined
+    try {
+      const idx = this.readCheckpointStepBaselineFn(acpSessionId)
+      return typeof idx === "number" && Number.isInteger(idx) && idx >= -1 ? idx : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private parseApiInstructionHashes(raw: unknown): ApiInstructionHashes | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+    const out: Record<string, string> = {}
+    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof key === "string" && key.length > 0 && typeof value === "string" && value.length > 0) {
+        out[key] = value
+      }
+    }
+    return out
+  }
+
+  private parseCodeModeCatalogFingerprint(raw: unknown): CodeModeCatalogFingerprint | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+    const rec = raw as { readonly hash?: unknown; readonly namespaces?: unknown }
+    if (typeof rec.hash !== "string" || !rec.hash) return undefined
+    const namespaces: Record<string, { readonly name: string; readonly hash: string }> = {}
+    if (rec.namespaces && typeof rec.namespaces === "object" && !Array.isArray(rec.namespaces)) {
+      for (const [key, entry] of Object.entries(rec.namespaces as Record<string, unknown>)) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
+        const ns = entry as { readonly name?: unknown; readonly hash?: unknown }
+        if (typeof ns.name === "string" && ns.name && typeof ns.hash === "string" && ns.hash) {
+          namespaces[key] = { name: ns.name, hash: ns.hash }
+        }
+      }
+    }
+    return { hash: rec.hash, namespaces }
+  }
+
+  private hasPersistableContextSyncState(s: BridgeSession): boolean {
+    return (
+      s.baselineApiHashes !== undefined ||
+      s.baselineCodeModeCatalog !== undefined ||
+      s.deliveredApiHashes !== undefined ||
+      s.deliveredCodeModeCatalog !== undefined ||
+      s.pendingLegacyContextRebaseline === true ||
+      s.lastCheckpointStepIdx !== undefined
+    )
+  }
+
+  private contextSyncState(s: BridgeSession, acpSessionId: string): PersistedContextSyncState {
+    return {
+      version: 2,
+      acpSessionId,
+      ...(s.baselineApiHashes !== undefined ? { baselineApiHashes: s.baselineApiHashes } : {}),
+      ...(s.baselineCodeModeCatalog !== undefined
+        ? { baselineCodeModeCatalog: s.baselineCodeModeCatalog }
+        : {}),
+      ...(s.deliveredApiHashes !== undefined ? { deliveredApiHashes: s.deliveredApiHashes } : {}),
+      ...(s.deliveredCodeModeCatalog !== undefined
+        ? { deliveredCodeModeCatalog: s.deliveredCodeModeCatalog }
+        : {}),
+      ...(s.pendingLegacyContextRebaseline === true
+        ? { pendingLegacyContextRebaseline: true }
+        : {}),
+      ...(s.lastCheckpointStepIdx !== undefined
+        ? { lastCheckpointStepIdx: s.lastCheckpointStepIdx }
+        : {}),
+    }
+  }
+
+  private async readPersistedContextSyncState(
+    sessionID: string,
+  ): Promise<PersistedContextSyncState | undefined> {
+    try {
+      const raw = await Effect.runPromise(
+        this.ctx.storage.get(`${CONTEXT_SYNC_STORAGE_KEY_PREFIX}${sessionID}`),
+      )
+      if (typeof raw !== "string" || !raw) return undefined
+      const parsed = JSON.parse(raw) as Partial<PersistedContextSyncState> | null
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        parsed.version !== 2 ||
+        typeof parsed.acpSessionId !== "string" ||
+        !parsed.acpSessionId
+      ) {
+        return undefined
+      }
+      const baselineApiHashes = this.parseApiInstructionHashes(parsed.baselineApiHashes)
+      const baselineCodeModeCatalog = this.parseCodeModeCatalogFingerprint(
+        parsed.baselineCodeModeCatalog,
+      )
+      const deliveredApiHashes = this.parseApiInstructionHashes(parsed.deliveredApiHashes)
+      const deliveredCodeModeCatalog = this.parseCodeModeCatalogFingerprint(
+        parsed.deliveredCodeModeCatalog,
+      )
+      const lastCheckpointStepIdx =
+        typeof parsed.lastCheckpointStepIdx === "number" &&
+        Number.isInteger(parsed.lastCheckpointStepIdx) &&
+        parsed.lastCheckpointStepIdx >= -1
+          ? parsed.lastCheckpointStepIdx
+          : undefined
+      return {
+        version: 2,
+        acpSessionId: parsed.acpSessionId,
+        ...(baselineApiHashes !== undefined ? { baselineApiHashes } : {}),
+        ...(baselineCodeModeCatalog !== undefined ? { baselineCodeModeCatalog } : {}),
+        ...(deliveredApiHashes !== undefined ? { deliveredApiHashes } : {}),
+        ...(deliveredCodeModeCatalog !== undefined ? { deliveredCodeModeCatalog } : {}),
+        ...(parsed.pendingLegacyContextRebaseline === true
+          ? { pendingLegacyContextRebaseline: true }
+          : {}),
+        ...(lastCheckpointStepIdx !== undefined ? { lastCheckpointStepIdx } : {}),
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  private persistContextSyncState(
+    s: BridgeSession,
+    acpSessionId = s.acpSessionId,
+    opts?: { readonly allowClear?: boolean },
+  ): Promise<void> {
+    if (!acpSessionId) return Promise.resolve()
+    const persistable = this.hasPersistableContextSyncState(s)
+    if (!persistable && !opts?.allowClear) return Promise.resolve()
+    const writeGeneration = s.startGeneration
+    const payload = persistable ? JSON.stringify(this.contextSyncState(s, acpSessionId)) : undefined
+    const write = (s.contextSyncWrite ?? Promise.resolve())
+      .catch(() => {})
+      .then(async () => {
+        if (
+          s.resetLock ||
+          s.startGeneration !== writeGeneration ||
+          (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
+        ) {
+          return
+        }
+        try {
+          if (payload !== undefined) {
+            await Effect.runPromise(
+              this.ctx.storage.set(`${CONTEXT_SYNC_STORAGE_KEY_PREFIX}${s.sessionID}`, payload),
+            )
+          } else {
+            await Effect.runPromise(
+              this.ctx.storage.remove(`${CONTEXT_SYNC_STORAGE_KEY_PREFIX}${s.sessionID}`),
+            )
+          }
+        } catch {}
+      })
+    s.contextSyncWrite = write
+    void write.then(() => {
+      if (s.contextSyncWrite === write) s.contextSyncWrite = undefined
+    })
+    return write
+  }
+
+  private clearContextSyncState(
+    s: BridgeSession,
+    opts?: { readonly preservePendingLegacy?: boolean },
+  ): void {
+    s.baselineApiHashes = undefined
+    s.baselineCodeModeCatalog = undefined
+    s.deliveredApiHashes = undefined
+    s.deliveredCodeModeCatalog = undefined
+    s.deliveredApiFromLiveList = undefined
+    s.deliveredApiInstructionsVersion = 0
+    s.adoptUnrecordedCatalogBaseline = undefined
+    s.adoptUnrecordedApiBaseline = undefined
+    s.lastCheckpointStepIdx = undefined
+    if (!opts?.preservePendingLegacy) {
+      s.pendingLegacyContextRebaseline = undefined
+    }
+  }
+
+  private installFreshContextBaseline(
+    s: BridgeSession,
+    launch: {
+      readonly appliedApiInstructions: ReadonlyMap<string, string> | undefined
+      readonly appliedApiFromLiveList: boolean
+      readonly observedApiVersion: number
+      readonly effectiveCodeModeCatalog: string | undefined
+    },
+    acpSessionId: string,
+    opts?: { readonly freshSession?: boolean },
+  ): void {
+    const apiHashes =
+      s.codeModeEnabled && s.systemPromptAppendSupported
+        ? hashApiInstructionEntries(launch.appliedApiInstructions)
+        : undefined
+    const catalogFp = s.codeModeEnabled
+      ? fingerprintCodeModeCatalog(launch.effectiveCodeModeCatalog)
+      : undefined
+    s.baselineApiHashes = apiHashes
+    s.baselineCodeModeCatalog = catalogFp
+    s.deliveredApiHashes = apiHashes ? { ...apiHashes } : undefined
+    s.deliveredCodeModeCatalog = catalogFp
+    s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
+    s.deliveredApiInstructionsVersion = launch.observedApiVersion
+    s.pendingLegacyContextRebaseline = false
+    s.adoptUnrecordedCatalogBaseline = undefined
+    s.adoptUnrecordedApiBaseline = undefined
+    const checkpointIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
+    // Brand-new `session/new` trajectories have no SQLite DB file yet, so `-1`
+    // is the exact initial checkpoint watermark (avoiding missed first-turn
+    // internal auto-compactions). Forked sessions keep `undefined` until the
+    // copied DB is readable so they never falsely treat inherited checkpoints
+    // as newly triggered.
+    s.lastCheckpointStepIdx = checkpointIdx ?? (opts?.freshSession ? -1 : undefined)
+  }
+
+  /**
+   * Mirrors what `agy` actually keeps vs drops across a compaction checkpoint
+   * (`runNativeCompact` or `agy`'s internal auto-compaction):
+   * - `agy` retains the immutable `S0` `systemPrompt.append` in
+   *   `trajectory_metadata_blob`, but drops/summarizes pre-checkpoint
+   *   `<USER_REQUEST>` delta messages.
+   * - When `S0` (`baseline*`) is known, revert `D_cur` (`delivered*`) back to
+   *   `S0` so the next prompt sends ONLY `diff(S0, Live)` (zero duplication of
+   *   unchanged entries, exact restoration of modified/added entries, and
+   *   explicit invalidation of removed entries).
+   * - Only when a legacy session has no recorded `S0` baseline do we fall back
+   *   to a one-time conservative refresh (`pendingLegacyContextRebaseline`).
+   */
+  private revertDeliveredContextToBaseline(
+    s: BridgeSession,
+    checkpointStepIdx?: number,
+  ): void {
+    if (checkpointStepIdx !== undefined) {
+      s.lastCheckpointStepIdx = checkpointStepIdx
+    }
+    if (!s.codeModeEnabled) return
+    if (s.baselineApiHashes !== undefined || s.baselineCodeModeCatalog !== undefined) {
+      s.deliveredApiHashes = s.baselineApiHashes ? { ...s.baselineApiHashes } : undefined
+      s.deliveredCodeModeCatalog = s.baselineCodeModeCatalog
+      s.deliveredApiFromLiveList = false
+      s.deliveredApiInstructionsVersion = 0
+      s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
+      s.pendingLegacyContextRebaseline = false
+      s.adoptUnrecordedCatalogBaseline = undefined
+      s.adoptUnrecordedApiBaseline = undefined
+      return
+    }
+    if (s.acpSessionHasDispatchedPrompt) {
+      const alreadyPending =
+        s.pendingLegacyContextRebaseline === true &&
+        s.deliveredApiHashes === undefined &&
+        s.deliveredCodeModeCatalog === undefined
+      s.deliveredApiHashes = undefined
+      s.deliveredCodeModeCatalog = undefined
+      s.deliveredApiFromLiveList = false
+      s.deliveredApiInstructionsVersion = 0
+      s.pendingLegacyContextRebaseline = true
+      s.adoptUnrecordedCatalogBaseline = undefined
+      s.adoptUnrecordedApiBaseline = undefined
+      if (!alreadyPending) s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
+    }
+  }
+
+  /**
+   * Reconciles `s.lastCheckpointStepIdx` against `agy`'s live `step_type = 23`
+   * checkpoint watermark. Returns `true` when context-sync state changed and
+   * should be persisted.
+   */
+  private syncCheckpointAdvancement(s: BridgeSession, acpSessionId: string): boolean {
+    const liveCheckpointIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
+    if (liveCheckpointIdx === undefined) return false
+    if (s.lastCheckpointStepIdx !== undefined && liveCheckpointIdx > s.lastCheckpointStepIdx) {
+      this.revertDeliveredContextToBaseline(s, liveCheckpointIdx)
+      return true
+    }
+    if (s.lastCheckpointStepIdx === undefined) {
+      s.lastCheckpointStepIdx = liveCheckpointIdx
+      return true
+    }
+    return false
+  }
+
   private async runStorageRemove(sessionID: string): Promise<void> {
     const session = this.sessions.get(sessionID)
-    await Promise.all([session?.promptStorageWrite, session?.lostStorageCleanup])
+    // Snapshot pending writes before the first await: lostStorageCleanup may
+    // be assigned to this very call, and draining context-sync first could
+    // otherwise make it await itself.
+    const pendingWrites = [
+      session?.promptStorageWrite,
+      session?.lostStorageCleanup,
+      session?.contextSyncWrite,
+    ]
+    await Promise.allSettled(pendingWrites)
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {}
     try {
       await Effect.runPromise(this.ctx.storage.remove(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`))
+    } catch {}
+    try {
+      await Effect.runPromise(this.ctx.storage.remove(`${CONTEXT_SYNC_STORAGE_KEY_PREFIX}${sessionID}`))
     } catch {}
     if (session?.forkNeedsStorageProof) {
       try {
@@ -4174,19 +4555,15 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = candidateId
         s.pendingFreshHandoff = true
         s.acpToolsSignature = launch.appliedSignature
-        s.deliveredCodeModeCatalog = launch.effectiveCodeModeCatalog
         s.acpAttachedServerNames = [...launch.attachedServerNames]
-        s.deliveredApiInstructions = launch.appliedApiInstructions
-          ? new Map(launch.appliedApiInstructions)
-          : undefined
-        s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
-        s.deliveredApiInstructionsVersion = launch.observedApiVersion
+        this.installFreshContextBaseline(s, launch, candidateId, { freshSession: true })
         s.acpSessionHasDispatchedPrompt = false
         s.lastModelId = undefined
         s.lastModeApplied = modeApplied ? mode : undefined
         s.contextUsage = undefined
         s.lastContextNotifyAt = undefined
         s.lastError = leaseConflictWarning ?? null
+        if (!s.deferHandoffStorage) await this.persistContextSyncState(s, candidateId)
         return true
       }
     } catch (err) {
@@ -4194,11 +4571,8 @@ export class SessionBridgeManager {
       checkCurrent()
       if (s.acpSessionId) throw err
       s.acpToolsSignature = undefined
-      s.deliveredCodeModeCatalog = undefined
       s.acpAttachedServerNames = undefined
-      s.deliveredApiInstructions = undefined
-      s.deliveredApiFromLiveList = undefined
-      s.deliveredApiInstructionsVersion = 0
+      this.clearContextSyncState(s)
       s.acpSessionHasDispatchedPrompt = undefined
       s.lastModelId = undefined
       s.lastModeApplied = undefined
@@ -4642,6 +5016,9 @@ export class SessionBridgeManager {
         const deliveredPreambleId = freshSession || forked
           ? undefined
           : await this.runPreambleDeliveredGet(s.sessionID)
+        const persistedContextSync = freshSession || forked
+          ? undefined
+          : await this.readPersistedContextSyncState(s.sessionID)
         if (this.disposed) throw new PluginDisposedError()
         // Mode flipped (or session reset) while this start was in flight:
         // let the catch block dispose the stale proc without installing it.
@@ -4666,10 +5043,16 @@ export class SessionBridgeManager {
         throwIfStale()
         const prevAcpSid = s.acpSessionId
         const resumedExisting = !freshSession && !forked
+        const previousBaselineCatalog = s.baselineCodeModeCatalog
         const previousDeliveredCatalog = s.deliveredCodeModeCatalog
-        const previousDeliveredApi = s.deliveredApiInstructions
+        const previousBaselineApi = s.baselineApiHashes
+        const previousDeliveredApi = s.deliveredApiHashes
         const previousDeliveredApiFromLiveList = s.deliveredApiFromLiveList
         const previousDeliveredApiVersion = s.deliveredApiInstructionsVersion
+        const previousPendingLegacy = s.pendingLegacyContextRebaseline === true
+        const previousAdoptUnrecordedCatalog = s.adoptUnrecordedCatalogBaseline
+        const previousAdoptUnrecordedApi = s.adoptUnrecordedApiBaseline
+        const previousCheckpointIdx = s.lastCheckpointStepIdx
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
         s.lostAcpSessionId = undefined
@@ -4685,32 +5068,122 @@ export class SessionBridgeManager {
           freshSession || forked || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         s.acpToolsSignature = appliedSignature
         s.acpAttachedServerNames = [...launch.attachedServerNames]
-        // On resume, agy already owns the persisted systemPrompt.append from
-        // session/new. Preserve the last delivered snapshot when known so the
-        // normal delta path can send any drift; after a plugin reload with no
-        // in-memory state, baseline against current live values instead of
-        // re-injecting the full append.
-        if (resumedExisting && prevAcpSid !== undefined) {
+        // Set dispatch state before restoring context sync so checkpoint
+        // advancement on a cold-resumed legacy session properly activates
+        // `pendingLegacyContextRebaseline`.
+        s.acpSessionHasDispatchedPrompt = !freshSession
+        // On resume, `agy` keeps the persisted `S0` `systemPrompt.append` from
+        // `session/new` across both `/compact` and `session/resume`. Restore
+        // both `S0` (`baseline*`) and `D_cur` (`delivered*`) so normal turns
+        // send only `diff(D_cur, Live)` and post-compaction turns send only
+        // `diff(S0, Live)` — without false drift when resuming before a
+        // `context` hook has delivered `contextSnapshot`.
+        let shouldPersistContextSync = false
+        if (resumedExisting && prevAcpSid !== undefined && prevAcpSid === s.acpSessionId) {
+          s.baselineCodeModeCatalog = previousBaselineCatalog
           s.deliveredCodeModeCatalog = previousDeliveredCatalog
-          s.deliveredApiInstructions = previousDeliveredApi
+          s.baselineApiHashes = previousBaselineApi
+          s.deliveredApiHashes = previousDeliveredApi
           s.deliveredApiFromLiveList = previousDeliveredApiFromLiveList
           s.deliveredApiInstructionsVersion = previousDeliveredApiVersion
-          if (
-            apiInstructionsSignature(previousDeliveredApi) !==
-              apiInstructionsSignature(launch.appliedApiInstructions) &&
-            s.apiInstructionsVersion <= previousDeliveredApiVersion
-          ) {
-            s.apiInstructionsVersion = previousDeliveredApiVersion + 1
+          s.pendingLegacyContextRebaseline = previousPendingLegacy
+          s.adoptUnrecordedCatalogBaseline = previousAdoptUnrecordedCatalog
+          s.adoptUnrecordedApiBaseline = previousAdoptUnrecordedApi
+          s.lastCheckpointStepIdx = previousCheckpointIdx
+          if (this.syncCheckpointAdvancement(s, s.acpSessionId)) {
+            shouldPersistContextSync = true
+          }
+          if (s.codeModeEnabled && s.systemPromptAppendSupported) {
+            const liveListEndpoint = this.hasLiveApiInstructionsEndpoint()
+            const shouldRetryLiveList = liveListEndpoint && !launch.appliedApiFromLiveList
+            const canCompareApi =
+              launch.appliedApiFromLiveList || (!liveListEndpoint && s.contextSnapshot !== undefined)
+            if (
+              (shouldRetryLiveList ||
+                (canCompareApi &&
+                  !apiInstructionHashesEqual(
+                    previousDeliveredApi,
+                    hashApiInstructionEntries(launch.appliedApiInstructions),
+                  ))) &&
+              s.apiInstructionsVersion <= previousDeliveredApiVersion
+            ) {
+              s.apiInstructionsVersion = previousDeliveredApiVersion + 1
+            }
+          }
+        } else if (resumedExisting) {
+          const persisted =
+            persistedContextSync?.acpSessionId === s.acpSessionId ? persistedContextSync : undefined
+          if (persisted) {
+            s.baselineApiHashes = persisted.baselineApiHashes
+            s.baselineCodeModeCatalog = persisted.baselineCodeModeCatalog
+            s.deliveredApiHashes = persisted.deliveredApiHashes
+            s.deliveredCodeModeCatalog = persisted.deliveredCodeModeCatalog
+            s.pendingLegacyContextRebaseline =
+              previousPendingLegacy || persisted.pendingLegacyContextRebaseline === true
+            s.adoptUnrecordedCatalogBaseline = undefined
+            s.adoptUnrecordedApiBaseline = undefined
+            s.lastCheckpointStepIdx = persisted.lastCheckpointStepIdx
+            s.deliveredApiFromLiveList = false
+            s.deliveredApiInstructionsVersion = 0
+            // Re-check live `entry.list` once on the next prompt to pick up
+            // any per-key drift that happened while the plugin was unloaded.
+            s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
+            if (this.syncCheckpointAdvancement(s, s.acpSessionId)) {
+              shouldPersistContextSync = true
+            }
+          } else {
+            // Legacy pre-v2 session without a recorded `S0` baseline: assume
+            // `agy` already holds its original append and avoid re-sending a
+            // full copy unless a compaction already marked legacy rebaseline.
+            s.baselineApiHashes = undefined
+            s.baselineCodeModeCatalog = undefined
+            s.lastCheckpointStepIdx = this.safeReadCheckpointStepBaseline(s.acpSessionId)
+            if (previousPendingLegacy) {
+              s.deliveredApiHashes = undefined
+              s.deliveredCodeModeCatalog = undefined
+              s.deliveredApiFromLiveList = false
+              s.deliveredApiInstructionsVersion = 0
+              s.pendingLegacyContextRebaseline = true
+              s.adoptUnrecordedCatalogBaseline = undefined
+              s.adoptUnrecordedApiBaseline = undefined
+              s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
+            } else {
+              const catalogFp = s.codeModeEnabled
+                ? fingerprintCodeModeCatalog(launch.effectiveCodeModeCatalog)
+                : undefined
+              s.deliveredCodeModeCatalog = catalogFp
+              s.adoptUnrecordedCatalogBaseline =
+                s.codeModeEnabled && catalogFp === undefined ? true : undefined
+              const liveListEndpoint = this.hasLiveApiInstructionsEndpoint()
+              const hasApiBaseline =
+                s.codeModeEnabled &&
+                s.systemPromptAppendSupported &&
+                (launch.appliedApiFromLiveList || (!liveListEndpoint && s.contextSnapshot !== undefined))
+              s.deliveredApiHashes = hasApiBaseline
+                ? hashApiInstructionEntries(launch.appliedApiInstructions)
+                : undefined
+              s.adoptUnrecordedApiBaseline =
+                s.codeModeEnabled && s.systemPromptAppendSupported && !hasApiBaseline
+                  ? true
+                  : undefined
+              s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
+              s.deliveredApiInstructionsVersion = launch.observedApiVersion
+              if (
+                s.codeModeEnabled &&
+                s.systemPromptAppendSupported &&
+                liveListEndpoint &&
+                !launch.appliedApiFromLiveList
+              ) {
+                s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
+              }
+              s.pendingLegacyContextRebaseline = false
+            }
+            shouldPersistContextSync = true
           }
         } else {
-          s.deliveredCodeModeCatalog = launch.effectiveCodeModeCatalog
-          s.deliveredApiInstructions = launch.appliedApiInstructions
-            ? new Map(launch.appliedApiInstructions)
-            : undefined
-          s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
-          s.deliveredApiInstructionsVersion = launch.observedApiVersion
+          this.installFreshContextBaseline(s, launch, s.acpSessionId, { freshSession })
+          shouldPersistContextSync = true
         }
-        s.acpSessionHasDispatchedPrompt = !freshSession
         s.lastModelId = undefined
         s.lastModeApplied = modeApplied ? mode : undefined
         if (forked || !freshSession || opts?.forkPrompt) {
@@ -4736,6 +5209,9 @@ export class SessionBridgeManager {
             throwIfStale()
           }
           await this.runStorageSet(s.sessionID, s.acpSessionId)
+          if (shouldPersistContextSync) {
+            await this.persistContextSyncState(s, s.acpSessionId)
+          }
         }
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
@@ -4762,11 +5238,8 @@ export class SessionBridgeManager {
           s.acpSessionId = undefined
           s.acpToolsSignature = undefined
           s.systemPromptAppendSupported = undefined
-          s.deliveredCodeModeCatalog = undefined
           s.acpAttachedServerNames = undefined
-          s.deliveredApiInstructions = undefined
-          s.deliveredApiFromLiveList = undefined
-          s.deliveredApiInstructionsVersion = 0
+          this.clearContextSyncState(s)
           s.acpSessionHasDispatchedPrompt = undefined
           s.nativeCompactSupported = undefined
         } else if (!s.proc) {
@@ -4838,11 +5311,8 @@ export class SessionBridgeManager {
     this.releaseSessionLease(exitedAcpSid, s)
     s.acpToolsSignature = undefined
     s.systemPromptAppendSupported = undefined
-    s.deliveredCodeModeCatalog = undefined
     s.acpAttachedServerNames = undefined
-    s.deliveredApiInstructions = undefined
-    s.deliveredApiFromLiveList = undefined
-    s.deliveredApiInstructionsVersion = 0
+    this.clearContextSyncState(s, { preservePendingLegacy: true })
     s.acpSessionHasDispatchedPrompt = undefined
     s.nativeCompactSupported = undefined
     s.lastModelId = undefined
@@ -5572,6 +6042,8 @@ export class SessionBridgeManager {
           const sid = s.acpSessionId
           s.proc = undefined
           s.acpSessionId = undefined
+          this.clearContextSyncState(s)
+          s.acpSessionHasDispatchedPrompt = undefined
           s.lastModelId = undefined
           s.lastModeApplied = undefined
           s.settlingPrompt = undefined
@@ -6937,6 +7409,8 @@ export class SessionBridgeManager {
               bridge.activeProcs.delete(settlingProc)
               s.proc = undefined
               s.acpSessionId = undefined
+              bridge.clearContextSyncState(s)
+              s.acpSessionHasDispatchedPrompt = undefined
               // Drop cached model/mode targets so the replacement proc below
               // is (re)configured instead of inheriting the wedged state.
               s.lastModelId = undefined
@@ -7184,23 +7658,77 @@ export class SessionBridgeManager {
                 stripCompactionCheckpoint,
                 mediaCapabilities,
               })
+          options.abortSignal?.throwIfAborted()
+          if (isStaleInstall() || s.resetLock) throw new StaleAcpStartError()
+          // Detect any internal `agy` auto-compaction (`step_type = 23`
+          // CHECKPOINT) that occurred outside our own `runNativeCompact()` call
+          // and revert `D_cur` back to `S0` before computing deltas.
+          if (
+            !hadFreshStart &&
+            s.acpSessionHasDispatchedPrompt &&
+            bridge.syncCheckpointAdvancement(s, acpSessionId)
+          ) {
+            void bridge.persistContextSyncState(s, acpSessionId)
+          }
           const observedApiVersion = s.apiInstructionsVersion
-          const liveApi = s.codeModeEnabled && bridge.procSupportsSystemPromptAppend(proc) &&
-            bridge.isApiInstructionsDirty(s) ? await bridge.fetchLiveApiInstructions(s) : undefined
+          const legacyRebaseline = s.pendingLegacyContextRebaseline === true
+          let liveApi: ReadonlyMap<string, string> | undefined
+          let liveApiFromLiveList = false
+          if (
+            s.codeModeEnabled &&
+            bridge.procSupportsSystemPromptAppend(proc) &&
+            (legacyRebaseline ||
+              s.adoptUnrecordedApiBaseline === true ||
+              bridge.isApiInstructionsDirty(s))
+          ) {
+            if (bridge.hasLiveApiInstructionsEndpoint()) {
+              const fetched = await bridge.fetchLiveApiInstructions(s)
+              if (fetched !== undefined) {
+                liveApi = fetched
+                liveApiFromLiveList = true
+              }
+            } else if (s.contextSnapshot !== undefined) {
+              liveApi = s.contextSnapshot.initialApiInstructions ?? new Map()
+              liveApiFromLiveList = false
+            }
+          }
           const liveCodeModeCatalog = s.codeModeEnabled
             ? bridge.liveCodeModeCatalogForSession(s)
             : undefined
-          const codeModeCatalogDelta = s.codeModeEnabled
-            ? buildCodeModeCatalogDelta(s.deliveredCodeModeCatalog, liveCodeModeCatalog)
-            : undefined
+          const liveCodeModeCatalogFp = fingerprintCodeModeCatalog(liveCodeModeCatalog)
+          const adoptUnrecordedCatalog =
+            !legacyRebaseline &&
+            s.adoptUnrecordedCatalogBaseline === true &&
+            s.deliveredCodeModeCatalog === undefined &&
+            liveCodeModeCatalogFp !== undefined
+          const codeModeCatalogDelta =
+            s.codeModeEnabled && !adoptUnrecordedCatalog
+              ? buildCodeModeCatalogDeltaFromFingerprint(
+                  s.deliveredCodeModeCatalog,
+                  liveCodeModeCatalog,
+                )
+              : undefined
+          // Only clear a legacy unknown-baseline rebaseline once every
+          // applicable payload was actually available; transient failures retry.
+          const legacyRebaselineCovered =
+            !legacyRebaseline ||
+            ((!s.codeModeEnabled ||
+              !bridge.procSupportsSystemPromptAppend(proc) ||
+              liveApi !== undefined) &&
+              (!s.codeModeEnabled ||
+                !s.contextSnapshot?.rawCodeModeCatalog ||
+                liveCodeModeCatalogFp !== undefined))
           options.abortSignal?.throwIfAborted()
           if (isStaleInstall() || s.resetLock) throw new StaleAcpStartError()
           return {
             blocks,
             liveApi,
+            liveApiFromLiveList,
             observedApiVersion,
+            legacyRebaseline,
+            legacyRebaselineCovered,
             useHandoff,
-            liveCodeModeCatalog,
+            liveCodeModeCatalogFp,
             codeModeCatalogDelta,
           }
         }
@@ -7243,18 +7771,64 @@ export class SessionBridgeManager {
               turn.promptActivity = false
               turn.allPromptsHadUsage = true
               if (!persistsHandoff) s.pendingFreshHandoff = undefined
+              let contextSyncChanged = false
+              let clearedLegacyRebaseline = false
               if (request.liveApi !== undefined) {
-                const delta = buildApiInstructionsDelta(s.deliveredApiInstructions, request.liveApi)
-                if (delta) blocks.unshift({ type: "text", text: delta })
-                s.deliveredApiInstructions = new Map(request.liveApi)
-                s.deliveredApiFromLiveList = true
+                const nextApiHashes = hashApiInstructionEntries(request.liveApi)
+                const adoptUnrecordedApi =
+                  !request.legacyRebaseline &&
+                  s.adoptUnrecordedApiBaseline === true &&
+                  s.deliveredApiHashes === undefined
+                const apiDelta = adoptUnrecordedApi
+                  ? undefined
+                  : request.legacyRebaseline
+                    ? buildApiInstructionsBaseline(request.liveApi)
+                    : buildApiInstructionsDeltaFromHashes(s.deliveredApiHashes, request.liveApi)
+                if (apiDelta) blocks.unshift({ type: "text", text: apiDelta })
+                if (!apiInstructionHashesEqual(s.deliveredApiHashes, nextApiHashes)) {
+                  contextSyncChanged = true
+                }
+                s.deliveredApiHashes = nextApiHashes
+                s.deliveredApiFromLiveList = request.liveApiFromLiveList
                 s.deliveredApiInstructionsVersion = request.observedApiVersion
+                s.adoptUnrecordedApiBaseline = undefined
+              } else if (
+                s.adoptUnrecordedApiBaseline === true &&
+                !bridge.hasLiveApiInstructionsEndpoint() &&
+                s.contextSnapshot !== undefined
+              ) {
+                s.adoptUnrecordedApiBaseline = undefined
+                if (s.deliveredApiHashes === undefined) {
+                  s.deliveredApiHashes = {}
+                  contextSyncChanged = true
+                }
               }
               if (request.codeModeCatalogDelta) {
                 blocks.unshift({ type: "text", text: request.codeModeCatalogDelta })
               }
-              if (request.liveCodeModeCatalog !== undefined) {
-                s.deliveredCodeModeCatalog = request.liveCodeModeCatalog
+              if (request.liveCodeModeCatalogFp !== undefined) {
+                if (
+                  !codeModeCatalogFingerprintsEqual(
+                    s.deliveredCodeModeCatalog,
+                    request.liveCodeModeCatalogFp,
+                  )
+                ) {
+                  contextSyncChanged = true
+                }
+                s.deliveredCodeModeCatalog = request.liveCodeModeCatalogFp
+                s.adoptUnrecordedCatalogBaseline = undefined
+              } else if (s.adoptUnrecordedCatalogBaseline === true && s.contextSnapshot !== undefined) {
+                s.adoptUnrecordedCatalogBaseline = undefined
+              }
+              if (request.legacyRebaseline && request.legacyRebaselineCovered) {
+                s.pendingLegacyContextRebaseline = false
+                clearedLegacyRebaseline = true
+                contextSyncChanged = true
+              }
+              if (contextSyncChanged && !persistsHandoff) {
+                void bridge.persistContextSyncState(s, attemptId, {
+                  allowClear: clearedLegacyRebaseline,
+                })
               }
               if (sendsPreamble) {
                 s.pendingPreambleSessionId = undefined
@@ -7310,6 +7884,7 @@ export class SessionBridgeManager {
                     if (acceptedHandoff) {
                       if (s.forkNeedsStorageProof) await bridge.persistReadyFork(sessionID, attemptId)
                       await bridge.runStorageSet(sessionID, attemptId)
+                      await bridge.persistContextSyncState(s, attemptId)
                     }
                     if (sendsPreamble) await bridge.runPreambleDeliveredSet(sessionID, attemptId)
                   })()
@@ -7442,6 +8017,8 @@ export class SessionBridgeManager {
                       tornDownSid = s.acpSessionId
                       s.proc = undefined
                       s.acpSessionId = undefined
+                      bridge.clearContextSyncState(s)
+                      s.acpSessionHasDispatchedPrompt = undefined
                       void bridge.runStorageRemove(sessionID)
                     }
                     s.lastModelId = undefined

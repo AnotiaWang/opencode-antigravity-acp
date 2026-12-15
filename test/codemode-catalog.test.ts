@@ -7,8 +7,12 @@ import path from "node:path"
 import { AcpProcess, supportsAcpSystemPromptAppend } from "../src/acp-client.js"
 import {
   CODEMODE_BRIDGE_HEADER,
+  buildCodeModeCatalogDelta,
+  buildCodeModeCatalogDeltaFromFingerprint,
+  codeModeCatalogFingerprintsEqual,
   extractCoreCodeModeCatalog,
   filterCodeModeCatalog,
+  fingerprintCodeModeCatalog,
   normalizeCodeModeNamespace,
   summarizeCodeModeNamespaces,
 } from "../src/codemode-catalog.js"
@@ -1415,5 +1419,38 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
     } finally {
       await bridge.disposeAll()
     }
+  })
+
+  test("fingerprintCodeModeCatalog and buildCodeModeCatalogDeltaFromFingerprint match buildCodeModeCatalogDelta without storing plaintext", () => {
+    const cat1 = [
+      "# Code Mode",
+      "## Code Mode tools (call only inside `execute`)",
+      "- figma (50 tools, 1 shown)",
+      "  - tools.figma.get_file(args: { fileKey: string }): Promise<unknown>",
+      "- opencode (6 tools)",
+      "  - tools.opencode.worktree_list(): Promise<unknown>",
+    ].join("\n")
+    const cat2 = [
+      "# Code Mode",
+      "## Code Mode tools (call only inside `execute`)",
+      "- cloudbase (34 tools, none shown)",
+      "- opencode (7 tools)",
+      "  - tools.opencode.worktree_list(): Promise<unknown>",
+      "  - tools.opencode.models_search(): Promise<unknown>",
+    ].join("\n")
+
+    const fp1 = fingerprintCodeModeCatalog(cat1)
+    const fp2 = fingerprintCodeModeCatalog(cat2)
+    expect(fp1).toBeDefined()
+    expect(fp2).toBeDefined()
+    expect(codeModeCatalogFingerprintsEqual(fp1, fingerprintCodeModeCatalog(cat1))).toBe(true)
+    expect(codeModeCatalogFingerprintsEqual(fp1, fp2)).toBe(false)
+    expect(buildCodeModeCatalogDeltaFromFingerprint(fp1, cat1)).toBeUndefined()
+    expect(buildCodeModeCatalogDeltaFromFingerprint(undefined, cat1)).toBe(
+      buildCodeModeCatalogDelta(undefined, cat1),
+    )
+    expect(buildCodeModeCatalogDeltaFromFingerprint(fp1, cat2)).toBe(
+      buildCodeModeCatalogDelta(cat1, cat2),
+    )
   })
 })

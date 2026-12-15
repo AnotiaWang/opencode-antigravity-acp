@@ -1,5 +1,21 @@
+import { createHash } from "node:crypto"
+
 export const CODEMODE_BRIDGE_HEADER =
   "Note: In the `# Code Mode` section below, `execute` refers to the `oc` MCP server's `execute` tool, and `search(...)` is a global helper function called inside `execute`."
+
+export interface CodeModeCatalogNamespaceFingerprint {
+  readonly name: string
+  readonly hash: string
+}
+
+export interface CodeModeCatalogFingerprint {
+  readonly hash: string
+  readonly namespaces: Readonly<Record<string, CodeModeCatalogNamespaceFingerprint>>
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text).digest("hex")
+}
 
 const SESSION_MOVE_LINE_RE = /\bsession[._]move\b/i
 const STANDALONE_SESSION_MOVE_RE = /\bsession_move\b|\btools\.opencode\.session[._]move\b/i
@@ -416,6 +432,61 @@ function parseCodeModeNamespaceBlocks(catalog: string): Map<string, ParsedCodeMo
   return blocks
 }
 
+function formatCodeModeCatalogDeltaChunks(
+  added: readonly string[],
+  updated: readonly string[],
+  removed: readonly string[],
+  fullNext: string,
+): string {
+  const chunks: string[] = []
+  const additions = [...added, ...updated]
+  if (additions.length > 0) {
+    chunks.push(
+      [
+        "The Code Mode tool catalog has changed. The following namespaces are now available (call them inside `execute`):",
+        "",
+        additions.join("\n\n"),
+      ].join("\n"),
+    )
+  }
+  if (removed.length > 0) {
+    chunks.push(
+      `The following Code Mode namespaces are no longer available: ${removed.join(", ")}. Disregard their previous tool signatures.`,
+    )
+  }
+  if (chunks.length === 0) {
+    return `The Code Mode tool catalog has changed and supersedes the previous catalog:\n\n${fullNext}`
+  }
+  return chunks.join("\n\n")
+}
+
+/**
+ * Computes a compact, plaintext-free SHA-256 fingerprint of a filtered Code
+ * Mode catalog (overall hash + per-namespace block hashes) for durable sync.
+ */
+export function fingerprintCodeModeCatalog(
+  catalog: string | undefined,
+): CodeModeCatalogFingerprint | undefined {
+  const trimmed = catalog?.trim()
+  if (!trimmed) return undefined
+  const blocks = parseCodeModeNamespaceBlocks(trimmed)
+  const namespaces: Record<string, CodeModeCatalogNamespaceFingerprint> = {}
+  for (const key of [...blocks.keys()].sort()) {
+    const block = blocks.get(key)!
+    namespaces[key] = { name: block.name, hash: sha256Hex(block.text) }
+  }
+  return { hash: sha256Hex(trimmed), namespaces }
+}
+
+export function codeModeCatalogFingerprintsEqual(
+  a: CodeModeCatalogFingerprint | undefined,
+  b: CodeModeCatalogFingerprint | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.hash === b.hash
+}
+
 /**
  * Builds a concise mid-session prompt delta when the effective Code Mode
  * catalog changes for a live ACP session. Catalog updates are delivered as
@@ -447,24 +518,39 @@ export function buildCodeModeCatalogDelta(
     if (!nextBlocks.has(key)) removed.push(block.name)
   }
 
-  const chunks: string[] = []
-  const additions = [...added, ...updated]
-  if (additions.length > 0) {
-    chunks.push(
-      [
-        "The Code Mode tool catalog has changed. The following namespaces are now available (call them inside `execute`):",
-        "",
-        additions.join("\n\n"),
-      ].join("\n"),
-    )
+  return formatCodeModeCatalogDeltaChunks(added, updated, removed, next)
+}
+
+/**
+ * Computes the same namespace-level delta as `buildCodeModeCatalogDelta`
+ * (with removed namespace names normalized into sorted order), comparing
+ * `current` against a persisted `CodeModeCatalogFingerprint` so reloads and
+ * post-compaction diffs need not store plaintext catalog bodies.
+ */
+export function buildCodeModeCatalogDeltaFromFingerprint(
+  previous: CodeModeCatalogFingerprint | undefined,
+  current: string | undefined,
+): string | undefined {
+  const next = current?.trim()
+  if (!next) return undefined
+  if (!previous) {
+    return `The Code Mode tool catalog is now available and supersedes any earlier catalog:\n\n${next}`
   }
-  if (removed.length > 0) {
-    chunks.push(
-      `The following Code Mode namespaces are no longer available: ${removed.join(", ")}. Disregard their previous tool signatures.`,
-    )
+  const nextHash = sha256Hex(next)
+  if (previous.hash === nextHash) return undefined
+
+  const nextBlocks = parseCodeModeNamespaceBlocks(next)
+  const added: string[] = []
+  const updated: string[] = []
+  const removed: string[] = []
+  for (const [key, block] of nextBlocks) {
+    const old = Object.hasOwn(previous.namespaces, key) ? previous.namespaces[key] : undefined
+    if (!old) added.push(block.text)
+    else if (old.hash !== sha256Hex(block.text)) updated.push(block.text)
   }
-  if (chunks.length === 0) {
-    return `The Code Mode tool catalog has changed and supersedes the previous catalog:\n\n${next}`
+  for (const [key, old] of Object.entries(previous.namespaces)) {
+    if (!nextBlocks.has(key)) removed.push(old.name)
   }
-  return chunks.join("\n\n")
+
+  return formatCodeModeCatalogDeltaChunks(added, updated, removed, next)
 }

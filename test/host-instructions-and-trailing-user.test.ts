@@ -8,10 +8,14 @@ import {
   buildThinAcpPromptBlocks,
 } from "../src/history-sanitizer.js"
 import {
+  apiInstructionHashesEqual,
   apiInstructionsSignature,
+  buildApiInstructionsBaseline,
   buildApiInstructionsDelta,
+  buildApiInstructionsDeltaFromHashes,
   extractApiInstructionsFromSystem,
   hasApiInstructionDelta,
+  hashApiInstructionEntries,
   normalizeApiInstructionEntries,
   renderApiInstructionBlock,
   renderApiInstructionsAppend,
@@ -90,9 +94,11 @@ function makeMockCtx(opts?: {
 function makeFakeProc(opts?: {
   readonly supportsAppend?: boolean
   readonly resumeSucceeds?: boolean
+  readonly nativeCompact?: boolean
 }) {
   const supportsAppend = opts?.supportsAppend ?? true
   const resumeSucceeds = opts?.resumeSucceeds ?? false
+  const nativeCompact = opts?.nativeCompact ?? false
   let sessionSeq = 0
   const newSessionCalls: Array<{
     readonly cwd: string
@@ -109,7 +115,11 @@ function makeFakeProc(opts?: {
 
   const proc: any = {
     isClosed: false,
+    get agentVersion() {
+      return nativeCompact ? "1.5.30" : undefined
+    },
     supportsSystemPromptAppend: () => supportsAppend,
+    supportsNativeCompactVersion: () => nativeCompact,
     agentCapabilities: supportsAppend
       ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
       : {},
@@ -144,6 +154,14 @@ function makeFakeProc(opts?: {
     setConfigOption: async () => undefined,
     prompt: async (sessionId: string, blocks: readonly any[]) => {
       promptCalls.push({ sessionId, blocks })
+      const text = blocks
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
+        .join("\n")
+        .trim()
+      if (nativeCompact && text === "/compact") {
+        return { stopReason: "end_turn" }
+      }
       return { stopReason: "end_turn" }
     },
     cancel: async () => undefined,
@@ -246,6 +264,45 @@ describe("host-instructions helpers (api/* extraction, rendering, and diffing)",
     expect(delta).toContain('<context key="openchamber.memory">')
     expect(delta).not.toContain("openchamber.lead\"")
     expect(delta).not.toContain(LEAD_VALUE)
+  })
+
+  test("buildApiInstructionsDeltaFromHashes matches buildApiInstructionsDelta without storing plaintext", () => {
+    const prev = normalizeApiInstructionEntries([
+      { key: "openchamber.checkout", value: CHECKOUT_V1 },
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ])
+    const next = normalizeApiInstructionEntries([
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      { key: "openchamber.memory", value: MEMORY_VALUE },
+    ])
+
+    const prevHashes = hashApiInstructionEntries(prev)
+    const nextHashes = hashApiInstructionEntries(next)
+    expect(apiInstructionHashesEqual(prevHashes, hashApiInstructionEntries(prev))).toBe(true)
+    expect(apiInstructionHashesEqual(prevHashes, nextHashes)).toBe(false)
+    expect(buildApiInstructionsDeltaFromHashes(prevHashes, prev)).toBeUndefined()
+    expect(buildApiInstructionsDeltaFromHashes(prevHashes, next)).toBe(
+      buildApiInstructionsDelta(prev, next),
+    )
+  })
+
+  test("buildApiInstructionsBaseline renders all current entries once with a restore header", () => {
+    const entries = normalizeApiInstructionEntries([
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.memory", value: MEMORY_VALUE },
+    ])
+    const baseline = buildApiInstructionsBaseline(entries)
+    expect(baseline).toBeDefined()
+    expect(baseline).toContain("restored after compaction and supersedes any earlier copies")
+    expect(baseline).toContain('<context key="openchamber.lead">')
+    expect(baseline).toContain(LEAD_VALUE)
+    expect(baseline).toContain('<context key="openchamber.memory">')
+    expect(baseline).toContain(MEMORY_VALUE)
+    expect(baseline?.indexOf("openchamber.lead")).toBeLessThan(baseline!.indexOf("openchamber.memory"))
+    expect(buildApiInstructionsBaseline(undefined)).toBeUndefined()
+    expect(buildApiInstructionsBaseline(new Map())).toBeUndefined()
   })
 
   test("hasApiInstructionDelta matches only api/* keys", () => {
@@ -380,6 +437,1370 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
       )
 
       expect(procs[0].promptCalls[2].blocks).toEqual([{ type: "text", text: "Next step" }])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("native /compact keeps S0 untouched (zero duplicate tokens when unchanged) and restores ONLY diff(S0, Live) for pre-compact changes and removals", async () => {
+    const SAMPLE_CODEMODE_CATALOG_V2 = `${SAMPLE_CODEMODE_CATALOG}\n- figma (10 tools, none shown) // Figma design tools`
+    let liveEntries = [
+      { key: "openchamber.checkout", value: CHECKOUT_V1 },
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, nativeCompact: true })
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      const sid = "ses-compact-dual-baseline"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+
+      // Turn 1: S0 delivered via systemPrompt.append
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Turn 1" }])
+
+      // Compact #1 with ZERO drift since S0: agy keeps S0 in system prompt,
+      // so Turn 2 MUST NOT duplicate unchanged api/* or Code Mode catalog.
+      const compact1 = await bridge.compactSession(sid, { fallbackSummary: "fallback 1" })
+      expect(compact1.compactedNative).toBe(true)
+      expect(procs[0].promptCalls[1].blocks.map((b: any) => b.text).join("\n")).toBe("/compact")
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[2].blocks).toEqual([{ type: "text", text: "Turn 2" }])
+
+      // Mid-session changes BEFORE Compact #2: lead-brief updated, checkout removed,
+      // memory added, and Code Mode catalog gains `figma`.
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+        { key: "openchamber.memory", value: MEMORY_VALUE },
+      ]
+      bridge.markApiInstructionsDirty(sid)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG_V2,
+        apiInstructions: normalizeApiInstructionEntries([
+          { key: "openchamber.checkout", value: CHECKOUT_V1 },
+          { key: "openchamber.lead", value: LEAD_VALUE },
+          { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+        ]),
+      })
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[3].blocks.length).toBeGreaterThan(1)
+
+      // Compact #2 drops Turn 3's <USER_REQUEST> deltas while agy still holds S0!
+      const compact2 = await bridge.compactSession(sid, { fallbackSummary: "fallback 2" })
+      expect(compact2.compactedNative).toBe(true)
+
+      // Turn 4 (no further changes after Compact #2): must re-send ONLY diff(S0, Live)
+      // — updated lead-brief, removed checkout invalidation, added memory, added figma —
+      // WITHOUT duplicating unchanged openchamber.lead or unchanged Code Mode namespaces.
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 4" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+
+      const turn4Blocks = procs[0].promptCalls[5].blocks
+      const turn4Prelude = turn4Blocks
+        .slice(0, -1)
+        .map((b: any) => b.text)
+        .join("\n")
+      expect(turn4Blocks.at(-1)).toEqual({ type: "text", text: "Turn 4" })
+      expect(turn4Prelude).toContain(
+        'The context under "openchamber.lead-brief" changed and supersedes the previous value:',
+      )
+      expect(turn4Prelude).toContain(LEAD_BRIEF_V2)
+      expect(turn4Prelude).toContain(
+        'The context under "openchamber.checkout" no longer applies. Disregard it.',
+      )
+      expect(turn4Prelude).toContain('<context key="openchamber.memory">')
+      expect(turn4Prelude).toContain(MEMORY_VALUE)
+      expect(turn4Prelude).not.toContain(LEAD_VALUE)
+      expect(turn4Prelude).toContain("- figma (10 tools, none shown)")
+      expect(turn4Prelude).not.toContain("- openchamber (1 tool, none shown)")
+      expect(turn4Prelude).not.toContain("restored after compaction")
+
+      // Turn 5 returns to zero-delta steady state.
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 5" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[6].blocks).toEqual([{ type: "text", text: "Turn 5" }])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("detects agy internal auto-compaction via step_type=23 checkpoint advancement and restores diff(S0, Live)", async () => {
+    let liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    let checkpointIdx = -1
+    const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      const sid = "ses-agy-auto-compact"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+
+      // Mid-session delta: lead-brief updates V1 -> V2
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      ]
+      bridge.markApiInstructionsDirty(sid)
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[1].blocks[0].text).toContain(LEAD_BRIEF_V2)
+
+      // agy internally writes a CHECKPOINT step (no plugin /compact call)
+      checkpointIdx = 453
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn3Blocks = procs[0].promptCalls[2].blocks
+      expect(turn3Blocks).toHaveLength(2)
+      expect(turn3Blocks[0].text).toContain(LEAD_BRIEF_V2)
+      expect(turn3Blocks[0].text).not.toContain(LEAD_VALUE)
+      expect(turn3Blocks[0].text).not.toContain("# Code Mode")
+      expect(turn3Blocks[1]).toEqual({ type: "text", text: "Turn 3" })
+
+      // Next turn with unchanged checkpointIdx sends only the user message.
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 4" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[3].blocks).toEqual([{ type: "text", text: "Turn 4" }])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("session.compaction.ended reconciles refreshed api/* entries without duplicating unchanged context", async () => {
+    let liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      const sid = "ses-compaction-ended-reconcile"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Turn 1" }])
+
+      // Another compaction hook refreshed lead-brief without emitting instructions.updated
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      ]
+      bridge.handleCompactionEnded(sid, "external summary")
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn2Blocks = procs[0].promptCalls[1].blocks
+      expect(turn2Blocks).toHaveLength(2)
+      expect(turn2Blocks[0].text).toContain(LEAD_BRIEF_V2)
+      expect(turn2Blocks[0].text).not.toContain(LEAD_VALUE)
+      expect(turn2Blocks[0].text).not.toContain("# Code Mode")
+      expect(turn2Blocks[1]).toEqual({ type: "text", text: "Turn 2" })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("fresh bridge resume after a native /compact restores ONLY diff(S0, Live) from durable v2 sync record", async () => {
+    let liveEntries = [
+      { key: "openchamber.checkout", value: CHECKOUT_V1 },
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs1: any[] = []
+    const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, nativeCompact: true })
+        procs1.push(p)
+        return p
+      },
+    })
+    const sid = "ses-compact-reload"
+    try {
+      bridge1.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm1 = bridge1.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm1.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      // Update lead-brief and remove checkout before compacting
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      ]
+      bridge1.markApiInstructionsDirty(sid)
+      await readAllParts(
+        (
+          await lm1.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const compact = await bridge1.compactSession(sid, { fallbackSummary: "fallback" })
+      expect(compact.compactedNative).toBe(true)
+    } finally {
+      await bridge1.disposeAll()
+    }
+
+    // Simulate a plugin reload: new bridge, same persisted ACP session id and v2 sync record.
+    const procs2: any[] = []
+    const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true })
+        procs2.push(p)
+        return p
+      },
+    })
+    try {
+      bridge2.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm2.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+
+      expect(procs2[0].resumeSessionCalls).toHaveLength(1)
+      expect(procs2[0].resumeSessionCalls[0].systemPromptAppend).toBeUndefined()
+      const blocks = procs2[0].promptCalls[0].blocks
+      expect(blocks).toHaveLength(2)
+      expect(blocks[0].text).toContain(LEAD_BRIEF_V2)
+      expect(blocks[0].text).toContain(
+        'The context under "openchamber.checkout" no longer applies. Disregard it.',
+      )
+      expect(blocks[0].text).not.toContain(LEAD_VALUE)
+      expect(blocks[0].text).not.toContain("# Code Mode")
+      expect(blocks[1]).toEqual({ type: "text", text: "Turn 3" })
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+
+  test("fresh bridge resume sends ONLY per-key delta when host context drifted while unloaded", async () => {
+    let liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs1: any[] = []
+    const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true })
+        procs1.push(p)
+        return p
+      },
+    })
+    const sid = "ses-reload-drift"
+    try {
+      bridge1.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm1 = bridge1.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm1.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+    } finally {
+      await bridge1.disposeAll()
+    }
+
+    liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+    ]
+    const procs2: any[] = []
+    const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true })
+        procs2.push(p)
+        return p
+      },
+    })
+    try {
+      bridge2.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm2.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+
+      expect(procs2[0].resumeSessionCalls).toHaveLength(1)
+      const blocks = procs2[0].promptCalls[0].blocks
+      expect(blocks).toHaveLength(2)
+      expect(blocks[0].text).toContain(
+        'The context under "openchamber.lead-brief" changed and supersedes the previous value:',
+      )
+      expect(blocks[0].text).toContain(LEAD_BRIEF_V2)
+      expect(blocks[0].text).not.toContain(LEAD_BRIEF_V1)
+      expect(blocks[0].text).not.toContain(LEAD_VALUE)
+      expect(blocks[0].text).not.toContain("# Code Mode")
+      expect(blocks[1]).toEqual({ type: "text", text: "Turn 2" })
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+
+  test("cold resume before context hook (warmSession) does NOT falsely treat empty catalog as drift or duplicate Code Mode", async () => {
+    const liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    // Part A: v2 persisted session warmed before context hook arrives
+    {
+      const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+      const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+        discoverAgyMcps: () => [],
+        createProc: () => makeFakeProc({ supportsAppend: true }),
+      })
+      const sid = "ses-cold-warm-v2"
+      try {
+        bridge1.updateContextSnapshot(sid, {
+          systemText: "",
+          agent: "build",
+          tools: { execute: { description: "Run JS", input: { type: "object" } } },
+          codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+          apiInstructions: normalizeApiInstructionEntries(liveEntries),
+        })
+        const lm1 = bridge1.createLanguageModel("gemini-4-neon")
+        await readAllParts(
+          (
+            await lm1.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+      } finally {
+        await bridge1.disposeAll()
+      }
+
+      const procs2: any[] = []
+      const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+        discoverAgyMcps: () => [],
+        createProc: () => {
+          const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true })
+          procs2.push(p)
+          return p
+        },
+      })
+      try {
+        // Warm BEFORE context hook runs (contextSnapshot is undefined!)
+        await bridge2.warmSession(sid)
+        for (let i = 0; i < 30 && procs2[0]?.resumeSessionCalls.length !== 1; i++) {
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        expect(procs2[0].resumeSessionCalls).toHaveLength(1)
+
+        // Now context hook arrives with unchanged api/* and Code Mode catalog
+        bridge2.updateContextSnapshot(sid, {
+          systemText: "",
+          agent: "build",
+          tools: { execute: { description: "Run JS", input: { type: "object" } } },
+          codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+          apiInstructions: normalizeApiInstructionEntries(liveEntries),
+        })
+        const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+        await readAllParts(
+          (
+            await lm2.doStream({
+              prompt: [
+                { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: "Done." }],
+                  providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+                },
+                { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+              ],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+        // Zero false drift, zero duplicate catalog or api/* baseline!
+        expect(procs2[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Turn 2" }])
+      } finally {
+        await bridge2.disposeAll()
+      }
+    }
+
+    // Part B: legacy pre-v2 session without context-sync record warmed before context hook
+    // (both with and without entry.list API)
+    for (const includeInstructionsApi of [true, false]) {
+      const { ctx, storage } = makeMockCtx(
+        includeInstructionsApi
+          ? { liveEntries: () => liveEntries }
+          : { includeInstructionsApi: false },
+      )
+      const sid = `ses-cold-warm-legacy-${includeInstructionsApi ? "live" : "nolive"}`
+      storage.set(`antigravity-acp:session:${sid}`, `acp-legacy-warm-${includeInstructionsApi ? 1 : 2}`)
+      const procs: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+        discoverAgyMcps: () => [],
+        createProc: () => {
+          const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true })
+          procs.push(p)
+          return p
+        },
+      })
+      try {
+        await bridge.warmSession(sid)
+        for (let i = 0; i < 30 && procs[0]?.resumeSessionCalls.length !== 1; i++) {
+          await new Promise((r) => setTimeout(r, 10))
+        }
+        expect(procs[0].resumeSessionCalls).toHaveLength(1)
+
+        bridge.updateContextSnapshot(sid, {
+          systemText: "",
+          agent: "build",
+          tools: { execute: { description: "Run JS", input: { type: "object" } } },
+          codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+          apiInstructions: normalizeApiInstructionEntries(liveEntries),
+        })
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        await readAllParts(
+          (
+            await lm.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+        expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Turn 1" }])
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+  })
+
+  test("legacy session without recorded S0 baseline falls back to a one-time conservative refresh after /compact", async () => {
+    const liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+    ]
+    const { ctx, storage } = makeMockCtx({ liveEntries: () => liveEntries })
+    const sid = "ses-legacy-compact"
+    storage.set(`antigravity-acp:session:${sid}`, "acp-legacy-compact-1")
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true, nativeCompact: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      const compact = await bridge.compactSession(sid, { fallbackSummary: "fallback" })
+      expect(compact.compactedNative).toBe(true)
+
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn1Prelude = procs[0].promptCalls[1].blocks
+        .slice(0, -1)
+        .map((b: any) => b.text)
+        .join("\n")
+      expect(turn1Prelude).toContain("restored after compaction and supersedes any earlier copies")
+      expect(turn1Prelude).toContain(LEAD_BRIEF_V2)
+
+      // Next turn returns to normal delta-only mode.
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[2].blocks).toEqual([{ type: "text", text: "Turn 2" }])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("updateContextSnapshot self-heals when input.system api/* epoch changes without a session.instructions.updated event", async () => {
+    let liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    const { ctx } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      const sid = "ses-context-hook-self-heal"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Turn 1" }])
+
+      // Event missed, but OpenCode's context hook delivers updated input.system api/* snapshot.
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      ]
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn2Blocks = procs[0].promptCalls[1].blocks
+      expect(turn2Blocks).toHaveLength(2)
+      expect(turn2Blocks[0].text).toContain(LEAD_BRIEF_V2)
+      expect(turn2Blocks[0].text).not.toContain(LEAD_VALUE)
+      expect(turn2Blocks[1]).toEqual({ type: "text", text: "Turn 2" })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("brand-new session initializes checkpoint watermark to -1 even before agy creates its DB, catching first-turn internal auto-compaction", async () => {
+    let liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    // Simulates real `readAgyCheckpointStepBaseline`: DB does not exist yet on session/new.
+    let checkpointIdx: number | undefined = undefined
+    const { ctx, storage } = makeMockCtx({ liveEntries: () => liveEntries })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      const sid = "ses-fresh-uncreated-db-autocompact"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const persisted = JSON.parse(String(storage.get(`antigravity-acp:context-sync:${sid}`)))
+      expect(persisted.lastCheckpointStepIdx).toBe(-1)
+
+      // Mid-turn or Turn 1 internal auto-compaction lands alongside a lead-brief update.
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      ]
+      checkpointIdx = 12
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn2Blocks = procs[0].promptCalls[1].blocks
+      expect(turn2Blocks).toHaveLength(2)
+      expect(turn2Blocks[0].text).toContain(LEAD_BRIEF_V2)
+      expect(turn2Blocks[0].text).not.toContain(LEAD_VALUE)
+      expect(turn2Blocks[1]).toEqual({ type: "text", text: "Turn 2" })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("cold resume of legacy session without S0 baseline triggers conservative refresh when agy auto-compacted while unloaded", async () => {
+    const liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+    ]
+    let checkpointIdx = 5
+    const { ctx, storage } = makeMockCtx({ liveEntries: () => liveEntries })
+    const sid = "ses-legacy-offline-autocompact"
+    storage.set(`antigravity-acp:session:${sid}`, "acp-legacy-offline-1")
+
+    // First resume persists delivered* + lastCheckpointStepIdx=5 (without S0 baseline*).
+    const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: () => makeFakeProc({ supportsAppend: true, resumeSucceeds: true }),
+    })
+    try {
+      bridge1.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm1 = bridge1.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm1.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+    } finally {
+      await bridge1.disposeAll()
+    }
+
+    // While unloaded, agy internally compacts (step_type=23 advances 5 -> 18).
+    checkpointIdx = 18
+    const procs2: any[] = []
+    const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true })
+        procs2.push(p)
+        return p
+      },
+    })
+    try {
+      bridge2.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm2.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const prelude = procs2[0].promptCalls[0].blocks
+        .slice(0, -1)
+        .map((b: any) => b.text)
+        .join("\n")
+      expect(prelude).toContain("restored after compaction and supersedes any earlier copies")
+      expect(prelude).toContain(LEAD_BRIEF_V2)
+      expect(procs2[0].promptCalls[0].blocks.at(-1)).toEqual({ type: "text", text: "Turn 2" })
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+
+  test("transient entry.list failure never regresses mid-epoch api/* back to stale input.system and retries next turn", async () => {
+    const LEAD_BRIEF_V3 = "Goal: v3 brief after transient retry."
+    let liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    let failLiveList = false
+    const { ctx } = makeMockCtx({
+      liveEntries: async () => {
+        if (failLiveList) throw new Error("transient entry.list error")
+        return liveEntries
+      },
+    })
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      const sid = "ses-transient-live-list-fail"
+      // Same-epoch input.system stays frozen at V1.
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+
+      // Mid-epoch update V1 -> V2 delivered via entry.list.
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+      ]
+      bridge.markApiInstructionsDirty(sid)
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[1].blocks[0].text).toContain(LEAD_BRIEF_V2)
+
+      // Turn 3: V2 -> V3 arrives, but entry.list transiently throws.
+      // MUST NOT fall back to frozen V1 snapshot or clear the dirty flag!
+      liveEntries = [
+        { key: "openchamber.lead", value: LEAD_VALUE },
+        { key: "openchamber.lead-brief", value: LEAD_BRIEF_V3 },
+      ]
+      failLiveList = true
+      bridge.markApiInstructionsDirty(sid)
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[2].blocks).toEqual([{ type: "text", text: "Turn 3" }])
+
+      // Turn 4: entry.list recovers without another event -> retries and delivers V3!
+      failLiveList = false
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 4" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[3].blocks).toHaveLength(2)
+      expect(procs[0].promptCalls[3].blocks[0].text).toContain(LEAD_BRIEF_V3)
+      expect(procs[0].promptCalls[3].blocks[1]).toEqual({ type: "text", text: "Turn 4" })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("hosts without entry.list handle empty api/* cleanly (clear legacy rebaseline, emit full removal, and remove stale storage)", async () => {
+    // Part A: legacy session without entry.list and with 0 api/* entries clears pendingLegacyContextRebaseline
+    {
+      const { ctx, storage } = makeMockCtx({ includeInstructionsApi: false })
+      const sid = "ses-nolive-empty-api-legacy"
+      storage.set(`antigravity-acp:session:${sid}`, "acp-nolive-1")
+      const procs: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+        discoverAgyMcps: () => [],
+        createProc: () => {
+          const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true, nativeCompact: true })
+          procs.push(p)
+          return p
+        },
+      })
+      try {
+        const compact = await bridge.compactSession(sid, { fallbackSummary: "fallback" })
+        expect(compact.compactedNative).toBe(true)
+
+        bridge.updateContextSnapshot(sid, {
+          systemText: "",
+          agent: "build",
+          tools: { execute: { description: "Run JS", input: { type: "object" } } },
+          codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        })
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        await readAllParts(
+          (
+            await lm.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+        const internal = (bridge as any).sessions.get(sid)
+        expect(internal.pendingLegacyContextRebaseline).toBe(false)
+        await internal.contextSyncWrite
+        const persisted = JSON.parse(String(storage.get(`antigravity-acp:context-sync:${sid}`)))
+        expect(persisted.pendingLegacyContextRebaseline).toBeUndefined()
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+
+    // Part B: host without entry.list removes ALL api/* entries -> emits disregard notice once
+    {
+      const { ctx } = makeMockCtx({ includeInstructionsApi: false })
+      const sid = "ses-nolive-remove-all-api"
+      const procs: any[] = []
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+        discoverAgyMcps: () => [],
+        createProc: () => {
+          const p = makeFakeProc({ supportsAppend: true })
+          procs.push(p)
+          return p
+        },
+      })
+      try {
+        bridge.updateContextSnapshot(sid, {
+          systemText: "",
+          agent: "build",
+          tools: { execute: { description: "Run JS", input: { type: "object" } } },
+          codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+          apiInstructions: normalizeApiInstructionEntries([
+            { key: "openchamber.checkout", value: CHECKOUT_V1 },
+          ]),
+        })
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        await readAllParts(
+          (
+            await lm.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+        // All api/* entries removed from input.system
+        bridge.updateContextSnapshot(sid, {
+          systemText: "",
+          agent: "build",
+          tools: { execute: { description: "Run JS", input: { type: "object" } } },
+          codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        })
+        await readAllParts(
+          (
+            await lm.doStream({
+              prompt: [
+                { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: "Done." }],
+                  providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+                },
+                { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+              ],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+        expect(procs[0].promptCalls[1].blocks).toHaveLength(2)
+        expect(procs[0].promptCalls[1].blocks[0].text).toContain(
+          'The context under "openchamber.checkout" no longer applies. Disregard it.',
+        )
+        // Turn 3 has zero further delta
+        await readAllParts(
+          (
+            await lm.doStream({
+              prompt: [
+                { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+                {
+                  role: "assistant",
+                  content: [{ type: "text", text: "Done." }],
+                  providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+                },
+                { role: "user", content: [{ type: "text", text: "Turn 3" }] },
+              ],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+        expect(procs[0].promptCalls[2].blocks).toEqual([{ type: "text", text: "Turn 3" }])
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+
+    // Part C: legacy session without append support, catalog, or DB removes stale pendingLegacyContextRebaseline record once cleared
+    {
+      const { ctx, storage } = makeMockCtx({ includeInstructionsApi: false })
+      const sid = "ses-legacy-clear-storage"
+      storage.set(`antigravity-acp:session:${sid}`, "acp-legacy-noappend-1")
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+        discoverAgyMcps: () => [],
+        readCheckpointStepBaseline: () => undefined,
+        createProc: () =>
+          makeFakeProc({ supportsAppend: false, resumeSucceeds: true, nativeCompact: true }),
+      })
+      try {
+        const compact = await bridge.compactSession(sid, { fallbackSummary: "fallback" })
+        expect(compact.compactedNative).toBe(true)
+        expect(storage.get(`antigravity-acp:context-sync:${sid}`)).toContain(
+          '"pendingLegacyContextRebaseline":true',
+        )
+
+        bridge.updateContextSnapshot(sid, {
+          systemText: "",
+          agent: "build",
+          tools: {},
+        })
+        const lm = bridge.createLanguageModel("gemini-4-neon")
+        await readAllParts(
+          (
+            await lm.doStream({
+              prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+              headers: { "x-opencode-session-id": sid },
+            } as any)
+          ).stream,
+        )
+        const internal = (bridge as any).sessions.get(sid)
+        expect(internal.pendingLegacyContextRebaseline).toBe(false)
+        await internal.contextSyncWrite
+        expect(storage.get(`antigravity-acp:context-sync:${sid}`)).toBeUndefined()
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+  })
+
+  test("cold-warmed legacy session clears adoptUnrecorded flags after an empty Turn 1 so Turn 2 delivers newly added api/* and Code Mode catalog", async () => {
+    const { ctx, storage } = makeMockCtx({ includeInstructionsApi: false })
+    const sid = "ses-cold-warm-empty-turn1"
+    storage.set(`antigravity-acp:session:${sid}`, "acp-legacy-empty-turn1")
+    const procs: any[] = []
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-host-instructions-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, resumeSucceeds: true })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      await bridge.warmSession(sid)
+      for (let i = 0; i < 30 && procs[0]?.resumeSessionCalls.length !== 1; i++) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      expect(procs[0].resumeSessionCalls).toHaveLength(1)
+
+      // Turn 1: context hook arrives with NO codeModeCatalog and NO api/* entries.
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: {},
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Turn 1" }])
+
+      // Turn 2: MCP catalog and api/* entry appear for the first time -> MUST be delivered!
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries([
+          { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
+        ]),
+      })
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn2Prelude = procs[0].promptCalls[1].blocks
+        .slice(0, -1)
+        .map((b: any) => b.text)
+        .join("\n")
+      expect(turn2Prelude).toContain(LEAD_BRIEF_V2)
+      expect(turn2Prelude).toContain("# Code Mode")
+      expect(procs[0].promptCalls[1].blocks.at(-1)).toEqual({ type: "text", text: "Turn 2" })
     } finally {
       await bridge.disposeAll()
     }

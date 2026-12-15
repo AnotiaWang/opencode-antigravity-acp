@@ -442,20 +442,30 @@ export default Plugin.define({
         "compaction",
         (input) =>
           Effect.promise(async () => {
-            if (input.result) return
+            const existingSummary = input.result
             const nonNotice = (input.messages as any[]).filter(
               (m) => m?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
             )
             const fallbackSummary = buildLocalCompactionSummary(
               nonNotice.length > 0 ? nonNotice : (input.messages as any[]),
             )
+            // Side effects must run even when another plugin already supplied
+            // the summary: agy still needs native `/compact` so its trajectory
+            // really compacts, and the bridge re-baselines host instructions
+            // afterwards. Keep the other plugin's summary when present.
             const res = await bridge.compactSession(String(input.sessionID), {
               modelID: input.model?.id ? String(input.model.id) : undefined,
               variant: input.model?.variant ? String(input.model.variant) : undefined,
               fallbackSummary,
+              adoptedSummary:
+                existingSummary && typeof existingSummary.summary === "string"
+                  ? existingSummary.summary
+                  : undefined,
             })
-            input.result = {
-              summary: res.summary,
+            if (!existingSummary) {
+              input.result = {
+                summary: res.summary,
+              }
             }
           }),
         { providerID: ACP_PROVIDER_ID as any },

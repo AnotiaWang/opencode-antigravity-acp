@@ -1,8 +1,15 @@
+import { createHash } from "node:crypto"
 import { stripUnsafeInternalLines, UNSAFE_INTERNAL_SIGNATURE } from "./history-sanitizer.js"
 
 export const API_INSTRUCTION_KEY_PREFIX = "api/"
 
+export type ApiInstructionHashes = Readonly<Record<string, string>>
+
 const API_INSTRUCTION_CLOSE = "\n</context>"
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text).digest("hex")
+}
 
 function apiInstructionOpening(key: string): string {
   return `<context key="${key}">\n`
@@ -128,6 +135,47 @@ export function apiInstructionsSignature(
     .join("\0")
 }
 
+/** Computes canonical per-key SHA-256 hashes for a normalized `api/*` map. */
+export function hashApiInstructionEntries(
+  entries: ReadonlyMap<string, string> | undefined,
+): ApiInstructionHashes {
+  if (!entries || entries.size === 0) return {}
+  const hashes: Record<string, string> = {}
+  for (const key of [...entries.keys()].sort()) {
+    const text = entries.get(key)
+    if (text) hashes[key] = sha256Hex(text)
+  }
+  return hashes
+}
+
+export function apiInstructionHashesEqual(
+  a: ApiInstructionHashes | undefined,
+  b: ApiInstructionHashes | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (!Object.hasOwn(b, key) || a[key] !== b[key]) return false
+  }
+  return true
+}
+
+/** Renders trimmed `api/*` entries in canonical key order, joined for prompt use. */
+function renderSortedApiInstructionChunks(
+  entries: ReadonlyMap<string, string> | undefined,
+): string[] {
+  if (!entries || entries.size === 0) return []
+  const chunks: string[] = []
+  for (const key of [...entries.keys()].sort()) {
+    const text = entries.get(key)?.trim()
+    if (text) chunks.push(text)
+  }
+  return chunks
+}
+
 /**
  * Renders the full `api/*` instruction set for `_meta.antigravity.systemPrompt.append`.
  * Returns `undefined` when empty.
@@ -135,13 +183,42 @@ export function apiInstructionsSignature(
 export function renderApiInstructionsAppend(
   entries: ReadonlyMap<string, string> | undefined,
 ): string | undefined {
-  if (!entries || entries.size === 0) return undefined
-  const chunks: string[] = []
-  for (const key of [...entries.keys()].sort()) {
-    const text = entries.get(key)?.trim()
-    if (text) chunks.push(text)
-  }
+  const chunks = renderSortedApiInstructionChunks(entries)
   return chunks.length > 0 ? chunks.join("\n\n") : undefined
+}
+
+/**
+ * Conservative fallback that renders all current `api/*` entries as a
+ * superseding refresh ONLY when a legacy session without a recorded `S0`
+ * `systemPrompt.append` baseline goes through compaction. Normal sessions with
+ * a recorded `S0` baseline use `buildApiInstructionsDeltaFromHashes(S0, live)`
+ * instead so unchanged entries already in `agy`'s system prompt are never
+ * duplicated.
+ */
+export function buildApiInstructionsBaseline(
+  entries: ReadonlyMap<string, string> | undefined,
+): string | undefined {
+  const chunks = renderSortedApiInstructionChunks(entries)
+  if (chunks.length === 0) return undefined
+  return [
+    "The following host context was restored after compaction and supersedes any earlier copies:",
+    "",
+    chunks.join("\n\n"),
+  ].join("\n")
+}
+
+function formatApiInstructionEntryDelta(
+  key: string,
+  hadPrevious: boolean,
+  nextText: string | undefined,
+): string {
+  if (nextText === undefined) {
+    return `The context under "${key}" no longer applies. Disregard it.`
+  }
+  if (!hadPrevious) {
+    return nextText
+  }
+  return `The context under "${key}" changed and supersedes the previous value:\n${nextText}`
 }
 
 /**
@@ -161,15 +238,31 @@ export function buildApiInstructionsDelta(
     const prevText = prev.get(key)
     const nextText = current.get(key)
     if (prevText === nextText) continue
-    if (nextText === undefined) {
-      chunks.push(`The context under "${key}" no longer applies. Disregard it.`)
-    } else if (prevText === undefined) {
-      chunks.push(nextText)
-    } else {
-      chunks.push(
-        `The context under "${key}" changed and supersedes the previous value:\n${nextText}`,
-      )
-    }
+    chunks.push(formatApiInstructionEntryDelta(key, prevText !== undefined, nextText))
+  }
+
+  return chunks.length > 0 ? chunks.join("\n\n") : undefined
+}
+
+/**
+ * Computes the exact same concise delta message as `buildApiInstructionsDelta`,
+ * comparing `current` against previously delivered per-key SHA-256 hashes so
+ * callers can persist minimal fingerprints without storing instruction bodies.
+ */
+export function buildApiInstructionsDeltaFromHashes(
+  previousHashes: ApiInstructionHashes | undefined,
+  current: ReadonlyMap<string, string>,
+): string | undefined {
+  const prev = previousHashes ?? {}
+  const allKeys = new Set<string>([...Object.keys(prev), ...current.keys()])
+  const chunks: string[] = []
+
+  for (const key of [...allKeys].sort()) {
+    const prevHash = Object.hasOwn(prev, key) ? prev[key] : undefined
+    const nextText = current.get(key)
+    const nextHash = nextText ? sha256Hex(nextText) : undefined
+    if (prevHash === nextHash) continue
+    chunks.push(formatApiInstructionEntryDelta(key, prevHash !== undefined, nextText))
   }
 
   return chunks.length > 0 ? chunks.join("\n\n") : undefined

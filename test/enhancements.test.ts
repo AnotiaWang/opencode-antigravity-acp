@@ -2095,3 +2095,31 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
     }
   })
 })
+
+test("compaction hook still runs native compaction side effect when another hook already supplied the summary", async () => {
+  const orig = SessionBridgeManager.prototype.compactSession
+  const calls: string[] = []
+  SessionBridgeManager.prototype.compactSession = function (this: any, sessionID: string, opts: any) {
+    calls.push(sessionID)
+    return orig.call(this, sessionID, opts)
+  }
+  const mock = makeMockCtx()
+  const scope = Effect.runSync(Scope.make())
+  try {
+    await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Scope.provide(scope)))
+    const compactionInput: any = {
+      sessionID: "ses-external-summary",
+      model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+      messages: [{ role: "user", content: [{ type: "text", text: "latest user turn" }] }],
+      result: { summary: "sleep summary from OpenChamber" },
+    }
+    for (const cb of mock.hooks.get("compaction") ?? []) {
+      await Effect.runPromise(cb(compactionInput))
+    }
+    expect(calls).toContain("ses-external-summary")
+    expect(compactionInput.result).toEqual({ summary: "sleep summary from OpenChamber" })
+  } finally {
+    SessionBridgeManager.prototype.compactSession = orig
+    await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+  }
+})
