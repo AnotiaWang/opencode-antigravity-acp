@@ -5,6 +5,28 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.7.1 - 2026-12-16
+
+### 更新内容
+
+- **彻底拦截 OpenCode 中途系统指令更新与防假 steer**：修复 `stripDisallowedAcpInstructionMessages()` 在 OpenCode 2.5+ 上因 `role: "system"` 消息缺少 `metadata` 而失效的问题，统一拦截所有 `role: "system"` 与 `metadata.notice === "instructions"` 消息，消除 `api/*` 双发、HTML 转义污染及外层指令越权泄漏；同时在 `hasTrailingUserMessageAfterToolResults()` 与 `isCompactionCheckpointOnlyPrompt()` 中忽略纯 `<system-update>` 块，杜绝工具调用中途收到系统通知时误触发 steer 取消。
+- **实时同步 epoch 内 `core/codemode` 变更，消除压缩后幽灵命名空间**：新增 `applyCodeModeCatalogUpdates()`，在拦截 `role: "system"` 消息前先将其中的 Code Mode 命名空间增删与全量替换重放到 epoch 初始目录上，避免 `agy` 内部自动压缩（`step_type = 23`）后从过时初值复活已下线的 MCP 命名空间。
+- **提升宿主 `api/*` 指令触达率与压缩后轻量提醒**：在 `systemPrompt.append` 中将宿主 `api/*` 上下文移至 `# Code Mode` 目录之前；更新纯文本 Handoff 头部明确标示为新建底层会话（未继承历史工具调用与上下文读取）；手动 `/compact` 或 `agy` 内部自动压缩后，对未变更的 `S0` `api/*` 键附带一次性、宿主无关的单行轻量提醒（持久化至 v2 sync 状态并支持 `entry.list` 瞬时失败重试），在不重复灌入全文的前提下提示模型按需刷新。
+- **相邻文本块自动补齐空行分隔**：新增 `separateAdjacentTextBlocks()` 并在 `proc.prompt` 派发前统一生效，防止 `agy acp` 拼接多个相邻文本块时把增量通知、preamble 或连续用户消息粘连在同一行。
+- **`session.revert` 优先复用原生 `forkPoint`**：`handleSessionRevert()` 改为通过 `resolveNativeRevertFork()` 优先复用回退后末条有效 ACP assistant 消息的 `native.forkPoint` 走 `session/fork`（覆盖热会话与冷会话），保住长会话原生轨迹与上下文；无可用 `forkPoint`、版本不支持或失败时平滑降级为纯文本 Handoff，并在 Handoff 完成前延迟落盘空会话 ID。
+
+### What's Changed
+
+- **Reliable mid-session instruction notice stripping & false-steer guard:** Fix `stripDisallowedAcpInstructionMessages()` for OpenCode 2.5+, where `role: "system"` instruction notices arrive without `metadata`, by stripping all `role: "system"` and `metadata.notice === "instructions"` messages in ACP hooks—eliminating duplicate/HTML-escaped `api/*` delivery and outer-harness prompt leakage. Also ignore pure `<system-update>` user blocks in `hasTrailingUserMessageAfterToolResults()` and `isCompactionCheckpointOnlyPrompt()` so mid-turn system notices never falsely cancel an active turn as a user steer.
+- **Live mid-epoch `core/codemode` catalog replay (no ghost namespaces after auto-compaction):** Add `applyCodeModeCatalogUpdates()` to replay mid-epoch `role: "system"` Code Mode additions, removals, and catalog replacements onto the epoch-initial catalog before stripping system notices, preventing `agy` internal auto-compaction (`step_type = 23`) from resurrecting disconnected MCP namespaces from stale epoch snapshots.
+- **Improved host `api/*` visibility & one-shot post-compaction reminder:** Place host `api/*` `<context>` instructions before `# Code Mode` in `systemPrompt.append`, clarify in `TEXT_ONLY_HANDOFF_HEADER` that handoff starts a new underlying session without prior tool/context state, and emit a concise, host-agnostic one-shot reminder (`buildPostCompactionApiReminder()`) after manual or internal compaction for unchanged `S0` `api/*` keys (persisted in v2 sync state and retried on transient `entry.list` errors) without duplicating full instruction bodies.
+- **Blank-line separation between adjacent text blocks:** Add `separateAdjacentTextBlocks()` before `proc.prompt` dispatch so `agy acp` no longer concatenates adjacent delta notices, preambles, or consecutive user blocks onto the same line.
+- **Native `session/fork` reuse on `session.revert`:** Update `handleSessionRevert()` (for both live and cold sessions) to prefer `session/fork` at the last surviving ACP assistant turn's verified `native.forkPoint` via `resolveNativeRevertFork()`, preserving native trajectory state instead of always dropping to lossy plain-text handoff; gracefully falls back to deferred-storage handoff when unavailable or rejected.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.7.0...v0.7.1
+
+---
+
 ## v0.7.0 - 2026-12-15
 
 ### 更新内容
