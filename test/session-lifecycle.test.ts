@@ -657,3 +657,246 @@ test("a resumed session rejected by session/set_mode is handed off without resum
   expect(h.lease.hasLease("stored-old")).toBe(false)
   expect(h.storage.get(STORAGE_KEY)).toBe("acp-0-1")
 })
+
+test("handleSessionRevert reuses native forkPoint via session/fork when available, skipping plain-text handoff", async () => {
+  const h = setup(undefined, (proc) => {
+    proc.agentVersion = "1.5.31"
+    let seq = 0
+    proc.prompt.mockImplementation(async (id) => {
+      proc.callbacks.onUpdate?.(id, {
+        sessionUpdate: "agent_message_chunk",
+        messageId: `step-${++seq}`,
+        content: { type: "text", text: `reply ${seq}` },
+      })
+      return { stopReason: "end_turn" }
+    })
+  })
+
+  // Turn 1 and Turn 2 on acp-0-1
+  const turn1Parts = await h.turn([user("Turn 1")])
+  const turn1Finish = turn1Parts.find((part) => part.type === "finish")
+  const acpReply1 = {
+    role: "assistant" as const,
+    content: [{ type: "text" as const, text: "reply 1" }],
+    providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+  }
+  const turn2Parts = await h.turn([
+    user("Turn 1"),
+    acpReply1,
+    user("Turn 2"),
+  ])
+  expect(turn2Parts.some((p) => p.type === "finish")).toBe(true)
+  const proc = h.procs[0]
+  expect(proc.newSession).toHaveBeenCalledTimes(1)
+  expect(h.storage.get(STORAGE_KEY)).toBe("acp-0-1")
+
+  // Revert back to Turn 1 (with a trailing system notice + edited user turn)
+  h.contexts.set(SESSION_ID, [
+    { id: "m1", type: "user", text: "Turn 1" },
+    {
+      id: "m2",
+      type: "assistant",
+      model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+      native: turn1Finish?.type === "finish" ? turn1Finish.providerMetadata?.[ACP_PROVIDER_ID] : undefined,
+    },
+    { id: "m_sys", type: "system", text: "The environment changed." },
+    { id: "m_idle", type: "idle", outcome: "succeeded" },
+    { id: "m3", type: "user", text: "Turn 2 edited" },
+  ])
+  await h.bridge.handleSessionRevert(SESSION_ID)
+  expect(proc.closeSession).toHaveBeenCalledWith("acp-0-1")
+  expect(h.storage.has(STORAGE_KEY)).toBe(false)
+
+  // Next foreground turn forks at step-1 on acp-0-1 instead of creating a fresh handoff session
+  await h.turn([
+    user("Turn 1"),
+    acpReply1,
+    user("Turn 2 edited"),
+  ])
+  expect(proc.forkSession).toHaveBeenCalledTimes(1)
+  expect(proc.forkSession.mock.calls[0][0]).toMatchObject({
+    sessionId: "acp-0-1",
+    messageId: "step-1",
+  })
+  expect(proc.newSession).toHaveBeenCalledTimes(1)
+  expect(h.storage.get(STORAGE_KEY)).toBe("acp-fork-0")
+  expect(proc.prompt.mock.calls.at(-1)).toEqual([
+    "acp-fork-0",
+    [{ type: "text", text: "Turn 2 edited" }],
+  ])
+})
+
+test.each(["no-point", "old-agy", "fork-rejected", "reverted-to-start"] as const)(
+  "handleSessionRevert falls back to plain-text handoff when native revert fork is %s",
+  async (reason) => {
+    const h = setup(undefined, (proc) => {
+      proc.agentVersion = reason === "old-agy" ? "1.5.27" : "1.5.31"
+      let seq = 0
+      proc.prompt.mockImplementation(async (id) => {
+        proc.callbacks.onUpdate?.(id, {
+          sessionUpdate: "agent_message_chunk",
+          messageId: `step-${++seq}`,
+          content: { type: "text", text: `reply ${seq}` },
+        })
+        return { stopReason: "end_turn" }
+      })
+      if (reason === "fork-rejected") {
+        proc.forkSession.mockRejectedValueOnce(new Error("Unknown messageId (ACP code -32602)"))
+      }
+    })
+
+    const turn1Parts = await h.turn([user("Turn 1")])
+    const turn1Finish = turn1Parts.find((part) => part.type === "finish")
+    const nativeMeta =
+      turn1Finish?.type === "finish" ? turn1Finish.providerMetadata?.[ACP_PROVIDER_ID] : undefined
+    if (reason === "reverted-to-start") {
+      h.contexts.set(SESSION_ID, [{ id: "m1_edit", type: "user", text: "Turn 1 edited" }])
+    } else {
+      h.contexts.set(SESSION_ID, [
+        { id: "m1", type: "user", text: "Turn 1" },
+        {
+          id: "m2",
+          type: "assistant",
+          model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+          native: reason === "no-point" ? { ...nativeMeta, forkPoint: undefined } : nativeMeta,
+        },
+        { id: "m3", type: "user", text: "Turn 2 edited" },
+      ])
+    }
+
+    await h.bridge.handleSessionRevert(SESSION_ID)
+    await h.turn(
+      reason === "reverted-to-start"
+        ? [user("Turn 1 edited")]
+        : [
+            user("Turn 1"),
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "reply 1" }],
+              providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+            },
+            user("Turn 2 edited"),
+          ],
+    )
+    const proc = h.procs[0]
+    expect(proc.forkSession).toHaveBeenCalledTimes(reason === "fork-rejected" ? 1 : 0)
+    expect(proc.newSession).toHaveBeenCalledTimes(2)
+    const sent = JSON.stringify(proc.prompt.mock.calls.at(-1)?.[1])
+    if (reason === "reverted-to-start") {
+      expect(sent).not.toContain(TEXT_ONLY_HANDOFF_HEADER)
+      expect(sent).toContain("Turn 1 edited")
+    } else {
+      expect(sent).toContain(TEXT_ONLY_HANDOFF_HEADER)
+      expect(sent).toContain("Turn 2 edited")
+    }
+  },
+)
+
+test("cold-session handleSessionRevert, warmSession guard, model-switched, non-succeeded idle, and deferred handoff storage", async () => {
+  // 1. Cold-session revert (persisted in storage, not loaded in this.sessions)
+  //    clears storage, arms native revert fork, skips warmSession, and never
+  //    writes an orphaned antigravity-acp:fork: storage key.
+  const h1 = setup(undefined, (proc) => {
+    proc.agentVersion = "1.5.31"
+  })
+  h1.storage.set(STORAGE_KEY, "acp-persisted-old")
+  h1.contexts.set(SESSION_ID, [
+    { id: "m1", type: "user", text: "Turn 1" },
+    {
+      id: "m2",
+      type: "assistant",
+      model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+      native: {
+        acp: true,
+        forkCheckpoint: "cp-1",
+        forkPoint: { sessionId: "acp-persisted-old", messageId: "step-7" },
+      },
+    },
+    { id: "m_sw", type: "model-switched" },
+    { id: "m_ag", type: "agent-switched" },
+    { id: "m3", type: "user", text: "Turn 2 after cold revert" },
+  ])
+  await h1.bridge.handleSessionRevert(SESSION_ID)
+  expect(h1.storage.has(STORAGE_KEY)).toBe(false)
+  await h1.bridge.warmSession(SESSION_ID)
+  expect(h1.procs).toHaveLength(0)
+
+  await h1.turn([
+    user("Turn 1"),
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "reply 1" }],
+      providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+    },
+    user("Turn 2 after cold revert"),
+  ])
+  expect(h1.procs[0].forkSession).toHaveBeenCalledTimes(1)
+  expect(h1.procs[0].forkSession.mock.calls[0][0]).toMatchObject({
+    sessionId: "acp-persisted-old",
+    messageId: "step-7",
+  })
+  expect(h1.procs[0].newSession).not.toHaveBeenCalled()
+  expect(h1.storage.has(`antigravity-acp:fork:${SESSION_ID}`)).toBe(false)
+
+  // 2. Non-succeeded idle record after surviving assistant blocks native revert fork,
+  //    and fallback session/new defers storage until handoff prompt actually succeeds.
+  const abort = new AbortController()
+  const h3 = setup(undefined, (proc) => {
+    proc.agentVersion = "1.5.31"
+    proc.setModel.mockImplementationOnce(async () => {
+      abort.abort(new Error("aborted before handoff"))
+      throw new Error("aborted before handoff")
+    })
+  })
+  h3.storage.set(STORAGE_KEY, "acp-persisted-old-3")
+  h3.contexts.set(SESSION_ID, [
+    { id: "m1", type: "user", text: "Turn 1" },
+    {
+      id: "m2",
+      type: "assistant",
+      model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+      native: {
+        acp: true,
+        forkCheckpoint: "cp-3",
+        forkPoint: { sessionId: "acp-persisted-old-3", messageId: "step-3" },
+      },
+    },
+    { id: "m_idle_fail", type: "idle", outcome: "failed" },
+    { id: "m3", type: "user", text: "Turn 2 after failed idle" },
+  ])
+  await h3.bridge.handleSessionRevert(SESSION_ID)
+  const lm3 = h3.bridge.createLanguageModel("gemini-4-neon")
+  await expect(
+    lm3.doStream({
+      headers: { "x-opencode-session-id": SESSION_ID },
+      abortSignal: abort.signal,
+      prompt: [
+        user("Turn 1"),
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "reply 1" }],
+          providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+        },
+        user("Turn 2 after failed idle"),
+      ],
+    } as any),
+  ).rejects.toThrow()
+  // Empty fallback session must NOT have been persisted before handoff completed
+  expect(h3.procs[0].forkSession).not.toHaveBeenCalled()
+  expect(h3.storage.has(STORAGE_KEY)).toBe(false)
+
+  // Retry succeeds and sends plain-text handoff cleanly
+  await h3.turn([
+    user("Turn 1"),
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "reply 1" }],
+      providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+    },
+    user("Turn 2 after failed idle"),
+  ])
+  expect(JSON.stringify(h3.procs[0].prompt.mock.calls.at(-1)?.[1])).toContain(
+    TEXT_ONLY_HANDOFF_HEADER,
+  )
+  expect(h3.storage.has(STORAGE_KEY)).toBe(true)
+})

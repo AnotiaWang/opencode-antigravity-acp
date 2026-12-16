@@ -269,6 +269,32 @@ export function buildApiInstructionsDeltaFromHashes(
 }
 
 /**
+ * Builds a concise, host-agnostic post-compaction reminder for `api/*` keys
+ * that were already delivered in `S0` (`systemPrompt.append`) and remained
+ * unchanged across compaction. Avoids duplicating full `<context>` bodies
+ * while prompting models to re-check host instructions that require re-reading
+ * after summarization.
+ */
+export function buildPostCompactionApiReminder(
+  previousHashes: ApiInstructionHashes | undefined,
+  current: ReadonlyMap<string, string>,
+): string | undefined {
+  if (!previousHashes || current.size === 0) return undefined
+  const unchangedKeys: string[] = []
+  for (const key of [...current.keys()].sort()) {
+    const prevHash = Object.hasOwn(previousHashes, key) ? previousHashes[key] : undefined
+    if (!prevHash) continue
+    const nextText = current.get(key)
+    if (nextText && sha256Hex(nextText) === prevHash) {
+      unchangedKeys.push(key)
+    }
+  }
+  if (unchangedKeys.length === 0) return undefined
+  const listed = unchangedKeys.map((key) => `"${key}"`).join(", ")
+  return `Context was compacted. Earlier host <context> instructions in your system prompt (${listed}) still apply—re-read any referenced entries or tools required after summarization.`
+}
+
+/**
  * Returns true when a `session.instructions.updated` event's `delta` object
  * contains at least one `api/*` instruction key.
  */

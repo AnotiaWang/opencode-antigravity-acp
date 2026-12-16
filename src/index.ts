@@ -1,9 +1,8 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Stream } from "effect"
 import { discoverAcpModels, type AcpDiscoveredModel } from "./acp-client.js"
-import { extractCoreCodeModeCatalog } from "./codemode-catalog.js"
+import { applyCodeModeCatalogUpdates, extractCoreCodeModeCatalog } from "./codemode-catalog.js"
 import {
-  API_INSTRUCTION_KEY_PREFIX,
   extractApiInstructionsFromSystem,
   hasApiInstructionDelta,
 } from "./host-instructions.js"
@@ -58,32 +57,26 @@ export function stripAcpNoticeMessages<
   messages.splice(0, messages.length, ...filtered)
 }
 
-const CORE_CODEMODE_INSTRUCTION_KEY = "core/codemode"
-
-function isAllowedThinAcpInstructionSource(source: unknown, codeModeEnabled: boolean): boolean {
-  if (!codeModeEnabled || typeof source !== "string") return false
-  return source === CORE_CODEMODE_INSTRUCTION_KEY || source.startsWith(API_INSTRUCTION_KEY_PREFIX)
-}
-
 /**
- * Strips OpenCode mid-session `notice: "instructions"` messages (serialized as
- * `<system-update>` user blocks) unless every `instructionSources` entry is in
- * the Thin ACP allowlist (`core/codemode` and `api/*` in Code Mode; none in
- * Pure ACP). Mixed-source notices are dropped because the bridge already
- * forwards catalog/`api/*` updates through its single delta path.
+ * Strips OpenCode mid-session system/instruction update messages (`role: "system"`
+ * or `metadata.notice === "instructions"`) from `input.messages` in-place so
+ * outer-harness `<system-update>` blocks never leak into `agy acp` prompts or
+ * duplicate the bridge's own `api/*` / Code Mode delta paths.
+ *
+ * OpenCode 2.5+ converts stored `type: "system"` instruction updates into
+ * `role: "system"` messages without copying `metadata`, which the AI SDK
+ * adapter otherwise serializes as `<system-update>` user blocks with
+ * HTML-escaped XML. Stripping both `role === "system"` and
+ * `metadata.notice === "instructions"` handles current and future shapes.
  * Preserves the original array if stripping would leave `messages` empty.
  */
 export function stripDisallowedAcpInstructionMessages<
-  T extends { readonly metadata?: Record<string, unknown> },
->(messages: T[], codeModeEnabled: boolean): void {
+  T extends { readonly role?: unknown; readonly metadata?: Record<string, unknown> },
+>(messages: T[], _codeModeEnabled?: boolean): void {
   if (!Array.isArray(messages) || messages.length === 0) return
-  const filtered = messages.filter((msg) => {
-    const meta = msg?.metadata
-    if (meta?.notice !== "instructions") return true
-    const sources = meta.instructionSources
-    if (!Array.isArray(sources) || sources.length === 0) return true
-    return sources.every((source) => isAllowedThinAcpInstructionSource(source, codeModeEnabled))
-  })
+  const filtered = messages.filter(
+    (msg) => msg?.role !== "system" && msg?.metadata?.notice !== "instructions",
+  )
   if (filtered.length === messages.length || filtered.length === 0) return
   messages.splice(0, messages.length, ...filtered)
 }
@@ -346,12 +339,16 @@ export default Plugin.define({
           stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
             const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
-            stripDisallowedAcpInstructionMessages(input.messages, codeModeEnabled)
-            sanitizeForAcpModel(input.messages as any[])
-            const codeModeCatalog =
+            const epochCodeModeCatalog =
               codeModeEnabled && "execute" in input.tools
                 ? extractCoreCodeModeCatalog(input.system as readonly unknown[])
                 : undefined
+            const codeModeCatalog = applyCodeModeCatalogUpdates(
+              epochCodeModeCatalog,
+              input.messages as readonly unknown[],
+            )
+            stripDisallowedAcpInstructionMessages(input.messages, codeModeEnabled)
+            sanitizeForAcpModel(input.messages as any[])
             const apiInstructions = codeModeEnabled
               ? extractApiInstructionsFromSystem(input.system as readonly unknown[])
               : undefined

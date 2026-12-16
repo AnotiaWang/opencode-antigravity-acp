@@ -577,6 +577,30 @@ export function extractToolResultsFromPrompt(
   return results
 }
 
+const SYNTHETIC_SYSTEM_UPDATE_RE =
+  /^(?:<system-update>(?:(?!<\/system-update>)[\s\S])*<\/system-update>\s*)+$/
+
+/**
+ * Returns true when `msg` is a `role: "user"` message containing ONLY
+ * OpenCode-serialized `<system-update>...</system-update>` text blocks and no
+ * human text or attachments. Used as defense-in-depth so a mid-turn system
+ * notice can never be mistaken for a human steer message.
+ */
+export function isSyntheticSystemUpdateMessage(msg: LanguageModelV3Prompt[number]): boolean {
+  if (msg.role !== "user" || !Array.isArray(msg.content) || msg.content.length === 0) {
+    return false
+  }
+  let sawBlock = false
+  for (const part of msg.content) {
+    if (part.type !== "text") return false
+    const trimmed = part.text.trim()
+    if (!trimmed) continue
+    if (!SYNTHETIC_SYSTEM_UPDATE_RE.test(trimmed)) return false
+    sawBlock = true
+  }
+  return sawBlock
+}
+
 /**
  * Returns true when `prompt` contains a non-empty `role: "user"` message AFTER
  * the last message carrying a matched `tool-result` for `expectedCallIds` (for
@@ -584,8 +608,8 @@ export function extractToolResultsFromPrompt(
  * or `ask_question` tool-result boundary).
  *
  * Ignores OpenCode's synthetic tool-result media carrier message immediately
- * following the contiguous `role: "tool"` block so tools returning images do
- * not falsely trigger a steer cancellation.
+ * following the contiguous `role: "tool"` block and pure `<system-update>`
+ * notices so neither can falsely trigger a steer cancellation.
  */
 export function hasTrailingUserMessageAfterToolResults(
   prompt: LanguageModelV3Prompt,
@@ -616,6 +640,7 @@ export function hasTrailingUserMessageAfterToolResults(
     const msg = prompt[i]
     if (msg.role !== "user" || !Array.isArray(msg.content)) continue
     if (i === toolBlockEnd + 1 && isSyntheticToolResultMediaMessage(msg)) continue
+    if (isSyntheticSystemUpdateMessage(msg)) continue
     const hasContent = msg.content.some((part) =>
       part.type === "text" ? part.text.trim().length > 0 : true,
     )
@@ -1142,8 +1167,51 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
   return false
 }
 
+/**
+ * Ensures adjacent `{ type: "text" }` ACP content blocks carry a blank-line
+ * separator between them. `agy acp` concatenates adjacent text blocks verbatim
+ * without inserting whitespace, which would otherwise glue delta notices,
+ * preambles, or consecutive user messages together on the same line.
+ */
+export function separateAdjacentTextBlocks(
+  blocks: readonly AcpContentBlock[],
+): AcpContentBlock[] {
+  const out: AcpContentBlock[] = []
+  for (let i = 0; i < blocks.length; i++) {
+    const cur = blocks[i]
+    if (cur.type === "text" && cur.text.length > 0) {
+      // Scan past any empty text blocks so `["A", "", "B"]` still separates "A" and "B".
+      let nextNonEmptyText: Extract<AcpContentBlock, { readonly type: "text" }> | undefined
+      for (let j = i + 1; j < blocks.length; j++) {
+        const candidate = blocks[j]
+        if (candidate.type !== "text") break
+        if (candidate.text.length > 0) {
+          nextNonEmptyText = candidate
+          break
+        }
+      }
+      if (nextNonEmptyText) {
+        const endsWithTwoNewlines = /\r?\n\r?\n$/.test(cur.text)
+        const startsWithTwoNewlines = /^\r?\n\r?\n/.test(nextNonEmptyText.text)
+        const endsWithNewline = /\r?\n$/.test(cur.text)
+        const startsWithNewline = /^\r?\n/.test(nextNonEmptyText.text)
+        if (endsWithTwoNewlines || startsWithTwoNewlines || (endsWithNewline && startsWithNewline)) {
+          out.push(cur)
+        } else if (endsWithNewline || startsWithNewline) {
+          out.push({ type: "text", text: `${cur.text}\n` })
+        } else {
+          out.push({ type: "text", text: `${cur.text}\n\n` })
+        }
+        continue
+      }
+    }
+    out.push(cur)
+  }
+  return out
+}
+
 export const TEXT_ONLY_HANDOFF_HEADER =
-  "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
+  "Historical conversation context (new session; plain text only; not a new request; prior tool calls, reasoning, and context reads were not carried over):"
 
 /** Appended when a single over-budget history line must be cut to fit. */
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
@@ -1483,6 +1551,7 @@ export function isCompactionCheckpointOnlyPrompt(prompt: LanguageModelV3Prompt):
   let sawCheckpoint = false
   for (const msg of nonSystem) {
     if (msg.role !== "user" || !Array.isArray(msg.content)) return false
+    if (isSyntheticSystemUpdateMessage(msg)) continue
     for (const part of msg.content) {
       if (part.type === "file") return false
       if (part.type !== "text") return false

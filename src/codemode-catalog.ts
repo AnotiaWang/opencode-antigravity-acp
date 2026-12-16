@@ -26,6 +26,15 @@ const MARKDOWN_HEADING_RE = /^#{1,6}\s/
 const TOOL_BULLET_LINE_RE = /^(?:[ \t]+)-\s+/
 const UNINDENTED_SIGNATURE_CLOSER_RE = /^[}\])]/
 const MAX_SUMMARY_NAMESPACES = 20
+const CODEMODE_UPDATE_MARKER_RE = /(?:^|\r?\n)The Code Mode tool catalog has changed\./
+const CODEMODE_SUPERSEDE_MARKER =
+  "The Code Mode tool catalog has changed. This catalog supersedes the previous Code Mode tool catalog."
+const CODEMODE_REMOVED_NAMESPACES_RE =
+  /^The following tool namespaces are no longer available(?:\s+and must not be used)?:\s*(.+?)\.?$/gm
+const CODEMODE_NEW_TOOLS_HEADING_RE =
+  /^(?:New tools are available:|Updated tools are available:|The following tools are now available:)\s*$/
+const NON_CODEMODE_NOTICE_BOUNDARY_RE =
+  /\r?\n(?:New MCP server instructions are available|Instructions for the following MCP servers are no longer available|The following MCP server instructions have changed|The instructions from |The environment you are running in is now:|Today's date is now:|The context under "|<context key="|<\/system-update>)/
 
 /**
  * Normalizes a Code Mode namespace or MCP server name for case- and
@@ -155,6 +164,41 @@ function advanceSignatureScan(line: string, state: SignatureScanState): void {
   }
 }
 
+function collectNamespaceChildren(
+  lines: readonly string[],
+  headerIdx: number,
+  inToolsSection: boolean,
+  hasToolsHeading: boolean,
+): { readonly children: string[]; readonly nextIdx: number } {
+  const children: string[] = []
+  const scan: SignatureScanState = { depth: 0, inBlockComment: false }
+  let i = headerIdx + 1
+  while (i < lines.length) {
+    const candidate = lines[i]
+    if (scan.depth === 0 && !scan.inBlockComment) {
+      if (MARKDOWN_HEADING_RE.test(candidate)) break
+      if (parseNamespaceHeader(candidate, inToolsSection, hasToolsHeading)) break
+    }
+    if (candidate.trim() === "") {
+      if (scan.depth === 0 && !scan.inBlockComment) break
+      children.push(candidate)
+      i++
+      continue
+    }
+    const belongs =
+      isIndentedChildLine(candidate) ||
+      (children.length > 0 &&
+        (scan.depth > 0 ||
+          scan.inBlockComment ||
+          UNINDENTED_SIGNATURE_CLOSER_RE.test(candidate)))
+    if (!belongs) break
+    children.push(candidate)
+    advanceSignatureScan(candidate, scan)
+    i++
+  }
+  return { children, nextIdx: i }
+}
+
 function splitNamespaceToolEntries(children: readonly string[]): string[][] {
   const entries: string[][] = []
   let current: string[] | undefined
@@ -252,32 +296,8 @@ export function filterCodeModeCatalog(
     const ns = parseNamespaceHeader(line, inToolsSection, hasToolsHeading)
     if (ns) {
       totalNamespacesSeen++
-      const children: string[] = []
-      const scan: SignatureScanState = { depth: 0, inBlockComment: false }
-      i++
-      while (i < lines.length) {
-        const candidate = lines[i]
-        if (scan.depth === 0 && !scan.inBlockComment) {
-          if (MARKDOWN_HEADING_RE.test(candidate)) break
-          if (parseNamespaceHeader(candidate, inToolsSection, hasToolsHeading)) break
-        }
-        if (candidate.trim() === "") {
-          if (scan.depth === 0 && !scan.inBlockComment) break
-          children.push(candidate)
-          i++
-          continue
-        }
-        const belongs =
-          isIndentedChildLine(candidate) ||
-          (children.length > 0 &&
-            (scan.depth > 0 ||
-              scan.inBlockComment ||
-              UNINDENTED_SIGNATURE_CLOSER_RE.test(candidate)))
-        if (!belongs) break
-        children.push(candidate)
-        advanceSignatureScan(candidate, scan)
-        i++
-      }
+      const { children, nextIdx } = collectNamespaceChildren(lines, i, inToolsSection, hasToolsHeading)
+      i = nextIdx
 
       if (excluded.has(ns.normalizedName)) {
         continue
@@ -401,33 +421,9 @@ function parseCodeModeNamespaceBlocks(catalog: string): Map<string, ParsedCodeMo
       i++
       continue
     }
-    const blockLines = [line]
-    const scan: SignatureScanState = { depth: 0, inBlockComment: false }
-    i++
-    while (i < lines.length) {
-      const candidate = lines[i]
-      if (scan.depth === 0 && !scan.inBlockComment) {
-        if (MARKDOWN_HEADING_RE.test(candidate)) break
-        if (parseNamespaceHeader(candidate, inToolsSection, hasToolsHeading)) break
-      }
-      if (candidate.trim() === "") {
-        if (scan.depth === 0 && !scan.inBlockComment) break
-        blockLines.push(candidate)
-        i++
-        continue
-      }
-      const belongs =
-        isIndentedChildLine(candidate) ||
-        (blockLines.length > 1 &&
-          (scan.depth > 0 ||
-            scan.inBlockComment ||
-            UNINDENTED_SIGNATURE_CLOSER_RE.test(candidate)))
-      if (!belongs) break
-      blockLines.push(candidate)
-      advanceSignatureScan(candidate, scan)
-      i++
-    }
-    blocks.set(ns.normalizedName, { name: ns.name, text: blockLines.join("\n") })
+    const { children, nextIdx } = collectNamespaceChildren(lines, i, inToolsSection, hasToolsHeading)
+    i = nextIdx
+    blocks.set(ns.normalizedName, { name: ns.name, text: [line, ...children].join("\n") })
   }
   return blocks
 }
@@ -553,4 +549,207 @@ export function buildCodeModeCatalogDeltaFromFingerprint(
   }
 
   return formatCodeModeCatalogDeltaChunks(added, updated, removed, next)
+}
+
+function extractMessageTextForCatalogUpdate(msg: unknown): string {
+  if (!msg || typeof msg !== "object") return ""
+  const rec = msg as { readonly content?: unknown; readonly text?: unknown }
+  if (typeof rec.content === "string") return rec.content
+  if (Array.isArray(rec.content)) {
+    const parts: string[] = []
+    for (const part of rec.content) {
+      if (typeof part === "string") {
+        parts.push(part)
+      } else if (
+        part &&
+        typeof part === "object" &&
+        (part as { readonly type?: unknown }).type === "text" &&
+        typeof (part as { readonly text?: unknown }).text === "string"
+      ) {
+        parts.push((part as { readonly text: string }).text)
+      }
+    }
+    return parts.join("\n")
+  }
+  if (typeof rec.text === "string") return rec.text
+  return ""
+}
+
+function patchCodeModeCatalogNamespaces(
+  catalog: string,
+  upserts: ReadonlyMap<string, ParsedCodeModeNamespaceBlock>,
+  removals: ReadonlySet<string>,
+): string {
+  if (upserts.size === 0 && removals.size === 0) return catalog
+
+  const lines = catalog.split(/\r?\n/)
+  const hasToolsHeading = lines.some((line) => TOOLS_HEADING_RE.test(line))
+  let inToolsSection = !hasToolsHeading
+  const remainingUpserts = new Map(upserts)
+  const outputLines: string[] = []
+  let toolsSectionEndIdx = -1
+
+  let i = 0
+  while (i < lines.length) {
+    const line = lines[i]
+    if (line.startsWith("## ")) {
+      if (inToolsSection && toolsSectionEndIdx < 0) {
+        toolsSectionEndIdx = outputLines.length
+      }
+      inToolsSection = TOOLS_HEADING_RE.test(line)
+      outputLines.push(line)
+      i++
+      continue
+    }
+
+    const ns = parseNamespaceHeader(line, inToolsSection, hasToolsHeading)
+    if (!ns) {
+      outputLines.push(line)
+      i++
+      continue
+    }
+
+    const { children, nextIdx } = collectNamespaceChildren(lines, i, inToolsSection, hasToolsHeading)
+    const blockLines = [line, ...children]
+    i = nextIdx
+
+    if (removals.has(ns.normalizedName)) {
+      remainingUpserts.delete(ns.normalizedName)
+      continue
+    }
+    const replacement = remainingUpserts.get(ns.normalizedName)
+    if (replacement) {
+      outputLines.push(...replacement.text.split(/\r?\n/))
+      remainingUpserts.delete(ns.normalizedName)
+    } else {
+      outputLines.push(...blockLines)
+    }
+  }
+
+  if (remainingUpserts.size > 0) {
+    const additions = [...remainingUpserts.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .flatMap(([, block]) => block.text.split(/\r?\n/))
+    if (toolsSectionEndIdx >= 0) {
+      let insertAt = toolsSectionEndIdx
+      while (insertAt > 0 && outputLines[insertAt - 1].trim() === "") {
+        insertAt--
+      }
+      outputLines.splice(insertAt, 0, ...additions)
+    } else {
+      while (outputLines.length > 0 && outputLines[outputLines.length - 1].trim() === "") {
+        outputLines.pop()
+      }
+      outputLines.push(...additions)
+    }
+  }
+
+  return outputLines.join("\n").replace(/\n{3,}/g, "\n\n").trim()
+}
+
+function extractAddedNamespaceBlocksFromUpdate(chunk: string): Map<string, ParsedCodeModeNamespaceBlock> {
+  const lines = chunk.split(/\r?\n/)
+  const added = new Map<string, ParsedCodeModeNamespaceBlock>()
+  for (let i = 0; i < lines.length; i++) {
+    if (!CODEMODE_NEW_TOOLS_HEADING_RE.test(lines[i].trim())) continue
+    const sectionLines: string[] = []
+    const scan: SignatureScanState = { depth: 0, inBlockComment: false }
+    let j = i + 1
+    while (j < lines.length) {
+      const candidate = lines[j]
+      if (scan.depth === 0 && !scan.inBlockComment) {
+        if (
+          candidate.trim() === "" &&
+          sectionLines.length > 0 &&
+          (j + 1 >= lines.length || !parseNamespaceHeader(lines[j + 1], true, false))
+        ) {
+          break
+        }
+        if (
+          candidate.startsWith("The following ") ||
+          CODEMODE_NEW_TOOLS_HEADING_RE.test(candidate.trim())
+        ) {
+          break
+        }
+      }
+      sectionLines.push(candidate)
+      advanceSignatureScan(candidate, scan)
+      j++
+    }
+    if (sectionLines.length > 0) {
+      const parsed = parseCodeModeNamespaceBlocks(sectionLines.join("\n"))
+      for (const [key, block] of parsed) {
+        added.set(key, block)
+      }
+    }
+    i = j - 1
+  }
+  return added
+}
+
+/**
+ * Replays mid-epoch OpenCode `core/codemode` system update notices present in
+ * `messages` onto the epoch-initial `core/codemode` catalog from `input.system`.
+ *
+ * OpenCode freezes `input.system` within an epoch for prompt-cache stability
+ * and appends chronological `role: "system"` delta notices whenever MCP servers
+ * connect or disconnect. Reconstructing the live catalog before stripping
+ * `role: "system"` notices ensures the bridge's own delta sync stays accurate
+ * and never resurrects removed namespaces after `agy` internal compaction.
+ */
+export function applyCodeModeCatalogUpdates(
+  epochCatalog: string | undefined,
+  messages: readonly unknown[],
+): string | undefined {
+  let current = epochCatalog?.trim()
+  if (!current || !Array.isArray(messages) || messages.length === 0) {
+    return current || undefined
+  }
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue
+    const rec = msg as { readonly role?: unknown; readonly metadata?: Record<string, unknown> }
+    if (rec.role !== "system" && rec.metadata?.notice !== "instructions") continue
+
+    const text = extractMessageTextForCatalogUpdate(msg)
+    const markerMatch = CODEMODE_UPDATE_MARKER_RE.exec(text)
+    if (!markerMatch) continue
+
+    const markerStart =
+      markerMatch.index +
+      (markerMatch[0].startsWith("\r\n") ? 2 : markerMatch[0].startsWith("\n") ? 1 : 0)
+    let chunk = text.slice(markerStart)
+    const boundary = NON_CODEMODE_NOTICE_BOUNDARY_RE.exec(chunk)
+    if (boundary) {
+      chunk = chunk.slice(0, boundary.index)
+    }
+    chunk = chunk.replace(/\s*<\/system-update>\s*$/, "").trim()
+
+    if (chunk.startsWith(CODEMODE_SUPERSEDE_MARKER)) {
+      const replacement = chunk.slice(CODEMODE_SUPERSEDE_MARKER.length).trim()
+      if (replacement) current = replacement
+      continue
+    }
+
+    const removals = new Set<string>()
+    CODEMODE_REMOVED_NAMESPACES_RE.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = CODEMODE_REMOVED_NAMESPACES_RE.exec(chunk)) !== null) {
+      for (const rawName of match[1].split(",")) {
+        const cleaned = rawName.trim().replace(/^`|`$/g, "").replace(/\.$/, "").trim()
+        const norm = normalizeCodeModeNamespace(cleaned)
+        if (norm) removals.add(norm)
+      }
+    }
+
+    const upserts = extractAddedNamespaceBlocksFromUpdate(chunk)
+    for (const key of upserts.keys()) {
+      removals.delete(key)
+    }
+    if (upserts.size > 0 || removals.size > 0) {
+      current = patchCodeModeCatalogNamespaces(current, upserts, removals)
+    }
+  }
+
+  return current
 }

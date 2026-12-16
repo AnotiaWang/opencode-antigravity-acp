@@ -13,6 +13,8 @@ import { resolvePluginConfig } from "../src/config.js"
 import {
   ACP_PROVIDER_ID,
   hasTrailingUserMessageAfterToolResults,
+  isCompactionCheckpointOnlyPrompt,
+  isSyntheticSystemUpdateMessage,
 } from "../src/history-sanitizer.js"
 import pluginDef from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
@@ -324,6 +326,91 @@ describe("Steer config & capability capture", () => {
         callIds,
       ),
     ).toBe(false)
+
+    // Pure <system-update> user blocks after tool results must NOT trigger a false steer
+    const pureUpdate = {
+      role: "user" as const,
+      content: [
+        {
+          type: "text" as const,
+          text: "<system-update>\nThe following tool namespaces are no longer available: `3000`.\n</system-update>",
+        },
+      ],
+    }
+    expect(isSyntheticSystemUpdateMessage(pureUpdate)).toBe(true)
+    expect(
+      hasTrailingUserMessageAfterToolResults(
+        [
+          { role: "user", content: [{ type: "text", text: "Initial ask" }] },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "oc_relay_1",
+                toolName: "execute",
+                output: { type: "text", value: "ok" },
+              },
+            ],
+          },
+          pureUpdate,
+        ] as any,
+        callIds,
+      ),
+    ).toBe(false)
+
+    // Mixed <system-update> + real human text MUST still trigger steer
+    const mixedUpdate = {
+      role: "user" as const,
+      content: [
+        {
+          type: "text" as const,
+          text: "<system-update>a</system-update>\nStop and check logs\n<system-update>b</system-update>",
+        },
+      ],
+    }
+    expect(isSyntheticSystemUpdateMessage(mixedUpdate)).toBe(false)
+    expect(
+      hasTrailingUserMessageAfterToolResults(
+        [
+          { role: "user", content: [{ type: "text", text: "Initial ask" }] },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: "oc_relay_1",
+                toolName: "execute",
+                output: { type: "text", value: "ok" },
+              },
+            ],
+          },
+          mixedUpdate,
+        ] as any,
+        callIds,
+      ),
+    ).toBe(true)
+
+    // Parity in isCompactionCheckpointOnlyPrompt: trailing pure <system-update>
+    // alongside a compaction checkpoint is still checkpoint-only (not a steer).
+    expect(
+      isCompactionCheckpointOnlyPrompt([
+        {
+          role: "user",
+          content: [{ type: "text", text: "[Prior conversation summary]\nSummary" }],
+        },
+        pureUpdate,
+      ] as any),
+    ).toBe(true)
+    expect(
+      isCompactionCheckpointOnlyPrompt([
+        {
+          role: "user",
+          content: [{ type: "text", text: "[Prior conversation summary]\nSummary" }],
+        },
+        mixedUpdate,
+      ] as any),
+    ).toBe(false)
   })
 })
 
@@ -378,7 +465,7 @@ describe("SessionBridgeManager.handleSteer", () => {
       expect(proc.newSessionCalls).toHaveLength(1)
       expect(proc.promptCalls).toHaveLength(1)
       expect(proc.promptCalls[0].blocks).toEqual([
-        { type: "text", text: "preamble" },
+        { type: "text", text: "preamble\n\n" },
         { type: "text", text: "Check this report" },
         { type: "image", mimeType: "image/png", data: "AQID" },
         { type: "text", text: "Focus on prices" },

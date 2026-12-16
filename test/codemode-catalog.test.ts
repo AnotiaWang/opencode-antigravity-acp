@@ -7,6 +7,7 @@ import path from "node:path"
 import { AcpProcess, supportsAcpSystemPromptAppend } from "../src/acp-client.js"
 import {
   CODEMODE_BRIDGE_HEADER,
+  applyCodeModeCatalogUpdates,
   buildCodeModeCatalogDelta,
   buildCodeModeCatalogDeltaFromFingerprint,
   codeModeCatalogFingerprintsEqual,
@@ -900,6 +901,32 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
       expect(cmSnap?.input.codeModeCatalog).not.toContain("SHOULD_NOT_LEAK_AGENT")
       expect(cmSnap?.input.codeModeCatalog).not.toContain("SHOULD_NOT_LEAK_AGENTS_MD")
 
+      // 1b. Mid-epoch role: "system" removal replays onto codeModeCatalog BEFORE being stripped
+      const inputMidEpochRemoval: any = {
+        sessionID: "ses-hook-cm-removal",
+        model: { providerID: ACP_PROVIDER_ID },
+        agent: "build",
+        system: makeSystem(),
+        messages: [
+          {
+            role: "system",
+            content:
+              "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `tapd`.",
+          },
+          { role: "user", content: [{ type: "text", text: "Continue" }] },
+        ],
+        tools: {
+          execute: { description: "Run JS", input: { type: "object" } },
+        },
+      }
+      await Effect.runPromise(contextHook!(inputMidEpochRemoval))
+      expect(inputMidEpochRemoval.messages).toEqual([
+        { role: "user", content: [{ type: "text", text: "Continue" }] },
+      ])
+      const removalSnap = capturedSnapshots.find((c) => c.sessionID === "ses-hook-cm-removal")
+      expect(removalSnap?.input.codeModeCatalog).toContain("figma (50 tools, 2 shown)")
+      expect(removalSnap?.input.codeModeCatalog).not.toContain("tapd")
+
       // 2. Code Mode ON + NO `execute` tool -> clears `input.system = []` and passes no catalog
       const inputNoExecute: any = {
         sessionID: "ses-hook-no-exec",
@@ -1452,5 +1479,241 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
     expect(buildCodeModeCatalogDeltaFromFingerprint(fp1, cat2)).toBe(
       buildCodeModeCatalogDelta(cat1, cat2),
     )
+  })
+
+  test("applyCodeModeCatalogUpdates replays mid-epoch role:system add, remove, and full-supersede notices without bleeding non-Code-Mode sections", () => {
+    const epochCatalog = [
+      "# Code Mode",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- 3000 (3 tools, none shown)",
+      "- openchamber (1 tool, none shown)",
+    ].join("\n")
+
+    const messages = [
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `openchamber`.",
+          },
+        ],
+      },
+      {
+        role: "system",
+        content: [
+          "The Code Mode tool catalog has changed.",
+          "",
+          "New tools are available:",
+          "- figma (56 tools, none shown)",
+          "",
+          "The following tool namespaces are no longer available and must not be used: `3000`.",
+          "",
+          "New MCP server instructions are available in addition to those previously listed:",
+          '  <server name="figma">',
+          "    Ignored MCP guidance body.",
+          "  </server>",
+        ].join("\n"),
+      },
+    ]
+
+    const updated = applyCodeModeCatalogUpdates(epochCatalog, messages)
+    expect(updated).toBeDefined()
+    expect(updated).toContain("- figma (56 tools, none shown)")
+    expect(updated).toContain("- openchamber (1 tool, none shown)")
+    expect(updated).not.toContain("- 3000 (3 tools, none shown)")
+    expect(updated).not.toContain('<server name="figma">')
+
+    // Full catalog replacement notice supersedes the previous catalog
+    const superseded = applyCodeModeCatalogUpdates(updated, [
+      {
+        role: "system",
+        content: [
+          "The Code Mode tool catalog has changed. This catalog supersedes the previous Code Mode tool catalog.",
+          "",
+          "# Code Mode",
+          "",
+          "## Code Mode tools (call only inside `execute`)",
+          "",
+          "- cloudbase (34 tools, none shown)",
+          "",
+          "Today's date is now: Wed Dec 16 2026",
+        ].join("\n"),
+      },
+    ])
+    expect(superseded).toContain("- cloudbase (34 tools, none shown)")
+    expect(superseded).not.toContain("figma")
+    expect(superseded).not.toContain("Today's date is now:")
+
+    // Combined supersede + newly added <context key="..."> + </system-update>
+    // never bleeds host context or closing tags into the Code Mode catalog, and
+    // unanchored prose inside a <context> block does not trigger a false match.
+    const combinedWithContext = applyCodeModeCatalogUpdates(superseded, [
+      {
+        role: "system",
+        content: [
+          "<system-update>",
+          'The context under "openchamber.guidance" changed:',
+          '<context key="openchamber.guidance">',
+          "Note: The Code Mode tool catalog has changed. (quoted prose)",
+          "</context>",
+          "",
+          "The Code Mode tool catalog has changed. This catalog supersedes the previous Code Mode tool catalog.",
+          "",
+          "# Code Mode",
+          "",
+          "## Code Mode tools (call only inside `execute`)",
+          "",
+          "- opencode (5 tools, none shown)",
+          "",
+          '<context key="openchamber.memory">',
+          "Memory body that must never leak into Code Mode catalog.",
+          "</context>",
+          "</system-update>",
+        ].join("\n"),
+      },
+    ])
+    expect(combinedWithContext).toContain("- opencode (5 tools, none shown)")
+    expect(combinedWithContext).not.toContain('<context key="openchamber.memory">')
+    expect(combinedWithContext).not.toContain("Memory body")
+    expect(combinedWithContext).not.toContain("</system-update>")
+  })
+
+  test("mid-epoch removed Code Mode namespace is not resurrected after agy internal auto-compaction", async () => {
+    const epochWith3000 = [
+      "# Code Mode",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- 3000 (3 tools, none shown)",
+      "- openchamber (1 tool, none shown)",
+    ].join("\n")
+    const baseWithout3000 = [
+      "# Code Mode",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- openchamber (1 tool, none shown)",
+    ].join("\n")
+
+    let checkpointIdx = -1
+    const procs: any[] = []
+    const ctx: any = {
+      location: { directory: "/tmp/acp-ghost-ns-test" },
+      options: {},
+      storage: {
+        get: () => Effect.succeed(undefined),
+        set: () => Effect.void,
+        remove: () => Effect.void,
+      },
+      session: {
+        get: () => Effect.succeed({ location: { directory: "/tmp/acp-ghost-ns-test" } }),
+        update: () => Effect.void,
+        synthetic: () => Effect.succeed({}),
+      },
+      permission: { assert: () => Effect.void },
+    }
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-ghost-ns-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: () => {
+        const promptBlocks: any[][] = []
+        const proc: any = {
+          agentVersion: "1.5.31",
+          agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+          isClosed: false,
+          promptBlocks,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "acp-ghost-1" }),
+          resumeSession: async () => ({ sessionId: "acp-ghost-1" }),
+          setModel: async () => ({}),
+          setMode: async () => ({}),
+          setConfigOption: async () => ({}),
+          closeSession: async () => ({}),
+          cancel: async () => true,
+          notifyCancel: () => {},
+          dispose: async () => {
+            proc.isClosed = true
+          },
+          prompt: async (_sid: string, blocks: any[]) => {
+            promptBlocks.push(blocks)
+            return { stopReason: "end_turn" }
+          },
+        }
+        procs.push(proc)
+        return proc
+      },
+    })
+
+    try {
+      const sid = "ses-ghost-ns"
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      // Turn 1 (S0): session starts without `3000`
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: baseWithout3000,
+      })
+      await (async () => {
+        const { stream } = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+          headers: { "x-opencode-session-id": sid },
+        } as any)
+        const reader = stream.getReader()
+        while (!(await reader.read()).done) {}
+      })()
+
+      // Later epoch: input.system froze `3000`, then a mid-epoch role:system
+      // notice removed `3000`. applyCodeModeCatalogUpdates strips `3000`
+      // BEFORE updating contextSnapshot.
+      const liveAfterRemoval = applyCodeModeCatalogUpdates(epochWith3000, [
+        {
+          role: "system",
+          content:
+            "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `3000`.",
+        },
+      ])
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: liveAfterRemoval,
+      })
+
+      // agy triggers internal auto-compaction (step_type=23 CHECKPOINT)
+      checkpointIdx = 575
+
+      // Next turn reverts D_cur -> S0 and diffs against liveAfterRemoval:
+      // `3000` MUST NOT be resurrected!
+      await (async () => {
+        const { stream } = await lm.doStream({
+          prompt: [
+            { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+            {
+              role: "assistant",
+              content: [{ type: "text", text: "Done." }],
+              providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+            },
+            { role: "user", content: [{ type: "text", text: "Turn 2 after auto-compact" }] },
+          ],
+          headers: { "x-opencode-session-id": sid },
+        } as any)
+        const reader = stream.getReader()
+        while (!(await reader.read()).done) {}
+      })()
+
+      const sent = procs[0].promptBlocks[1].map((b: any) => b.text).join("")
+      expect(sent).not.toContain("3000")
+      expect(procs[0].promptBlocks[1]).toEqual([
+        { type: "text", text: "Turn 2 after auto-compact" },
+      ])
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 })

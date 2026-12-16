@@ -84,6 +84,7 @@ import {
   apiInstructionsSignature,
   buildApiInstructionsBaseline,
   buildApiInstructionsDeltaFromHashes,
+  buildPostCompactionApiReminder,
   hashApiInstructionEntries,
   normalizeApiInstructionEntries,
   renderApiInstructionsAppend,
@@ -122,6 +123,7 @@ import {
   isCompactionCheckpointOnlyPrompt,
   isSyntheticRestartAfterError,
   isTransientNotFound404Chunk,
+  separateAdjacentTextBlocks,
   type AcpPromptMediaCapabilities,
   type StreamTextState,
 } from "./history-sanitizer.js"
@@ -408,6 +410,12 @@ interface BridgeSession {
   startGeneration: number
   completedAcpTurn?: AcpSessionOwner & { readonly checkpoint: string }
   forkPending?: boolean
+  /**
+   * Armed by `handleSessionRevert` so the next foreground turn tries a native
+   * `session/fork` at the last surviving ACP assistant turn's `forkPoint`
+   * before falling back to plain-text handoff.
+   */
+  pendingRevertFork?: boolean
   forkOrigin?: NonNullable<Session.Info["fork"]>
   forkResolved?: boolean
   forkNeedsStorageProof?: boolean
@@ -493,6 +501,12 @@ interface BridgeSession {
    */
   pendingLegacyContextRebaseline?: boolean
   /**
+   * True after compaction on a session with a recorded `S0` `api/*` baseline so
+   * the next prompt includes a concise reminder for unchanged `<context>` keys
+   * without duplicating their full system-prompt bodies.
+   */
+  pendingPostCompactionApiReminder?: boolean
+  /**
    * Set when a legacy session without a persisted context-sync record is
    * resumed before any `context` hook has delivered a catalog snapshot, so the
    * first prompt adopts the live catalog instead of re-emitting a duplicate copy.
@@ -575,6 +589,7 @@ interface PersistedContextSyncState {
   readonly deliveredApiHashes?: ApiInstructionHashes
   readonly deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
   readonly pendingLegacyContextRebaseline?: boolean
+  readonly pendingPostCompactionApiReminder?: boolean
   readonly lastCheckpointStepIdx?: number
 }
 
@@ -1712,15 +1727,17 @@ export class SessionBridgeManager {
     if (!s.codeModeEnabled) return undefined
     if (!this.procSupportsSystemPromptAppend(proc)) return undefined
     const parts: string[] = []
+    // Place host `api/*` context instructions before the Code Mode catalog so
+    // high-priority host guidance is not buried behind a large tool catalog.
+    const apiText = renderApiInstructionsAppend(
+      apiInstructions ?? s.contextSnapshot?.initialApiInstructions,
+    )
+    if (apiText) parts.push(apiText)
     const catalog = s.contextSnapshot?.effectiveCodeModeCatalog
     if (catalog) parts.push(catalog)
     if (s.contextSnapshot?.mcpDescriptors.some((d) => d.name === "subagent")) {
       parts.push(CODE_MODE_SUBAGENT_GUIDANCE)
     }
-    const apiText = renderApiInstructionsAppend(
-      apiInstructions ?? s.contextSnapshot?.initialApiInstructions,
-    )
-    if (apiText) parts.push(apiText)
     return parts.length > 0 ? parts.join("\n\n") : undefined
   }
 
@@ -1970,25 +1987,74 @@ export class SessionBridgeManager {
   }
 
   /**
-   * Handles OpenCode `session.revert.committed`: `agy acp` has no in-place
-   * trajectory rewind RPC, so invalidate the old `acpSessionId` (without
-   * respawning the live `agy` proc when already running) and force a clean
-   * plain-text handoff of the post-revert conversation history on the next turn.
+   * Resolves a native `session/fork` target for a reverted OpenCode session by
+   * locating the last surviving non-input message in post-revert history and
+   * verifying it is an ACP assistant turn carrying a valid `forkPoint`.
+   * Returns `undefined` (triggering plain-text handoff fallback) when any
+   * non-ACP assistant history exists, `agy` is older than
+   * `MIN_AGY_FORK_POINT_VERSION`, or no verified `forkPoint` is available.
+   */
+  private async resolveNativeRevertFork(
+    s: BridgeSession,
+    prompt: LanguageModelV3CallOptions["prompt"],
+    proc: AcpProcess,
+  ): Promise<{ readonly id: string; readonly messageId: string; readonly isCurrent: () => boolean } | undefined> {
+    if (hasNonAcpAssistantHistory(prompt)) return
+    if (!isAgyVersionAtLeast(proc.agentVersion, MIN_AGY_FORK_POINT_VERSION)) return
+    const context = await this.readSessionContext(s.sessionID)
+    if (!context || context.length === 0) return
+    if (context.some((message) => message.type === "assistant" && message.model.providerID !== ACP_PROVIDER_ID)) {
+      return
+    }
+    const lastNonInput = context
+      .filter(isEffectiveForkMessage)
+      .findLast(
+        (message) =>
+          message.type !== "user" &&
+          message.type !== "synthetic" &&
+          message.type !== "system" &&
+          message.type !== "model-switched" &&
+          message.type !== "agent-switched",
+      )
+    const source = readForkCheckpoint(lastNonInput)
+    if (!source?.point?.sessionId || !source.point.messageId) return
+    const sourceSessionId = source.point.sessionId
+    const sourceMessageId = source.point.messageId
+    const isCurrent = () =>
+      !this.disposed &&
+      !s.resetLock &&
+      !this.sessionLease.hasLease(sourceSessionId) &&
+      ![...this.sessions.values()].some((other) => other.acpSessionId === sourceSessionId)
+    if (!isCurrent()) return
+    return { id: sourceSessionId, messageId: sourceMessageId, isCurrent }
+  }
+
+  /**
+   * Handles OpenCode `session.revert.committed`: invalidates the pre-revert
+   * `acpSessionId` (without respawning the live `agy` proc when already
+   * running) and arms `pendingRevertFork` so the next foreground turn prefers
+   * native `session/fork` at the last surviving ACP assistant turn's
+   * `forkPoint`, falling back cleanly to plain-text handoff when unavailable.
    * Also clears persisted storage when the session is not yet loaded in memory
    * so a post-restart revert cannot resume the pre-revert ACP session.
    */
   async handleSessionRevert(sessionID: string): Promise<void> {
     if (!sessionID || this.disposed) return
     if (!this.sessions.has(sessionID)) {
+      const hadStored = (await this.runStorageGet(sessionID)) !== undefined
       await this.runStorageRemove(sessionID)
+      if (hadStored && !this.disposed) {
+        const cur = this.getOrCreateSession(sessionID)
+        cur.pendingFreshHandoff = true
+        cur.pendingRevertFork = true
+        this.notifyChanged(sessionID)
+      }
       return
     }
-    await this.softResetForHandoff(sessionID)
-    const cur = this.sessions.get(sessionID)
-    if (cur) {
-      cur.pendingFreshHandoff = true
-      this.notifyChanged(sessionID)
-    }
+    await this.softResetForHandoff(sessionID, {
+      pendingFreshHandoff: true,
+      pendingRevertFork: true,
+    })
   }
 
   /**
@@ -2727,7 +2793,7 @@ export class SessionBridgeManager {
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
-      if (!s.proc && !s.startLock) {
+      if (!s.proc && !s.startLock && !s.pendingRevertFork) {
         // Pre-warm in the background; a real turn joins via startLock or reuses the install.
         // No retry on stale: if a reset invalidates this warm, it stays torn
         // down (the foreground turn re-warms on demand) instead of eagerly
@@ -3138,6 +3204,7 @@ export class SessionBridgeManager {
         s.lastModeApplied = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
+        s.pendingRevertFork = undefined
         s.lostAcpSessionId = undefined
         s.deferHandoffStorage = undefined
         s.pendingDesyncReset = undefined
@@ -3174,7 +3241,13 @@ export class SessionBridgeManager {
    * Full `resetSession` (proc dispose) remains for user resets, mode flips,
    * and error recovery.
    */
-  async softResetForHandoff(sessionID: string): Promise<SessionPublicState> {
+  async softResetForHandoff(
+    sessionID: string,
+    postReset?: {
+      readonly pendingFreshHandoff?: boolean
+      readonly pendingRevertFork?: boolean
+    },
+  ): Promise<SessionPublicState> {
     const s = this.sessions.get(sessionID)
     if (s) {
       let releaseReset!: () => void
@@ -3261,7 +3334,8 @@ export class SessionBridgeManager {
         s.lastModelId = undefined
         s.lastModeApplied = undefined
         s.lastError = null
-        s.pendingFreshHandoff = undefined
+        s.pendingFreshHandoff = postReset?.pendingFreshHandoff ? true : undefined
+        s.pendingRevertFork = postReset?.pendingRevertFork ? true : undefined
         s.deferHandoffStorage = undefined
         s.pendingDesyncReset = undefined
         s.pendingPreambleSessionId = undefined
@@ -4265,6 +4339,7 @@ export class SessionBridgeManager {
       s.deliveredApiHashes !== undefined ||
       s.deliveredCodeModeCatalog !== undefined ||
       s.pendingLegacyContextRebaseline === true ||
+      s.pendingPostCompactionApiReminder === true ||
       s.lastCheckpointStepIdx !== undefined
     )
   }
@@ -4283,6 +4358,9 @@ export class SessionBridgeManager {
         : {}),
       ...(s.pendingLegacyContextRebaseline === true
         ? { pendingLegacyContextRebaseline: true }
+        : {}),
+      ...(s.pendingPostCompactionApiReminder === true
+        ? { pendingPostCompactionApiReminder: true }
         : {}),
       ...(s.lastCheckpointStepIdx !== undefined
         ? { lastCheckpointStepIdx: s.lastCheckpointStepIdx }
@@ -4331,6 +4409,9 @@ export class SessionBridgeManager {
         ...(deliveredCodeModeCatalog !== undefined ? { deliveredCodeModeCatalog } : {}),
         ...(parsed.pendingLegacyContextRebaseline === true
           ? { pendingLegacyContextRebaseline: true }
+          : {}),
+        ...(parsed.pendingPostCompactionApiReminder === true
+          ? { pendingPostCompactionApiReminder: true }
           : {}),
         ...(lastCheckpointStepIdx !== undefined ? { lastCheckpointStepIdx } : {}),
       }
@@ -4393,6 +4474,7 @@ export class SessionBridgeManager {
     s.lastCheckpointStepIdx = undefined
     if (!opts?.preservePendingLegacy) {
       s.pendingLegacyContextRebaseline = undefined
+      s.pendingPostCompactionApiReminder = undefined
     }
   }
 
@@ -4421,6 +4503,7 @@ export class SessionBridgeManager {
     s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
     s.deliveredApiInstructionsVersion = launch.observedApiVersion
     s.pendingLegacyContextRebaseline = false
+    s.pendingPostCompactionApiReminder = false
     s.adoptUnrecordedCatalogBaseline = undefined
     s.adoptUnrecordedApiBaseline = undefined
     const checkpointIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
@@ -4460,6 +4543,8 @@ export class SessionBridgeManager {
       s.deliveredApiInstructionsVersion = 0
       s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
       s.pendingLegacyContextRebaseline = false
+      s.pendingPostCompactionApiReminder =
+        s.baselineApiHashes !== undefined && Object.keys(s.baselineApiHashes).length > 0
       s.adoptUnrecordedCatalogBaseline = undefined
       s.adoptUnrecordedApiBaseline = undefined
       return
@@ -4474,6 +4559,7 @@ export class SessionBridgeManager {
       s.deliveredApiFromLiveList = false
       s.deliveredApiInstructionsVersion = 0
       s.pendingLegacyContextRebaseline = true
+      s.pendingPostCompactionApiReminder = false
       s.adoptUnrecordedCatalogBaseline = undefined
       s.adoptUnrecordedApiBaseline = undefined
       if (!alreadyPending) s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
@@ -4992,7 +5078,9 @@ export class SessionBridgeManager {
         }
         throwIfStale()
         if (this.disposed) throw new PluginDisposedError()
-        if (opts?.markFreshHandoff && s.forkPending && !storedId) throw new StaleAcpStartError()
+        if (opts?.markFreshHandoff && (s.forkPending || s.pendingRevertFork) && !storedId) {
+          throw new StaleAcpStartError()
+        }
         let res: any
         let forkMode: AcpMode | undefined
         let resumedMode: { mode: AcpMode; applied: boolean } | undefined
@@ -5045,8 +5133,16 @@ export class SessionBridgeManager {
         }
 
         if (this.disposed) throw new PluginDisposedError()
-        if (!storedId && s.forkPending && !s.forkResolved && opts?.forkPrompt && proc.supportsSessionFork?.()) {
-          const source = await this.resolveNativeFork(s, opts.forkPrompt, proc)
+        if (
+          !storedId &&
+          ((s.forkPending && !s.forkResolved) || s.pendingRevertFork) &&
+          opts?.forkPrompt &&
+          proc.supportsSessionFork?.()
+        ) {
+          const source =
+            s.forkPending && !s.forkResolved
+              ? await this.resolveNativeFork(s, opts.forkPrompt, proc)
+              : await this.resolveNativeRevertFork(s, opts.forkPrompt, proc)
           throwIfStale()
           if (this.disposed) throw new PluginDisposedError()
           if (source?.isCurrent()) {
@@ -5098,13 +5194,15 @@ export class SessionBridgeManager {
           }
         }
         if (!res?.sessionId) {
-          if (s.forkPending || s.lostAcpSessionId) s.deferHandoffStorage = true
+          if (s.forkPending || s.pendingRevertFork || s.lostAcpSessionId) {
+            s.deferHandoffStorage = true
+          }
           if (opts?.markFreshHandoff && !storedId) {
             // A replacement may have removed its invalid mapping before restarting.
             const context = await this.readSessionContext(s.sessionID)
             throwIfStale()
             if (this.disposed) throw new PluginDisposedError()
-            if (s.forkPending) throw new StaleAcpStartError()
+            if (s.forkPending || s.pendingRevertFork) throw new StaleAcpStartError()
             if (context?.some((message) => message.type === "user" || message.type === "assistant")) {
               s.deferHandoffStorage = true
             }
@@ -5217,6 +5315,7 @@ export class SessionBridgeManager {
         const previousDeliveredApiFromLiveList = s.deliveredApiFromLiveList
         const previousDeliveredApiVersion = s.deliveredApiInstructionsVersion
         const previousPendingLegacy = s.pendingLegacyContextRebaseline === true
+        const previousPendingPostCompactionReminder = s.pendingPostCompactionApiReminder === true
         const previousAdoptUnrecordedCatalog = s.adoptUnrecordedCatalogBaseline
         const previousAdoptUnrecordedApi = s.adoptUnrecordedApiBaseline
         const previousCheckpointIdx = s.lastCheckpointStepIdx
@@ -5254,6 +5353,7 @@ export class SessionBridgeManager {
           s.deliveredApiFromLiveList = previousDeliveredApiFromLiveList
           s.deliveredApiInstructionsVersion = previousDeliveredApiVersion
           s.pendingLegacyContextRebaseline = previousPendingLegacy
+          s.pendingPostCompactionApiReminder = previousPendingPostCompactionReminder
           s.adoptUnrecordedCatalogBaseline = previousAdoptUnrecordedCatalog
           s.adoptUnrecordedApiBaseline = previousAdoptUnrecordedApi
           s.lastCheckpointStepIdx = previousCheckpointIdx
@@ -5287,6 +5387,9 @@ export class SessionBridgeManager {
             s.deliveredCodeModeCatalog = persisted.deliveredCodeModeCatalog
             s.pendingLegacyContextRebaseline =
               previousPendingLegacy || persisted.pendingLegacyContextRebaseline === true
+            s.pendingPostCompactionApiReminder =
+              previousPendingPostCompactionReminder ||
+              persisted.pendingPostCompactionApiReminder === true
             s.adoptUnrecordedCatalogBaseline = undefined
             s.adoptUnrecordedApiBaseline = undefined
             s.lastCheckpointStepIdx = persisted.lastCheckpointStepIdx
@@ -5356,6 +5459,7 @@ export class SessionBridgeManager {
         if (forked || !freshSession || opts?.forkPrompt) {
           s.forkResolved = true
           s.forkPending = undefined
+          s.pendingRevertFork = undefined
         }
         if (forked) {
           s.pendingFreshHandoff = undefined
@@ -5371,7 +5475,7 @@ export class SessionBridgeManager {
           s.pendingFreshHandoff = true
           s.deferHandoffStorage = true
         } else {
-          if (forked) {
+          if (forked && s.forkNeedsStorageProof) {
             await this.persistReadyFork(s.sessionID, s.acpSessionId)
             throwIfStale()
           }
@@ -7257,7 +7361,7 @@ export class SessionBridgeManager {
           isolatedUsageBaseline = undefined
         }
         proc
-          .prompt(activeSid, promptBlocks)
+          .prompt(activeSid, separateAdjacentTextBlocks(promptBlocks))
           .then((promptRes) => {
             if (finished) return
             finished = true
@@ -7846,12 +7950,14 @@ export class SessionBridgeManager {
           }
           const observedApiVersion = s.apiInstructionsVersion
           const legacyRebaseline = s.pendingLegacyContextRebaseline === true
+          const postCompactionApiReminder = s.pendingPostCompactionApiReminder === true
           let liveApi: ReadonlyMap<string, string> | undefined
           let liveApiFromLiveList = false
           if (
             s.codeModeEnabled &&
             bridge.procSupportsSystemPromptAppend(proc) &&
             (legacyRebaseline ||
+              postCompactionApiReminder ||
               s.adoptUnrecordedApiBaseline === true ||
               bridge.isApiInstructionsDirty(s))
           ) {
@@ -7901,6 +8007,7 @@ export class SessionBridgeManager {
             observedApiVersion,
             legacyRebaseline,
             legacyRebaselineCovered,
+            postCompactionApiReminder,
             useHandoff,
             liveCodeModeCatalogFp,
             codeModeCatalogDelta,
@@ -7958,8 +8065,19 @@ export class SessionBridgeManager {
                   : request.legacyRebaseline
                     ? buildApiInstructionsBaseline(request.liveApi)
                     : buildApiInstructionsDeltaFromHashes(s.deliveredApiHashes, request.liveApi)
-                if (apiDelta) blocks.unshift({ type: "text", text: apiDelta })
+                const apiReminder =
+                  !adoptUnrecordedApi &&
+                  !request.legacyRebaseline &&
+                  request.postCompactionApiReminder
+                    ? buildPostCompactionApiReminder(s.deliveredApiHashes, request.liveApi)
+                    : undefined
+                const combinedApiUpdate = [apiDelta, apiReminder].filter(Boolean).join("\n\n")
+                if (combinedApiUpdate) blocks.unshift({ type: "text", text: combinedApiUpdate })
                 if (!apiInstructionHashesEqual(s.deliveredApiHashes, nextApiHashes)) {
+                  contextSyncChanged = true
+                }
+                if (request.postCompactionApiReminder) {
+                  s.pendingPostCompactionApiReminder = false
                   contextSyncChanged = true
                 }
                 s.deliveredApiHashes = nextApiHashes
@@ -8026,7 +8144,7 @@ export class SessionBridgeManager {
             }
             turn.promptSettled = false
             if (turn.streamedUsage) turn.streamedUsage.snapshot = undefined
-            const pending = proc.prompt(acpSessionId, blocks)
+            const pending = proc.prompt(acpSessionId, separateAdjacentTextBlocks(blocks))
             turn.promptPromise = pending
             // Track the in-flight prompt so a follow-up turn waits for a
             // cancelled prompt to settle server-side before sending a new one

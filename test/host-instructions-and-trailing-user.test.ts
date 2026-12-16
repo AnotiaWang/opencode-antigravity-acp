@@ -6,6 +6,7 @@ import {
   TEXT_ONLY_HANDOFF_HEADER,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  separateAdjacentTextBlocks,
 } from "../src/history-sanitizer.js"
 import {
   apiInstructionHashesEqual,
@@ -13,6 +14,7 @@ import {
   buildApiInstructionsBaseline,
   buildApiInstructionsDelta,
   buildApiInstructionsDeltaFromHashes,
+  buildPostCompactionApiReminder,
   extractApiInstructionsFromSystem,
   hasApiInstructionDelta,
   hashApiInstructionEntries,
@@ -363,9 +365,9 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
       expect(append1).toContain('<context key="openchamber.lead">')
       expect(append1).toContain(LEAD_VALUE)
       expect(append1).toContain(LEAD_BRIEF_V1)
-      // Order: core/codemode first, then api/* (recency weight matching OpenCode)
-      expect(append1.indexOf("# Code Mode")).toBeLessThan(
-        append1.indexOf('<context key="openchamber.lead">'),
+      // Order: api/* first (higher prominence), then core/codemode catalog
+      expect(append1.indexOf('<context key="openchamber.lead">')).toBeLessThan(
+        append1.indexOf("# Code Mode"),
       )
       // Turn 1 prompt has only the user message (no redundant delta block)
       expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "What is your role?" }])
@@ -484,7 +486,8 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
       expect(procs[0].promptCalls[0].blocks).toEqual([{ type: "text", text: "Turn 1" }])
 
       // Compact #1 with ZERO drift since S0: agy keeps S0 in system prompt,
-      // so Turn 2 MUST NOT duplicate unchanged api/* or Code Mode catalog.
+      // so Turn 2 sends only a concise reminder for unchanged api/* keys
+      // WITHOUT duplicating full api/* bodies or the Code Mode catalog.
       const compact1 = await bridge.compactSession(sid, { fallbackSummary: "fallback 1" })
       expect(compact1.compactedNative).toBe(true)
       expect(procs[0].promptCalls[1].blocks.map((b: any) => b.text).join("\n")).toBe("/compact")
@@ -505,7 +508,18 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
           } as any)
         ).stream,
       )
-      expect(procs[0].promptCalls[2].blocks).toEqual([{ type: "text", text: "Turn 2" }])
+      expect(procs[0].promptCalls[2].blocks).toHaveLength(2)
+      const turn2Reminder = String(procs[0].promptCalls[2].blocks[0].text ?? "")
+      expect(turn2Reminder).toContain("Context was compacted.")
+      expect(turn2Reminder).toContain('"openchamber.checkout"')
+      expect(turn2Reminder).toContain('"openchamber.lead"')
+      expect(turn2Reminder).toContain('"openchamber.lead-brief"')
+      expect(turn2Reminder).not.toContain(LEAD_VALUE)
+      expect(turn2Reminder).not.toContain(LEAD_BRIEF_V1)
+      expect(turn2Reminder).not.toContain(CHECKOUT_V1)
+      expect(turn2Reminder).not.toContain("# Code Mode")
+      expect(turn2Reminder.endsWith("\n\n")).toBe(true)
+      expect(procs[0].promptCalls[2].blocks[1]).toEqual({ type: "text", text: "Turn 2" })
 
       // Mid-session changes BEFORE Compact #2: lead-brief updated, checkout removed,
       // memory added, and Code Mode catalog gains `figma`.
@@ -2569,8 +2583,8 @@ describe("Trailing consecutive role:user messages (multi-quote / synthetic + use
       )
 
       expect(procs[0].promptCalls[1].blocks).toEqual([
-        { type: "text", text: "Quote 1: 可以" },
-        { type: "text", text: "Quote 2: 跳过" },
+        { type: "text", text: "Quote 1: 可以\n\n" },
+        { type: "text", text: "Quote 2: 跳过\n\n" },
         { type: "text", text: "Quote 3: 先不" },
       ])
     } finally {
@@ -2580,7 +2594,7 @@ describe("Trailing consecutive role:user messages (multi-quote / synthetic + use
 })
 
 describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
-  test("stripDisallowedAcpInstructionMessages strips disallowed core/* notices while respecting Code Mode allowlist and non-empty fallback", () => {
+  test("stripDisallowedAcpInstructionMessages strips all system and instruction notice messages (including metadata-less role:system) with non-empty fallback", () => {
     const mkNotice = (id: string, instructionSources?: unknown) => ({
       id,
       role: "user",
@@ -2590,12 +2604,21 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
         ...(instructionSources !== undefined ? { instructionSources } : {}),
       },
     })
+    const mkSystem = (id: string, text: string) => ({
+      role: "system",
+      content: text,
+      // Real OpenCode 2.5.1 omits both `id` and `metadata` on role: "system" messages
+      _tag: id,
+    })
     const userMsg = { id: "u1", role: "user", content: [{ type: "text", text: "可以" }] }
 
-    // Code Mode ON: keeps only notices whose sources are ALL allowlisted
-    // (core/codemode & api/*); mixed notices are dropped so catalog/api updates
-    // flow through the bridge's single delta path.
+    // Code Mode ON: strips ALL role:system notices (including metadata-less
+    // OpenCode 2.5.1 notices) and ALL metadata.notice === "instructions"
+    // messages (api/* & core/codemode flow through the bridge's single delta path).
     const codeModeMsgs: any[] = [
+      mkSystem("sys-mcp", "New MCP server instructions..."),
+      mkSystem("sys-memory", 'The context under "openchamber.memory" changed...'),
+      mkSystem("sys-agents", "The instructions from /repo/AGENTS.md changed..."),
       mkNotice("mcp", ["core/mcp-guidance"]),
       mkNotice("multi-core", ["core/mcp-guidance", "core/instructions", "core/date"]),
       mkNotice("codemode", ["core/codemode"]),
@@ -2607,16 +2630,11 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
       userMsg,
     ]
     stripDisallowedAcpInstructionMessages(codeModeMsgs, true)
-    expect(codeModeMsgs.map((m) => m.id)).toEqual([
-      "codemode",
-      "api",
-      "unknown-empty",
-      "unknown-missing",
-      "u1",
-    ])
+    expect(codeModeMsgs.map((m) => m.id)).toEqual(["u1"])
 
-    // Pure ACP (Code Mode OFF): strips core/codemode and api/* notices too
+    // Pure ACP (Code Mode OFF): identical complete stripping
     const pureAcpMsgs: any[] = [
+      mkSystem("sys-codemode", "The Code Mode tool catalog has changed."),
       mkNotice("mcp", ["core/mcp-guidance"]),
       mkNotice("codemode", ["core/codemode"]),
       mkNotice("api", ["api/openchamber.memory"]),
@@ -2670,6 +2688,10 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
 
     const mkMessages = () => [
       {
+        role: "system",
+        content: "The Code Mode tool catalog has changed.\n\nThe following tool namespaces are no longer available and must not be used: `3000`.",
+      },
+      {
         id: "mcp-guidance",
         role: "user",
         content: [{ type: "text", text: "<system-update>3000-node-flow</system-update>" }],
@@ -2695,7 +2717,8 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
           expect(contextHook).toBeDefined()
           expect(generateHook).toBeDefined()
 
-          // 1. ACP model in Code Mode: strips core/mcp-guidance, keeps core/codemode + user
+          // 1. ACP model in Code Mode: strips ALL system/instruction notices
+          //    (api/* and core/codemode updates flow via the bridge's single delta path)
           const acpCm: any = {
             sessionID: "ses-notice-cm",
             model: { providerID: ACP_PROVIDER_ID },
@@ -2705,9 +2728,9 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
             tools: { execute: { description: "Run JS", input: { type: "object" } } },
           }
           yield* contextHook!(acpCm)
-          expect(acpCm.messages.map((m: any) => m.id)).toEqual(["codemode-update", "user-turn"])
+          expect(acpCm.messages.map((m: any) => m.id)).toEqual(["user-turn"])
 
-          // 2. ACP model in Pure ACP: strips both core/mcp-guidance and core/codemode
+          // 2. ACP model in Pure ACP: strips all system/instruction notices
           yield* rpcHandlers.setCodeMode({ sessionID: "ses-notice-pure", codeModeEnabled: false })
           const acpPure: any = {
             sessionID: "ses-notice-pure",
@@ -2720,7 +2743,7 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
           yield* contextHook!(acpPure)
           expect(acpPure.messages.map((m: any) => m.id)).toEqual(["user-turn"])
 
-          // 3. Non-ACP model: preserves all instruction notices intact
+          // 3. Non-ACP model: preserves all system & instruction notices intact
           const nonAcp: any = {
             sessionID: "ses-notice-non-acp",
             model: { providerID: "anthropic" },
@@ -2730,7 +2753,8 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
             tools: {},
           }
           yield* contextHook!(nonAcp)
-          expect(nonAcp.messages.map((m: any) => m.id)).toEqual([
+          expect(nonAcp.messages.map((m: any) => m.id ?? m.role)).toEqual([
+            "system",
             "mcp-guidance",
             "codemode-update",
             "user-turn",
@@ -2749,5 +2773,248 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
         }),
       ),
     )
+  })
+
+  test("buildPostCompactionApiReminder lists only unchanged S0 keys without duplicating bodies, and separateAdjacentTextBlocks prevents gluing", () => {
+    const s0 = normalizeApiInstructionEntries([
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.memory", value: MEMORY_VALUE },
+    ])
+    const s0Hashes = hashApiInstructionEntries(s0)
+    const live = normalizeApiInstructionEntries([
+      { key: "openchamber.lead", value: LEAD_BRIEF_V2 },
+      { key: "openchamber.memory", value: MEMORY_VALUE },
+      { key: "openchamber.checkout", value: CHECKOUT_V1 },
+    ])
+
+    const reminder = buildPostCompactionApiReminder(s0Hashes, live)
+    expect(reminder).toBeDefined()
+    expect(reminder).toContain('"openchamber.memory"')
+    expect(reminder).not.toContain('"openchamber.lead"')
+    expect(reminder).not.toContain('"openchamber.checkout"')
+    expect(reminder).not.toContain(MEMORY_VALUE)
+
+    expect(buildPostCompactionApiReminder(s0Hashes, new Map())).toBeUndefined()
+    expect(buildPostCompactionApiReminder(undefined, live)).toBeUndefined()
+
+    // separateAdjacentTextBlocks ensures blank-line separation only between adjacent text blocks
+    expect(
+      separateAdjacentTextBlocks([
+        { type: "text", text: "Delta." },
+        { type: "text", text: "User prompt" },
+      ]),
+    ).toEqual([
+      { type: "text", text: "Delta.\n\n" },
+      { type: "text", text: "User prompt" },
+    ])
+    expect(
+      separateAdjacentTextBlocks([
+        { type: "text", text: "Handoff\n" },
+        { type: "text", text: "User prompt" },
+      ]),
+    ).toEqual([
+      { type: "text", text: "Handoff\n\n" },
+      { type: "text", text: "User prompt" },
+    ])
+    expect(
+      separateAdjacentTextBlocks([
+        { type: "text", text: "Already spaced\n\n" },
+        { type: "text", text: "Next" },
+      ]),
+    ).toEqual([
+      { type: "text", text: "Already spaced\n\n" },
+      { type: "text", text: "Next" },
+    ])
+    expect(
+      separateAdjacentTextBlocks([
+        { type: "text", text: "Before image" },
+        { type: "image", mimeType: "image/png", data: "AQID" },
+        { type: "text", text: "After image" },
+      ]),
+    ).toEqual([
+      { type: "text", text: "Before image" },
+      { type: "image", mimeType: "image/png", data: "AQID" },
+      { type: "text", text: "After image" },
+    ])
+    expect(
+      separateAdjacentTextBlocks([
+        { type: "text", text: "A" },
+        { type: "text", text: "" },
+        { type: "text", text: "B" },
+      ]),
+    ).toEqual([
+      { type: "text", text: "A\n\n" },
+      { type: "text", text: "" },
+      { type: "text", text: "B" },
+    ])
+    expect(TEXT_ONLY_HANDOFF_HEADER).toContain("new session")
+  })
+
+  test("post-compaction api/* reminder persists across reload, fires on agy auto-compaction, and retries on transient entry.list failure", async () => {
+    let failEntryList = false
+    let checkpointIdx = -1
+    const liveEntries = [
+      { key: "openchamber.lead", value: LEAD_VALUE },
+      { key: "openchamber.memory", value: MEMORY_VALUE },
+    ]
+    const { ctx } = makeMockCtx({
+      liveEntries: () => {
+        if (failEntryList) throw new Error("transient entry.list failure")
+        return liveEntries
+      },
+    })
+
+    const sid = "ses-compact-reminder-durable"
+    const procs1: any[] = []
+    const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-reminder-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, nativeCompact: true })
+        procs1.push(p)
+        return p
+      },
+    })
+    try {
+      bridge1.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm1 = bridge1.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm1.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      // Manual compact sets pendingPostCompactionApiReminder and persists it
+      await bridge1.compactSession(sid, { fallbackSummary: "summary" })
+    } finally {
+      await bridge1.disposeAll()
+    }
+
+    // Reload bridge from shared ctx storage, with transient entry.list failure first
+    const procs2: any[] = []
+    const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-reminder-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      discoverAgyMcps: () => [],
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: () => {
+        const p = makeFakeProc({ supportsAppend: true, nativeCompact: true, resumeSucceeds: true })
+        procs2.push(p)
+        return p
+      },
+    })
+    try {
+      bridge2.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: SAMPLE_CODEMODE_CATALOG,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+
+      // Transient entry.list failure keeps reminder pending for the next turn
+      failEntryList = true
+      await readAllParts(
+        (
+          await lm2.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2 (transient error)" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs2[0].promptCalls[0].blocks).toEqual([
+        { type: "text", text: "Turn 2 (transient error)" },
+      ])
+
+      // Recovery: reminder delivers once and clears in persisted sync state
+      failEntryList = false
+      await readAllParts(
+        (
+          await lm2.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 3 (recovered)" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs2[0].promptCalls[1].blocks).toHaveLength(2)
+      expect(procs2[0].promptCalls[1].blocks[0].text).toContain("Context was compacted.")
+      expect(procs2[0].promptCalls[1].blocks[0].text).toContain('"openchamber.memory"')
+      expect(procs2[0].promptCalls[1].blocks[1]).toEqual({
+        type: "text",
+        text: "Turn 3 (recovered)",
+      })
+
+      // Next turn has no repeat reminder
+      await readAllParts(
+        (
+          await lm2.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 4 (steady)" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs2[0].promptCalls[2].blocks).toEqual([{ type: "text", text: "Turn 4 (steady)" }])
+
+      // agy internal auto-compaction (checkpoint advances) arms one-shot reminder again
+      checkpointIdx = 42
+      await readAllParts(
+        (
+          await lm2.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "Done." }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 5 (auto-compact)" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      expect(procs2[0].promptCalls[3].blocks).toHaveLength(2)
+      expect(procs2[0].promptCalls[3].blocks[0].text).toContain("Context was compacted.")
+      expect(procs2[0].promptCalls[3].blocks[0].text).toContain('"openchamber.memory"')
+      expect(procs2[0].promptCalls[3].blocks[1]).toEqual({
+        type: "text",
+        text: "Turn 5 (auto-compact)",
+      })
+    } finally {
+      await bridge2.disposeAll()
+    }
   })
 })
