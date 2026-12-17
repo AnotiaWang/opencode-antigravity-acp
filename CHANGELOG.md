@@ -5,6 +5,30 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.7.2 - 2026-12-17
+
+### 更新内容
+
+- **修复跨模型压缩交接与空闲/纯原生工具压缩采纳**：基于 `ctx.session.context` 识别非 ACP 模型压缩与历史分叉，避免从其它模型切回 ACP 时误用陈旧轨迹立刻触发自动压缩；细化 `handleCompactionEnded()` 对空闲即时刷新、停泊进程延迟执行与纯原生工具回合的处理，并在 `runNativeCompact()` 内补齐配额冷却拦截。
+- **修复内部压缩后用量抑制粘滞与重复 `/compact`**：当 `agy` 回合内触发自身自动压缩（`step_type = 23`）且 checkpoint 相对既有基线真实步进后，即时解除 `suppressContextOverflowUsage` 并清除待执行的 `pendingNativeCompact`，恢复真实上下文占用上报并避免回合末重复压缩。
+- **修复滞后 `session.inbox.enqueued` 自取消与 steer 取消用量竞态**：在事件订阅层按会话追踪已结算 `inboxID` 并在 `handleSteer()` 内核对 `session.context`，彻底消除空闲子会话刚收消息即被延迟 `enqueued` 事件自取消并误转 `idle` 的竞态；同时在合法 steer 取消后有界等待 500ms 以完整回收 `gen_metadata` 用量。
+- **修复本地 MCP Relay `keepAliveTimeout` 断连**：调高 `McpRelayServer` 的 `keepAliveTimeout` / `headersTimeout` 并禁用 `requestTimeout`，同时为 `/mcp/:sessionID` JSON-RPC 响应返回 `Connection: close`（保留 `/proxy/` 长连接），消除 Go 客户端复用空闲 loopback 连接触发的 `connection reset by peer`。
+- **目录顺序无关指纹、分叉基线与原生后台任务边界提示**：`codemode-catalog` 改为按码点排序的顺序无关规范化指纹，分叉与回退原生分叉保留源轨迹 `S0` 基线；在系统提示追加精简、宿主无关的 `CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE`，引导模型通过原生生命周期管理内部后台任务而非将内部任务 ID 传入外部宿主等待工具。
+- **统一进程销毁路径与接入宿主 Effect 日志**：收敛 `disposeProcWithoutCancel()`，消除立即销毁路径下 `SIGTERM` 与冗余 `session/cancel` / `session/close` 的关闭期竞态；通过捕获宿主 Effect logger 上下文路由运行时警告，避免 `opencode serve --service` 下 `console.warn` 静默丢弃；同步完成 `session-bridge` 内部模块化拆分与冗余清理。
+
+### What's Changed
+
+- **Cross-model compaction handoff & idle/native-tool compaction adoption:** Detect non-ACP compactions and history divergence via `ctx.session.context` so switching back from another provider rotates cleanly instead of resuming a stale ACP trajectory into immediate auto-compaction. Refine `handleCompactionEnded()` across idle immediate refresh, parked-process deferral, and native-only tool turns, with quota-cooldown guarding in `runNativeCompact()`.
+- **Clear sticky overflow suppression & redundant `/compact` after internal compaction:** When `agy` advances its internal auto-compaction checkpoint (`step_type = 23`) strictly beyond an existing baseline mid-turn, immediately clear `suppressContextOverflowUsage` and `pendingNativeCompact` so post-compaction input/cache usage reports accurately and avoids a duplicate end-of-turn `/compact`.
+- **Fix stale `session.inbox.enqueued` self-steer race & steer-cancel usage settle:** Track bounded per-session settled `inboxID`s on `delivered`/`cancelled` events and verify `session.context` in `handleSteer()` so lagging `enqueued` events never self-cancel a freshly started turn into premature `idle`. Keep a bounded 500ms settle wait on legitimate steer cancels to capture canceled `gen_metadata` usage.
+- **Eliminate local MCP relay `connection reset by peer`:** Raise `McpRelayServer` `keepAliveTimeout`/`headersTimeout`, disable `requestTimeout`, and send `Connection: close` on `/mcp/:sessionID` JSON-RPC responses (keeping `/proxy/` keep-alive intact) to prevent Go's HTTP client from reusing half-closed loopback sockets.
+- **Order-invariant catalog fingerprints, fork baselines & native background-task guidance:** Canonicalize Code Mode catalog fingerprints independent of namespace order, preserve source `S0` baselines across native `session/fork` and revert forks, and append a concise, host-agnostic `CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE` note clarifying that Antigravity-managed background tasks follow Antigravity's native lifecycle rather than external host wait registries.
+- **Clean proc disposal ordering, host Effect warning logging & internal modularization:** Unify immediate teardown in `disposeProcWithoutCancel()` to stop firing redundant `session/cancel`/`session/close` right before `SIGTERM`/`killImmediate` (while preserving live-process cancels), route plugin runtime warnings through the captured host Effect logger so they reach `opencode.log` under `serve --service`, and split `session-bridge` into cohesive internal modules.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.7.1...v0.7.2
+
+---
+
 ## v0.7.1 - 2026-12-16
 
 ### 更新内容
