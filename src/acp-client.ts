@@ -522,11 +522,6 @@ export function resolveAcpAuthMethod(env: NodeJS.ProcessEnv = process.env): AcpA
   return "oauth-personal"
 }
 
-export interface AcpAuthenticateParams {
-  readonly methodId?: string
-  readonly apiKey?: string
-}
-
 const OAUTH_COLLIDING_ENV_KEYS = [
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -707,23 +702,6 @@ function firstNonEmptyString(
     }
   }
   return undefined
-}
-
-/**
- * Returns true when `agentCapabilities` advertises `agy 1.5.25+`
- * `_meta.antigravity.autoReview` support in `initialize`.
- */
-export function supportsAcpAutoReview(
-  capabilities: AcpAgentCapabilities | undefined,
-): boolean {
-  const meta = asPlainRecord(capabilities?._meta)
-  const agy = asPlainRecord(meta?.antigravity)
-  const autoReview = agy?.autoReview
-  if (autoReview === true) return true
-  const obj = asPlainRecord(autoReview)
-  if (!obj) return false
-  if (obj.supported === false || obj.enabled === false) return false
-  return true
 }
 
 /**
@@ -1001,7 +979,7 @@ export class AcpProcess {
       this.failAllPending(err)
     })
 
-    this.proc.on("exit", (code, signal) => {
+    const onTerminate = (code: number | null, signal: NodeJS.Signals | null) => {
       this.closed = true
       const tail = this.stderrLines.join("\n")
       this.failAllPending(
@@ -1010,18 +988,10 @@ export class AcpProcess {
         ),
       )
       this.notifyExit(code, signal, tail)
-    })
+    }
 
-    this.proc.on("close", (code, signal) => {
-      this.closed = true
-      const tail = this.stderrLines.join("\n")
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
-      )
-      this.notifyExit(code, signal, tail)
-    })
+    this.proc.on("exit", onTerminate)
+    this.proc.on("close", onTerminate)
   }
 
   get isClosed(): boolean {
@@ -1044,10 +1014,6 @@ export class AcpProcess {
     return supportsAcpSystemPromptAppend(this._agentCapabilities)
   }
 
-  supportsAutoReview(): boolean {
-    return supportsAcpAutoReview(this._agentCapabilities)
-  }
-
   supportsSessionFork(): boolean {
     const capabilities = this._agentCapabilities
     return [capabilities?.sessionCapabilities?.fork, capabilities?.session_capabilities?.fork]
@@ -1066,16 +1032,8 @@ export class AcpProcess {
     return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_NATIVE_USAGE_VERSION)
   }
 
-  supportsHttpMcp(): boolean {
-    return supportsAcpHttpMcp(this._agentCapabilities)
-  }
-
   supportsAudioPrompt(): boolean {
     return supportsAcpAudioPrompt(this._agentCapabilities)
-  }
-
-  supportsEmbeddedContextPrompt(): boolean {
-    return supportsAcpEmbeddedContextPrompt(this._agentCapabilities)
   }
 
   supportsMultimodalResourcePrompt(): boolean {
@@ -1459,26 +1417,15 @@ export class AcpProcess {
    * Benign already-authenticated errors resolve `undefined` so cached/env
    * auth keeps working seamlessly. Unknown servers resolve `undefined`.
    */
-  async authenticate(params?: AcpAuthenticateParams): Promise<any | undefined> {
-    const rawMethod = params?.methodId
-    const methodId =
-      rawMethod && (KNOWN_AUTH_METHODS as readonly string[]).includes(rawMethod)
-        ? rawMethod
-        : resolveAcpAuthMethod()
-    if (
-      methodId === "gemini-api-key" &&
-      !process.env.GEMINI_API_KEY?.trim() &&
-      !params?.apiKey?.trim()
-    ) {
+  async authenticate(): Promise<any | undefined> {
+    const methodId = resolveAcpAuthMethod()
+    if (methodId === "gemini-api-key" && !process.env.GEMINI_API_KEY?.trim()) {
       throw new Error(
-        'ACP auth method "gemini-api-key" requires GEMINI_API_KEY to be set (or pass apiKey). Set GEMINI_API_KEY or choose another method via ANTIGRAVITY_ACP_AUTH_METHOD (oauth-personal | oauth-business | gemini-api-key | agent-platform).',
+        'ACP auth method "gemini-api-key" requires GEMINI_API_KEY to be set. Set GEMINI_API_KEY or choose another method via ANTIGRAVITY_ACP_AUTH_METHOD (oauth-personal | oauth-business | gemini-api-key | agent-platform).',
       )
     }
-    const payload: any = {
+    const payload = {
       methodId: methodId === "oauth-business" && this.unifiedGoogleLogin ? "oauth-personal" : methodId,
-    }
-    if (params?.apiKey) {
-      payload._meta = { apiKey: params.apiKey }
     }
     try {
       // agy also boots its backend and refreshes post-login settings during authentication.

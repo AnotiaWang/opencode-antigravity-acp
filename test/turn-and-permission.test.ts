@@ -4,7 +4,6 @@ import { Effect } from "effect"
 import {
   extractAcpAutoReview,
   formatAcpAutoReviewNote,
-  supportsAcpAutoReview,
   type AcpPermissionOption,
   type AcpPermissionRequestParams,
   type AcpProcess,
@@ -612,15 +611,7 @@ test("closes open interim text block before emitting tool-result when a backgrou
   }
 })
 
-test("supportsAcpAutoReview and extractAcpAutoReview parse agy 1.5.25 autoReview capabilities and metadata", () => {
-  expect(supportsAcpAutoReview(undefined)).toBe(false)
-  expect(supportsAcpAutoReview({ _meta: { antigravity: {} } })).toBe(false)
-  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: false } } })).toBe(false)
-  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: { supported: false } } } })).toBe(false)
-  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: true } } })).toBe(true)
-  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: { enabled: true } } } })).toBe(true)
-  expect(supportsAcpAutoReview({ _meta: { antigravity: { autoReview: {} } } })).toBe(true)
-
+test("extractAcpAutoReview parses agy 1.5.25 autoReview metadata", () => {
   const escalated = extractAcpAutoReview({
     _meta: {
       antigravity: {

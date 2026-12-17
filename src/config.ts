@@ -350,27 +350,19 @@ export function parseMcpPassthroughMode(raw: unknown): AcpMcpPassthroughMode | u
   return undefined
 }
 
+const NON_SHORTHAND_MCP_TOKENS = new Set(["disabled", "false", "0", "auto"])
+
 function extractMcpServerShorthand(tokens: readonly string[]): {
   readonly mode?: AcpMcpPassthroughMode
   readonly servers: string[]
 } {
   if (tokens.length === 1) {
     const normalized = tokens[0].trim().toLowerCase()
-    if (normalized === "*" || normalized === "all") {
-      return { mode: "all", servers: [] }
-    }
-    if (
-      normalized === "dedup" ||
-      normalized === "dedupe" ||
-      normalized === "non-duplicate" ||
-      normalized === "non_duplicate" ||
-      normalized === "nonduplicate" ||
-      normalized === "unique"
-    ) {
-      return { mode: "dedup", servers: [] }
-    }
-    if (normalized === "off" || normalized === "none") {
-      return { mode: "off", servers: [] }
+    if (!NON_SHORTHAND_MCP_TOKENS.has(normalized)) {
+      const mode = parseMcpPassthroughMode(normalized)
+      if (mode && mode !== "manual") {
+        return { mode, servers: [] }
+      }
     }
   }
   return { servers: [...tokens] }

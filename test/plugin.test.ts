@@ -830,27 +830,41 @@ describe("History sanitizer & cross-model context handoff", () => {
   })
 
   test("negotiates unified Google login only when the separate Enterprise method disappears", async () => {
-    for (const [ids, expected] of [
-      [["oauth-personal"], "oauth-personal"],
-      [["oauth-personal", "oauth-business"], "oauth-business"],
-      [["agent-platform"], "oauth-business"],
-      [undefined, "oauth-business"],
-    ] as const) {
-      const proc = Object.create(AcpProcess.prototype) as AcpProcess
-      const sent: unknown[] = []
-      proc.request = async (method, params): Promise<any> => {
-        if (method === "initialize") return { authMethods: ids?.map((id) => ({ id })) }
-        sent.push(params)
+    const prevAuth = process.env.ANTIGRAVITY_ACP_AUTH_METHOD
+    const prevKey = process.env.GEMINI_API_KEY
+    try {
+      for (const [ids, expected] of [
+        [["oauth-personal"], "oauth-personal"],
+        [["oauth-personal", "oauth-business"], "oauth-business"],
+        [["agent-platform"], "oauth-business"],
+        [undefined, "oauth-business"],
+      ] as const) {
+        const proc = Object.create(AcpProcess.prototype) as AcpProcess
+        const sent: unknown[] = []
+        proc.request = async (method, params): Promise<any> => {
+          if (method === "initialize") return { authMethods: ids?.map((id) => ({ id })) }
+          sent.push(params)
+        }
+        await proc.initialize()
+        delete process.env.GEMINI_API_KEY
+        process.env.ANTIGRAVITY_ACP_AUTH_METHOD = "oauth-business"
+        await proc.authenticate()
+        process.env.ANTIGRAVITY_ACP_AUTH_METHOD = "gemini-api-key"
+        process.env.GEMINI_API_KEY = "fixture"
+        await proc.authenticate()
+        process.env.ANTIGRAVITY_ACP_AUTH_METHOD = "agent-platform"
+        await proc.authenticate()
+        expect(sent).toEqual([
+          { methodId: expected },
+          { methodId: "gemini-api-key" },
+          { methodId: "agent-platform" },
+        ])
       }
-      await proc.initialize()
-      await proc.authenticate({ methodId: "oauth-business" })
-      await proc.authenticate({ methodId: "gemini-api-key", apiKey: "fixture" })
-      await proc.authenticate({ methodId: "agent-platform" })
-      expect(sent).toEqual([
-        { methodId: expected },
-        { methodId: "gemini-api-key", _meta: { apiKey: "fixture" } },
-        { methodId: "agent-platform" },
-      ])
+    } finally {
+      if (prevAuth === undefined) delete process.env.ANTIGRAVITY_ACP_AUTH_METHOD
+      else process.env.ANTIGRAVITY_ACP_AUTH_METHOD = prevAuth
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY
+      else process.env.GEMINI_API_KEY = prevKey
     }
   })
 

@@ -73,7 +73,7 @@ export function stripAcpNoticeMessages<
  */
 export function stripDisallowedAcpInstructionMessages<
   T extends { readonly role?: unknown; readonly metadata?: Record<string, unknown> },
->(messages: T[], _codeModeEnabled?: boolean): void {
+>(messages: T[]): void {
   if (!Array.isArray(messages) || messages.length === 0) return
   const filtered = messages.filter(
     (msg) => msg?.role !== "system" && msg?.metadata?.notice !== "instructions",
@@ -348,7 +348,7 @@ export default Plugin.define({
               epochCodeModeCatalog,
               input.messages as readonly unknown[],
             )
-            stripDisallowedAcpInstructionMessages(input.messages, codeModeEnabled)
+            stripDisallowedAcpInstructionMessages(input.messages)
             sanitizeForAcpModel(input.messages as any[])
             const apiInstructions = codeModeEnabled
               ? extractApiInstructionsFromSystem(input.system as readonly unknown[])
@@ -397,7 +397,7 @@ export default Plugin.define({
         Effect.sync(() => {
           stripAcpNoticeMessages(input.messages)
           if (input.model.providerID === ACP_PROVIDER_ID) {
-            stripDisallowedAcpInstructionMessages(input.messages, false)
+            stripDisallowedAcpInstructionMessages(input.messages)
             sanitizeForAcpModel(input.messages as any[])
             input.system = []
             input.tools = {}
@@ -598,6 +598,19 @@ export default Plugin.define({
                   )
                   return
                 }
+                const applyMcpPassthroughMode = (mode: AcpMcpPassthroughMode) =>
+                  Effect.gen(function* () {
+                    const next = yield* Effect.promise(() =>
+                      bridge.setMcpPassthroughMode(input.sessionID, mode),
+                    )
+                    const headline = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".`
+                    const desc = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}" (${formatMcpSummaryDetails(next)})`
+                    yield* postNotice(
+                      input.sessionID,
+                      `${headline}\n${formatMcpStatusNotice(next)}`,
+                      desc,
+                    )
+                  })
                 const action = args[0].toLowerCase()
                 if (action === "mode") {
                   if (!args[1]) {
@@ -615,31 +628,13 @@ export default Plugin.define({
                     yield* postNotice(input.sessionID, msg, msg)
                     return
                   }
-                  const next = yield* Effect.promise(() =>
-                    bridge.setMcpPassthroughMode(input.sessionID, parsedMode),
-                  )
-                  const headline = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".`
-                  const desc = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}" (${formatMcpSummaryDetails(next)})`
-                  yield* postNotice(
-                    input.sessionID,
-                    `${headline}\n${formatMcpStatusNotice(next)}`,
-                    desc,
-                  )
+                  yield* applyMcpPassthroughMode(parsedMode)
                   return
                 }
                 if (args.length === 1) {
                   const shorthandMode = parseMcpPassthroughMode(action)
                   if (shorthandMode) {
-                    const next = yield* Effect.promise(() =>
-                      bridge.setMcpPassthroughMode(input.sessionID, shorthandMode),
-                    )
-                    const headline = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}".`
-                    const desc = `Direct MCP passthrough mode set to "${next.mcpPassthroughMode}" (${formatMcpSummaryDetails(next)})`
-                    yield* postNotice(
-                      input.sessionID,
-                      `${headline}\n${formatMcpStatusNotice(next)}`,
-                      desc,
-                    )
+                    yield* applyMcpPassthroughMode(shorthandMode)
                     return
                   }
                 }

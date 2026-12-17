@@ -313,7 +313,7 @@ rl.on("line", (line) => {
       const proc = new AcpProcess({ cwd: tmpDir, binaryPath: fakeBin })
       try {
         await proc.initialize()
-        expect(proc.supportsHttpMcp()).toBe(true)
+        expect(supportsAcpHttpMcp(proc.agentCapabilities)).toBe(true)
         expect(proc.supportsAudioPrompt()).toBe(true)
         expect(proc.supportsMultimodalResourcePrompt()).toBe(true)
 

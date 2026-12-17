@@ -2629,7 +2629,7 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
       mkNotice("unknown-missing"),
       userMsg,
     ]
-    stripDisallowedAcpInstructionMessages(codeModeMsgs, true)
+    stripDisallowedAcpInstructionMessages(codeModeMsgs)
     expect(codeModeMsgs.map((m) => m.id)).toEqual(["u1"])
 
     // Pure ACP (Code Mode OFF): identical complete stripping
@@ -2640,12 +2640,12 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
       mkNotice("api", ["api/openchamber.memory"]),
       userMsg,
     ]
-    stripDisallowedAcpInstructionMessages(pureAcpMsgs, false)
+    stripDisallowedAcpInstructionMessages(pureAcpMsgs)
     expect(pureAcpMsgs.map((m) => m.id)).toEqual(["u1"])
 
     // Never leaves messages empty when every message would be stripped
     const onlyDisallowed: any[] = [mkNotice("mcp-only", ["core/mcp-guidance"])]
-    stripDisallowedAcpInstructionMessages(onlyDisallowed, true)
+    stripDisallowedAcpInstructionMessages(onlyDisallowed)
     expect(onlyDisallowed.map((m) => m.id)).toEqual(["mcp-only"])
   })
 
