@@ -2,6 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Scope } from "effect"
 import http from "node:http"
 import path from "node:path"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import {
   buildAgySpawnArgs,
   type AcpProcessOptions,
@@ -43,17 +46,6 @@ afterEach(() => {
   resetSharedCatalogForTests()
 })
 
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
 function makeMockCtx(
   initialStorage: Record<string, any> = {},
   extra: {
@@ -61,110 +53,12 @@ function makeMockCtx(
     readonly worktrees?: readonly string[]
   } = {},
 ) {
-  const store = new Map<string, any>(Object.entries(initialStorage))
-  const hooks = new Map<string, Array<(input: any) => Effect.Effect<void>>>()
-  const commands = new Map<string, { name: string; description?: string; execute: (input: any) => Effect.Effect<void, unknown> }>()
-  const notices: Array<{
-    sessionID: string
-    text: string
-    description?: string
-    metadata?: Record<string, unknown>
-    resume?: boolean
-  }> = []
-  let providerReloadCount = 0
-  let mcpEntries: Array<[string, any]> = []
-  let mcpTransformCb: ((editor: any) => void) | undefined
-
-  const ctx: any = {
-    location: { directory: "/tmp/acp-enhancements-test" },
-    options: extra.options ?? {},
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, val: any) =>
-        Effect.sync(() => {
-          store.set(key, val)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-enhancements-test" } }),
-      update: () => Effect.void,
-      synthetic: (input: any) =>
-        Effect.sync(() => {
-          notices.push(input)
-          return {}
-        }),
-      hook: (name: string, cb: (input: any) => Effect.Effect<void>) =>
-        Effect.sync(() => {
-          const list = hooks.get(name) ?? []
-          list.push(cb)
-          hooks.set(name, list)
-          return { dispose: Effect.void }
-        }),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    provider: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () =>
-        Effect.sync(() => {
-          providerReloadCount += 1
-        }),
-    },
-    aisdk: {
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    rpc: {
-      register: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    event: {
-      subscribe: () => ({ pipe: () => Effect.void }),
-    },
-    mcp: {
-      transform: (cb: (editor: any) => void) =>
-        Effect.sync(() => {
-          mcpTransformCb = cb
-          cb({ list: () => mcpEntries })
-          return { dispose: Effect.void }
-        }),
-    },
-    command: {
-      transform: (cb: (editor: any) => void) =>
-        Effect.sync(() => {
-          cb({
-            add: (def: any) => {
-              commands.set(def.name, def)
-            },
-          })
-          return { dispose: Effect.void }
-        }),
-    },
-    worktree: extra.worktrees
-      ? {
-          list: () =>
-            Effect.succeed({
-              data: extra.worktrees!.map((dir) => ({ directory: dir })),
-            }),
-        }
-      : undefined,
-  }
-
-  return {
-    ctx,
-    store,
-    hooks,
-    commands,
-    notices,
-    getProviderReloadCount: () => providerReloadCount,
-    setMcps(entries: Array<[string, any]>) {
-      mcpEntries = entries
-      mcpTransformCb?.({ list: () => mcpEntries })
-    },
-  }
+  return createMockCtx({
+    directory: "/tmp/acp-enhancements-test",
+    initialStorage,
+    options: extra.options,
+    worktrees: extra.worktrees,
+  })
 }
 
 function makeFakeProc(overrides: {
@@ -173,48 +67,14 @@ function makeFakeProc(overrides: {
   readonly onResumeSession?: (params: any) => any
   readonly onPrompt?: (sid: string, blocks: any[]) => Promise<any>
 } = {}) {
-  const setModeCalls: Array<{ sid: string; mode: string }> = []
-  const newSessionCalls: any[] = []
-  const resumeSessionCalls: any[] = []
-  const promptCalls: Array<{ sid: string; blocks: any[] }> = []
-  let seq = 0
-  const proc: any = {
-    isClosed: false,
-    disposed: false,
-    setModeCalls,
-    newSessionCalls,
-    resumeSessionCalls,
-    promptCalls,
-    initialize: async () => ({}),
-    authenticate: async () => ({}),
-    newSession: async (params: any) => {
-      newSessionCalls.push(params)
-      return overrides.onNewSession?.(params) ?? { sessionId: `acp-sess-${++seq}` }
-    },
-    resumeSession: async (params: any) => {
-      resumeSessionCalls.push(params)
-      if (overrides.onResumeSession) return overrides.onResumeSession(params)
-      return { sessionId: params.sessionId }
-    },
-    setModel: async () => {},
-    setConfigOption: async () => {},
-    setMode: async (sid: string, mode: string) => {
-      setModeCalls.push({ sid, mode })
-      overrides.onSetMode?.(sid, mode)
-    },
-    prompt: async (sid: string, blocks: any[]) => {
-      promptCalls.push({ sid, blocks })
-      return overrides.onPrompt?.(sid, blocks) ?? { stopReason: "end_turn" }
-    },
-    closeSession: async () => {},
-    cancel: async () => {},
-    notifyCancel: () => {},
-    dispose: async () => {
-      proc.disposed = true
-      proc.isClosed = true
-    },
-  }
-  return proc
+  return createFakeProc({
+    onSetMode: overrides.onSetMode,
+    onNewSession: overrides.onNewSession,
+    onResumeSession: overrides.onResumeSession,
+    onPrompt: overrides.onPrompt
+      ? (sid, blocks) => overrides.onPrompt!(sid, blocks as any[])
+      : undefined,
+  })
 }
 
 describe("Plugin config, spawn args, and MCP conversion", () => {

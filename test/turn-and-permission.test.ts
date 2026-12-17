@@ -13,26 +13,10 @@ import {
 } from "../src/acp-client.js"
 import { resolvePluginConfig } from "../src/config.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (error: Error) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
-
-async function readParts(stream: ReadableStream<LanguageModelV3StreamPart>) {
-  const parts: LanguageModelV3StreamPart[] = []
-  const reader = stream.getReader()
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) return parts
-    parts.push(value)
-  }
-}
+import { deferred } from "./_helpers/async.js"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts as readParts } from "./_helpers/stream.js"
 
 async function startTurn(options: {
   readonly mode?: "auto" | "turbo"
@@ -45,7 +29,6 @@ async function startTurn(options: {
   const cwd = process.cwd()
   const sessionID = `turn-permission-${crypto.randomUUID()}`
   const acpSessionID = `${sessionID}-acp`
-  const storage = new Map<string, unknown>()
   const approvals: string[] = []
   const approvalInputs: Array<Record<string, any>> = []
   const cancelledForms: string[] = []
@@ -53,49 +36,31 @@ async function startTurn(options: {
   const cancelEntered = deferred<void>()
   const cancelGate = deferred<void>()
   let callbacks!: AcpProcessOptions
-  const proc = {
-    isClosed: false,
-    initialize: async () => ({}),
-    authenticate: async () => ({}),
-    newSession: async () => ({ sessionId: acpSessionID }),
-    setModel: async () => {},
-    setMode: async () => {},
+  const proc = createFakeProc({
+    sessionId: acpSessionID,
     prompt: () => prompt.promise,
     cancel: () => {
       cancelEntered.resolve()
-      return cancelGate.promise
+      return cancelGate.promise.then(() => true)
     },
-    notifyCancel: () => {},
-    killImmediate: () => { proc.isClosed = true },
-    dispose: async () => {},
-  }
-  const bridge = new SessionBridgeManager({
-    location: { directory: cwd },
-    session: {
-      get: () => Effect.succeed({ location: { directory: cwd } }),
-      form: options.createForm && {
-        create: options.createForm,
-        cancel: ({ formID }: { formID: string }) => Effect.sync(() => { cancelledForms.push(formID) }),
-      },
+  })
+  const { ctx, storage } = createMockCtx({
+    directory: cwd,
+    sessionForm: options.createForm && {
+      create: options.createForm,
+      cancel: ({ formID }: { formID: string }) => Effect.sync(() => { cancelledForms.push(formID) }),
     },
-    event: { subscribe: () => {} },
-    storage: {
-      get: (key: string) => Effect.sync(() => storage.get(key)),
-      set: (key: string, value: unknown) => Effect.sync(() => { storage.set(key, value) }),
-      remove: (key: string) => Effect.sync(() => { storage.delete(key) }),
+    permissionAssert: (input: { metadata: { tool: string } }) => {
+      approvals.push(input.metadata.tool)
+      approvalInputs.push(input)
+      return options.permissionAssert?.() ?? Effect.void
     },
-    permission: {
-      assert: (input: { metadata: { tool: string } }) => {
-        approvals.push(input.metadata.tool)
-        approvalInputs.push(input)
-        return options.permissionAssert?.() ?? Effect.void
-      },
-    },
-  } as any, cwd, undefined, {
+  })
+  const bridge = new SessionBridgeManager(ctx, cwd, undefined, {
     pluginConfig: resolvePluginConfig({ defaultMode: options.mode ?? "ask", steerEnabled: true, nativeForms: options.nativeForms }, {}),
     createProc: (opts) => {
       callbacks = opts
-      return proc as unknown as AcpProcess
+      return proc
     },
     discoverAgyMcps: () => [],
     readPreamble: () => undefined,

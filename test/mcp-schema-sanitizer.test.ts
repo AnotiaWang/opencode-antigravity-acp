@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { Effect } from "effect"
-import http from "node:http"
 import zlib from "node:zlib"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
+import { startTestServer } from "./_helpers/temp.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
   McpRelayServer,
@@ -12,99 +14,8 @@ import {
 } from "../src/mcp-relay.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
-function startTestServer(
-  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
-): Promise<{
-  readonly url: string
-  readonly close: () => Promise<void>
-}> {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer(handler)
-    server.once("error", reject)
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address()
-      if (!addr || typeof addr === "string") {
-        reject(new Error("failed to bind test server"))
-        return
-      }
-      resolve({
-        url: `http://127.0.0.1:${addr.port}`,
-        close: () =>
-          new Promise<void>((resClose) => {
-            try {
-              ;(server as any).closeAllConnections?.()
-            } catch {}
-            server.close(() => resClose())
-          }),
-      })
-    })
-  })
-}
-
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
-function makeMockCtx() {
-  const store = new Map<string, any>()
-  const ctx: any = {
-    location: { directory: "/tmp/acp-sanitizer-test" },
-    options: {},
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, val: any) =>
-        Effect.sync(() => {
-          store.set(key, val)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-sanitizer-test" } }),
-      update: () => Effect.void,
-      synthetic: () => Effect.succeed({}),
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-  }
-  return { ctx, store }
-}
-
-function makeFakeProc() {
-  let seq = 0
-  const newSessionCalls: any[] = []
-  const proc: any = {
-    isClosed: false,
-    newSessionCalls,
-    initialize: async () => ({}),
-    authenticate: async () => ({}),
-    newSession: async (params: any) => {
-      newSessionCalls.push(params)
-      return { sessionId: `acp-ses-${++seq}` }
-    },
-    resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-    closeSession: async () => {},
-    setMode: async () => {},
-    setModel: async () => {},
-    prompt: async () => ({ stopReason: "end_turn" }),
-    notifyCancel: () => {},
-    dispose: async () => {
-      proc.isClosed = true
-    },
-  }
-  return proc
-}
+const makeMockCtx = () => createMockCtx({ directory: "/tmp/acp-sanitizer-test" })
+const makeFakeProc = () => createFakeProc({ sessionIdPrefix: "acp-ses-" })
 
 describe("Gemini JSON Schema sanitizer", () => {
   test("sanitizes exact galileo-mcp get_profile_data profile_type enum and default without mutating input", () => {

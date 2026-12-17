@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
   ACP_PROVIDER_ID,
@@ -39,57 +42,15 @@ const CHECKOUT_V1 = "This session works in `/repo`, on branch `main`."
 const CHECKOUT_V2 = "This session works in `/repo`, on branch `feat/api-instructions`."
 const MEMORY_VALUE = "Cross-session memory index:\n- Prefer concise summaries"
 
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
 function makeMockCtx(opts?: {
   readonly liveEntries?: () => Array<{ key: string; value: unknown }> | Promise<Array<{ key: string; value: unknown }>>
   readonly includeInstructionsApi?: boolean
 }) {
-  const storage = new Map<string, any>()
-  const includeApi = opts?.includeInstructionsApi ?? Boolean(opts?.liveEntries)
-  const ctx: any = {
-    location: { directory: "/tmp/acp-host-instructions-test" },
-    storage: {
-      get: (k: string) => Effect.succeed(storage.get(k)),
-      set: (k: string, v: any) =>
-        Effect.sync(() => {
-          storage.set(k, v)
-        }),
-      remove: (k: string) =>
-        Effect.sync(() => {
-          storage.delete(k)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-host-instructions-test" } }),
-      update: () => Effect.void,
-      ...(includeApi
-        ? {
-            instructions: {
-              entry: {
-                list: () =>
-                  Effect.promise(async () => ({
-                    data: opts?.liveEntries ? await opts.liveEntries() : [],
-                  })),
-              },
-            },
-          }
-        : {}),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-  }
-  return { ctx, storage }
+  return createMockCtx({
+    directory: "/tmp/acp-host-instructions-test",
+    liveEntries: opts?.liveEntries,
+    includeInstructionsApi: opts?.includeInstructionsApi,
+  })
 }
 
 function makeFakeProc(opts?: {
@@ -97,80 +58,13 @@ function makeFakeProc(opts?: {
   readonly resumeSucceeds?: boolean
   readonly nativeCompact?: boolean
 }) {
-  const supportsAppend = opts?.supportsAppend ?? true
-  const resumeSucceeds = opts?.resumeSucceeds ?? false
   const nativeCompact = opts?.nativeCompact ?? false
-  let sessionSeq = 0
-  const newSessionCalls: Array<{
-    readonly cwd: string
-    readonly mcpServers: readonly any[]
-    readonly systemPromptAppend?: string
-  }> = []
-  const resumeSessionCalls: Array<{
-    readonly sessionId: string
-    readonly cwd: string
-    readonly mcpServers: readonly any[]
-    readonly systemPromptAppend?: string
-  }> = []
-  const promptCalls: Array<{ readonly sessionId: string; readonly blocks: readonly any[] }> = []
-
-  const proc: any = {
-    isClosed: false,
-    get agentVersion() {
-      return nativeCompact ? "1.5.30" : undefined
-    },
-    supportsSystemPromptAppend: () => supportsAppend,
+  return createFakeProc({
+    supportsAppend: opts?.supportsAppend ?? true,
+    agentVersion: nativeCompact ? "1.5.30" : undefined,
     supportsNativeCompactVersion: () => nativeCompact,
-    agentCapabilities: supportsAppend
-      ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
-      : {},
-    newSessionCalls,
-    resumeSessionCalls,
-    promptCalls,
-    initialize: async () => ({
-      agentCapabilities: proc.agentCapabilities,
-    }),
-    authenticate: async () => undefined,
-    newSession: async (params: any) => {
-      newSessionCalls.push({
-        cwd: params.cwd,
-        mcpServers: params.mcpServers ?? [],
-        systemPromptAppend: params.systemPromptAppend,
-      })
-      return { sessionId: `acp-sess-${++sessionSeq}` }
-    },
-    resumeSession: async (params: any) => {
-      resumeSessionCalls.push({
-        sessionId: params.sessionId,
-        cwd: params.cwd,
-        mcpServers: params.mcpServers ?? [],
-        systemPromptAppend: params.systemPromptAppend,
-      })
-      if (!resumeSucceeds) throw new Error("not found")
-      return { sessionId: params.sessionId }
-    },
-    closeSession: async () => undefined,
-    setModel: async () => undefined,
-    setMode: async () => undefined,
-    setConfigOption: async () => undefined,
-    prompt: async (sessionId: string, blocks: readonly any[]) => {
-      promptCalls.push({ sessionId, blocks })
-      const text = blocks
-        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
-        .map((b: any) => b.text)
-        .join("\n")
-        .trim()
-      if (nativeCompact && text === "/compact") {
-        return { stopReason: "end_turn" }
-      }
-      return { stopReason: "end_turn" }
-    },
-    cancel: async () => undefined,
-    dispose: async () => {
-      proc.isClosed = true
-    },
-  }
-  return proc
+    failResume: opts?.resumeSucceeds ? false : "not found",
+  })
 }
 
 describe("host-instructions helpers (api/* extraction, rendering, and diffing)", () => {
@@ -2293,9 +2187,7 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
   })
 
   test("index.ts wires context hook for api/* and subscribes to session.instructions.updated without triggering interrupt", async () => {
-    let contextHook: ((input: any) => Effect.Effect<void>) | undefined
     let subscribedTypes: string[] = []
-    let rpcHandlers: Record<string, (input: any) => Effect.Effect<any>> = {}
 
     let releaseEvents!: () => void
     const eventsGate = new Promise<void>((r) => {
@@ -2312,43 +2204,15 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
       },
     ]
 
-    const ctx: any = {
-      location: { directory: "/tmp/acp-index-api-test" },
-      options: {},
-      storage: {
-        get: () => Effect.succeed(undefined),
-        set: () => Effect.void,
-        remove: () => Effect.void,
+    const { ctx, hooks, getRpcHandlers } = createMockCtx({
+      directory: "/tmp/acp-index-api-test",
+      eventSubscribe: (opts: any) => {
+        subscribedTypes = opts?.types ?? []
+        return Stream.fromEffect(Effect.promise(() => eventsGate)).pipe(
+          Stream.flatMap(() => Stream.fromIterable(events)),
+        )
       },
-      mcp: { transform: () => Effect.void },
-      provider: { transform: () => Effect.void, reload: () => Effect.void },
-      aisdk: { hook: () => Effect.void },
-      session: {
-        hook: (name: string, fn: any) => {
-          if (name === "context") contextHook = fn
-          return Effect.void
-        },
-        get: () => Effect.succeed({ location: { directory: "/tmp/acp-index-api-test" } }),
-        update: () => Effect.void,
-        synthetic: () => Effect.succeed({}),
-      },
-      command: { transform: () => Effect.void },
-      rpc: {
-        register: (_def: any, handlers: any) => {
-          rpcHandlers = handlers
-          return Effect.void
-        },
-      },
-      event: {
-        subscribe: (opts: any) => {
-          subscribedTypes = opts?.types ?? []
-          return Stream.fromEffect(Effect.promise(() => eventsGate)).pipe(
-            Stream.flatMap(() => Stream.fromIterable(events)),
-          )
-        },
-      },
-      permission: { assert: () => Effect.void },
-    }
+    })
 
     const dirtyCalls: string[] = []
     const interruptCalls: string[] = []
@@ -2375,6 +2239,8 @@ describe("SessionBridgeManager api/* forwarding (Option B: initial systemPrompt.
         Effect.scoped(
           Effect.gen(function* () {
             yield* (plugin as any).effect(ctx)
+            const contextHook = hooks.get("context")?.[0]
+            const rpcHandlers = getRpcHandlers()
             expect(contextHook).toBeDefined()
             expect(subscribedTypes).toContain("session.instructions.updated")
 
@@ -2635,41 +2501,10 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
   })
 
   test("context and generate hooks enforce Thin ACP instruction notice filtering only for ACP models", async () => {
-    let contextHook: ((input: any) => Effect.Effect<void>) | undefined
-    let generateHook: ((input: any) => Effect.Effect<void>) | undefined
-    let rpcHandlers: Record<string, (input: any) => Effect.Effect<any>> = {}
-
-    const ctx: any = {
-      location: { directory: "/tmp/acp-instruction-notice-test" },
-      options: {},
-      storage: {
-        get: () => Effect.succeed(undefined),
-        set: () => Effect.void,
-        remove: () => Effect.void,
-      },
-      mcp: { transform: () => Effect.void },
-      provider: { transform: () => Effect.void, reload: () => Effect.void },
-      aisdk: { hook: () => Effect.void },
-      session: {
-        hook: (name: string, fn: any) => {
-          if (name === "context") contextHook = fn
-          if (name === "generate") generateHook = fn
-          return Effect.void
-        },
-        get: () => Effect.succeed({ location: { directory: "/tmp/acp-instruction-notice-test" } }),
-        update: () => Effect.void,
-        synthetic: () => Effect.succeed({}),
-      },
-      command: { transform: () => Effect.void },
-      rpc: {
-        register: (_def: any, handlers: any) => {
-          rpcHandlers = handlers
-          return Effect.void
-        },
-      },
-      event: { subscribe: () => Stream.empty },
-      permission: { assert: () => Effect.void },
-    }
+    const { ctx, hooks, getRpcHandlers } = createMockCtx({
+      directory: "/tmp/acp-instruction-notice-test",
+      eventSubscribe: () => Stream.empty,
+    })
 
     const mkMessages = () => [
       {
@@ -2699,6 +2534,9 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
       Effect.scoped(
         Effect.gen(function* () {
           yield* (plugin as any).effect(ctx)
+          const contextHook = hooks.get("context")?.[0]
+          const generateHook = hooks.get("generate")?.[0]
+          const rpcHandlers = getRpcHandlers()
           expect(contextHook).toBeDefined()
           expect(generateHook).toBeDefined()
 

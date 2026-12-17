@@ -1,9 +1,12 @@
 import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, test } from "bun:test"
-import { Effect } from "effect"
-import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { encodeGenMetadataBlob } from "./_helpers/protobuf.js"
+import { readAllParts } from "./_helpers/stream.js"
+import { createTempDirRegistry } from "./_helpers/temp.js"
 import {
   decodeAgyGenMetadataUsage,
   readAgyUsageBaselineMaxIdx,
@@ -20,107 +23,14 @@ import {
   resetSharedCatalogForTests,
 } from "../src/session-bridge.js"
 
-function encodeVarint(value: number): number[] {
-  const bytes: number[] = []
-  let v = value
-  while (v >= 0x80) {
-    bytes.push((v & 0x7f) | 0x80)
-    v = Math.floor(v / 128)
-  }
-  bytes.push(v & 0x7f)
-  return bytes
-}
+const createFakeCtx = () => createMockCtx({ includeInstructionsApi: true }).ctx
 
-function encodeVarintField(fieldNumber: number, value: number): number[] {
-  return [...encodeVarint(fieldNumber * 8), ...encodeVarint(value)]
-}
-
-function encodeBytesField(fieldNumber: number, payload: readonly number[]): number[] {
-  return [...encodeVarint(fieldNumber * 8 + 2), ...encodeVarint(payload.length), ...payload]
-}
-
-/**
- * Encodes a synthetic `agy` `gen_metadata.data` protobuf blob matching
- * `root.f1 (GenerationMetadata) -> f4 (ChatModelUsage)`.
- */
-function encodeGenMetadataBlob(usage: {
-  readonly modelId?: number
-  readonly inputTokens?: number
-  readonly outputTokens?: number
-  readonly cachedReadTokens?: number
-  readonly thoughtTokens?: number
-  readonly textOutputTokens?: number
-}): Uint8Array {
-  const f4Payload: number[] = []
-  if (usage.modelId !== undefined) f4Payload.push(...encodeVarintField(1, usage.modelId))
-  if (usage.inputTokens !== undefined) f4Payload.push(...encodeVarintField(2, usage.inputTokens))
-  if (usage.outputTokens !== undefined) f4Payload.push(...encodeVarintField(3, usage.outputTokens))
-  if (usage.cachedReadTokens !== undefined) {
-    f4Payload.push(...encodeVarintField(5, usage.cachedReadTokens))
-  }
-  if (usage.thoughtTokens !== undefined) f4Payload.push(...encodeVarintField(9, usage.thoughtTokens))
-  if (usage.textOutputTokens !== undefined) {
-    f4Payload.push(...encodeVarintField(10, usage.textOutputTokens))
-  }
-  const f1Payload = encodeBytesField(4, f4Payload)
-  return new Uint8Array(encodeBytesField(1, f1Payload))
-}
-
-function createFakeCtx() {
-  const store = new Map<string, string>()
-  return {
-    storage: {
-      get: (k: string) => Effect.succeed(store.get(k)),
-      set: (k: string, v: string) =>
-        Effect.sync(() => {
-          store.set(k, v)
-        }),
-      remove: (k: string) =>
-        Effect.sync(() => {
-          store.delete(k)
-        }),
-    },
-    session: {
-      update: () => Effect.void,
-      get: () => Effect.succeed({}),
-      instructions: {
-        entry: {
-          list: () => Effect.succeed({ entries: [] }),
-        },
-      },
-    },
-    mcp: {
-      list: () => Effect.succeed({}),
-    },
-  } as any
-}
-
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
-const tempDirs: string[] = []
-function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
-  tempDirs.push(dir)
-  return dir
-}
+const tempDirs = createTempDirRegistry("agy-usage-")
+const makeTempDir = (prefix: string) => tempDirs.make(prefix)
 
 afterEach(() => {
   resetSharedCatalogForTests()
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!
-    try {
-      rmSync(dir, { recursive: true, force: true })
-    } catch {}
-  }
+  tempDirs.cleanup()
 })
 
 describe("buildUsage() non-inclusive vs inclusive semantics", () => {
@@ -379,16 +289,9 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
       },
       createProc: (opts) => {
         onUpdateRef = opts.onUpdate
-        return {
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: acpSid }),
-          resumeSession: async () => ({ sessionId: acpSid }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
+        return createFakeProc({
+          opts,
+          sessionId: acpSid,
           cancel: async () => {
             resolvePrompt({ stopReason: "cancelled" })
             return true
@@ -417,8 +320,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
                 }),
               )
             }),
-          dispose: async () => {},
-        } as any
+        })
       },
     })
 
@@ -464,17 +366,8 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
       readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
       readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
       createProc: () =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: acpSid }),
-          resumeSession: async () => ({ sessionId: acpSid }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
-          cancel: async () => true,
+        createFakeProc({
+          sessionId: acpSid,
           prompt: () =>
             new Promise(() => {
               insert.run(
@@ -487,8 +380,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
                 }),
               )
             }),
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     try {
@@ -522,20 +414,10 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
         throw new Error("sqlite locked")
       },
       createProc: () =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: "missing-db" }),
-          resumeSession: async () => ({ sessionId: "missing-db" }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
-          cancel: async () => true,
+        createFakeProc({
+          sessionId: "missing-db",
           prompt: () => new Promise(() => {}),
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     const lmFail = bridgeFail.createLanguageModel("gemini-4-neon")
@@ -563,17 +445,8 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
         return undefined
       },
       createProc: () =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: "acp-normal-1" }),
-          resumeSession: async () => ({ sessionId: "acp-normal-1" }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
-          cancel: async () => true,
+        createFakeProc({
+          sessionId: "acp-normal-1",
           prompt: async () => ({
             stopReason: "end_turn",
             usage: {
@@ -585,8 +458,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
               totalTokens: 27_053,
             },
           }),
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     try {
@@ -617,17 +489,9 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
       readUsageDbDelta: () => undefined,
       createProc: (opts) => {
         onUpdateRef = opts.onUpdate
-        return {
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: "acp-404-add" }),
-          resumeSession: async () => ({ sessionId: "acp-404-add" }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
-          cancel: async () => true,
+        return createFakeProc({
+          opts,
+          sessionId: "acp-404-add",
           prompt: async (sid: string) => {
             callIdx++
             if (callIdx === 1) {
@@ -661,8 +525,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
               },
             }
           },
-          dispose: async () => {},
-        } as any
+        })
       },
     })
 
@@ -904,23 +767,13 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       readUsageDbBaseline: () => -1,
       readUsageDbDelta: () => undefined,
       createProc: () =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: "acp-cp-1" }),
-          resumeSession: async () => ({ sessionId: "acp-cp-1" }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
-          cancel: async () => true,
-          prompt: async (_sid: string, blocks: any[]) => {
-            sentPrompts.push(blocks)
+        createFakeProc({
+          sessionId: "acp-cp-1",
+          onPrompt: async (_sid, blocks) => {
+            sentPrompts.push([...blocks])
             return { stopReason: "end_turn" }
           },
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     try {
@@ -974,11 +827,9 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       readUsageDbDeltaWithCursor: (sid, baseline) =>
         readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
       createProc: () =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async (params: any) => {
+        createFakeProc({
+          sessionId: acpSid,
+          onNewSession: (params: any) => {
             const oc = (params.mcpServers ?? []).find((s: any) => s.name === "oc")
             relayUrl = oc?.url ?? ""
             const authHeader = (oc?.headers ?? []).find(
@@ -987,12 +838,6 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
             relayToken = String(authHeader?.value ?? "").replace(/^Bearer\s+/i, "")
             return { sessionId: acpSid }
           },
-          resumeSession: async () => ({ sessionId: acpSid }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
-          cancel: async () => true,
           prompt: () =>
             new Promise((resolve) => {
               resolvePrompt = resolve
@@ -1065,8 +910,7 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
                 })
               })
             }),
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     try {
@@ -1201,11 +1045,9 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       readUsageDbDeltaWithCursor: (sid, baseline) =>
         readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
       createProc: () =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async (params: any) => {
+        createFakeProc({
+          sessionId: acpSid,
+          onNewSession: (params: any) => {
             const oc = (params.mcpServers ?? []).find((s: any) => s.name === "oc")
             relayUrl = oc?.url ?? ""
             const authHeader = (oc?.headers ?? []).find(
@@ -1214,11 +1056,6 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
             relayToken = String(authHeader?.value ?? "").replace(/^Bearer\s+/i, "")
             return { sessionId: acpSid }
           },
-          resumeSession: async () => ({ sessionId: acpSid }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
           cancel: async () => {
             resolvePrompt({ stopReason: "cancelled" })
             return true
@@ -1260,8 +1097,7 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
                 )
               })
             }),
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     try {
@@ -1337,15 +1173,9 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
       readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
       createProc: (opts) =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: acpSid }),
-          resumeSession: async () => ({ sessionId: acpSid }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
+        createFakeProc({
+          opts,
+          sessionId: acpSid,
           // Realistic fire-and-forget notification: resolves immediately while
           // agy asynchronously writes gen_metadata and settles session/prompt 25ms later.
           cancel: () => {
@@ -1363,7 +1193,6 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
             }, 25)
             return Promise.resolve(true)
           },
-          notifyCancel: () => {},
           prompt: () =>
             new Promise((resolve) => {
               settlePrompt = resolve
@@ -1374,8 +1203,7 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
                 })
               }, 5)
             }),
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     try {

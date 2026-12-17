@@ -1,9 +1,9 @@
 import { expect, spyOn, test } from "bun:test"
 import { Context, Deferred, Effect, Queue, Stream } from "effect"
-import type { AcpProcess } from "../src/acp-client.js"
 import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
+import { createFakeProc } from "./_helpers/fake-proc.js"
 
 test("live question events carry the session hook's location and settle through the shared subscription", async () => {
   const location = Context.Reference("test/form-location", { defaultValue: () => "missing" })
@@ -49,14 +49,14 @@ test("live question events carry the session hook's location and settle through 
         tools: { question: { description: "Ask", input: {} } },
       }).pipe(Effect.provideService(location, directory))
       let result: unknown
-      bridge["createProcFn"] = ({ onElicitation }) => ({
-        initialize: async () => {}, authenticate: async () => {}, setMode: async () => {}, setModel: async () => {},
-        newSession: async () => ({ sessionId: "acp-form-event" }), dispose: async () => {}, closeSession: async () => {},
-        prompt: async () => {
-          result = await onElicitation!({ requestedSchema: { properties: { q1_other: { type: "string", title: "Color?" } } } })
-          return { stopReason: "end_turn" }
-        },
-      }) as unknown as AcpProcess
+      bridge["createProcFn"] = ({ onElicitation }) =>
+        createFakeProc({
+          sessionId: "acp-form-event",
+          prompt: async () => {
+            result = await onElicitation!({ requestedSchema: { properties: { q1_other: { type: "string", title: "Color?" } } } })
+            return { stopReason: "end_turn" }
+          },
+        })
       yield* Effect.promise(async () => {
         const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
           headers: { "x-opencode-session-id": sessionID },

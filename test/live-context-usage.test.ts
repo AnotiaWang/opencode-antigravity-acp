@@ -4,6 +4,9 @@ import { Effect } from "effect"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { encodeGenMetadataBlob, encodeVarint } from "./_helpers/protobuf.js"
 import {
   readAgyLatestContextUsage,
   readAgyToolStep,
@@ -21,32 +24,6 @@ import {
 import plugin from "../src/index.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
-function encodeVarint(value: number): number[] {
-  const bytes: number[] = []
-  let v = value
-  while (v >= 0x80) {
-    bytes.push((v & 0x7f) | 0x80)
-    v = Math.floor(v / 128)
-  }
-  bytes.push(v & 0x7f)
-  return bytes
-}
-
-function encodeGenMetadataBlob(usage: {
-  readonly inputTokens?: number
-  readonly outputTokens?: number
-  readonly cachedReadTokens?: number
-  readonly thoughtTokens?: number
-}): Uint8Array {
-  const fields: number[] = []
-  if (usage.inputTokens !== undefined) fields.push(2 * 8, ...encodeVarint(usage.inputTokens))
-  if (usage.outputTokens !== undefined) fields.push(3 * 8, ...encodeVarint(usage.outputTokens))
-  if (usage.cachedReadTokens !== undefined) fields.push(5 * 8, ...encodeVarint(usage.cachedReadTokens))
-  if (usage.thoughtTokens !== undefined) fields.push(9 * 8, ...encodeVarint(usage.thoughtTokens))
-  const f1 = [4 * 8 + 2, ...encodeVarint(fields.length), ...fields]
-  return new Uint8Array([1 * 8 + 2, ...encodeVarint(f1.length), ...f1])
-}
-
 const cleanups: Array<() => void | Promise<void>> = []
 
 afterEach(async () => {
@@ -54,28 +31,7 @@ afterEach(async () => {
   resetSharedCatalogForTests()
 })
 
-function createFakeCtx() {
-  const store = new Map<string, string>()
-  return {
-    storage: {
-      get: (k: string) => Effect.succeed(store.get(k)),
-      set: (k: string, v: string) =>
-        Effect.sync(() => {
-          store.set(k, v)
-        }),
-      remove: (k: string) =>
-        Effect.sync(() => {
-          store.delete(k)
-        }),
-    },
-    session: {
-      update: () => Effect.void,
-      get: () => Effect.succeed({}),
-      instructions: { entry: { list: () => Effect.succeed({ entries: [] }) } },
-    },
-    mcp: { list: () => Effect.succeed({}) },
-  } as any
-}
+const createFakeCtx = () => createMockCtx({ includeInstructionsApi: true }).ctx
 
 describe("context-format helpers", () => {
   test("formatTokenCount formats tokens compactly across ranges including 1MiB window", () => {
@@ -144,29 +100,29 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
       readUsageDbDelta: (id, start) => readAgyUsageDelta(id, start, options),
       readToolStep: (id, callId) => readAgyToolStep(id, callId, options),
       readPreamble: () => undefined,
-      createProc: (opts) => ({
-        initialize: async () => ({}), authenticate: async () => {}, dispose: async () => {},
-        newSession: async () => ({ sessionId: sid }), setMode: async () => {}, setModel: async () => {},
-        closeSession: async () => {},
-        prompt: async () => {
-          const gen = db.prepare("INSERT INTO gen_metadata VALUES (?,?)")
-          gen.run(0, encodeGenMetadataBlob({ inputTokens: 100, cachedReadTokens: 480_000, outputTokens: 300 }))
-          gen.run(1, encodeGenMetadataBlob({ inputTokens: 20_000, cachedReadTokens: 0, outputTokens: 400 }))
-          tool(1, 0, "call_1", "rounds/task-1")
-          tool(2, 0, "call_2", "unrelated/task-2")
-          tool(3, 0, "call_3")
-          tool(5, 1, "call_10")
-          expect(readAgyToolStep(sid, "call_1", options)?.background).toBe(true)
-          expect(readAgyToolStep(sid, "call_2", options)?.background).toBe(false)
-          expect(readAgyToolStep(sid, "call_", options)).toBeUndefined()
-          opts.onUpdate?.(sid, { sessionUpdate: "usage_update", used: 200, size: 500_000 })
-          for (const toolCallId of ["call_1", "call_2", "call_10", "call_3"]) {
-            opts.onUpdate?.(sid, { sessionUpdate: "tool_call", name: "run_command", toolCallId,
-              rawInput: { CommandLine: "pwd" }, status: "completed" })
-          }
-          return { stopReason: "end_turn" }
-        },
-      }) as any,
+      createProc: (opts) =>
+        createFakeProc({
+          opts,
+          sessionId: sid,
+          prompt: async () => {
+            const gen = db.prepare("INSERT INTO gen_metadata VALUES (?,?)")
+            gen.run(0, encodeGenMetadataBlob({ inputTokens: 100, cachedReadTokens: 480_000, outputTokens: 300 }))
+            gen.run(1, encodeGenMetadataBlob({ inputTokens: 20_000, cachedReadTokens: 0, outputTokens: 400 }))
+            tool(1, 0, "call_1", "rounds/task-1")
+            tool(2, 0, "call_2", "unrelated/task-2")
+            tool(3, 0, "call_3")
+            tool(5, 1, "call_10")
+            expect(readAgyToolStep(sid, "call_1", options)?.background).toBe(true)
+            expect(readAgyToolStep(sid, "call_2", options)?.background).toBe(false)
+            expect(readAgyToolStep(sid, "call_", options)).toBeUndefined()
+            opts.onUpdate?.(sid, { sessionUpdate: "usage_update", used: 200, size: 500_000 })
+            for (const toolCallId of ["call_1", "call_2", "call_10", "call_3"]) {
+              opts.onUpdate?.(sid, { sessionUpdate: "tool_call", name: "run_command", toolCallId,
+                rawInput: { CommandLine: "pwd" }, status: "completed" })
+            }
+            return { stopReason: "end_turn" }
+          },
+        }),
     })
     cleanups.push(() => bridge.disposeAll())
     const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
@@ -213,18 +169,9 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
           readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
         readLatestContextUsage: (sid) => readAgyLatestContextUsage(sid, { conversationsDir: dir }),
         createProc: (opts) =>
-          ({
-            isClosed: false,
-            initialize: async () => ({}),
-            authenticate: async () => undefined,
-            newSession: async () => ({ sessionId: acpSid }),
-            resumeSession: async () => ({ sessionId: acpSid }),
-            setModel: async () => ({}),
-            setMode: async () => ({}),
-            closeSession: async () => ({}),
-            notifyCancel: () => {},
-            cancel: async () => true,
-            dispose: async () => {},
+          createFakeProc({
+            opts,
+            sessionId: acpSid,
             prompt: async (sid: string) => {
               // Simulate 5 internal native-tool steps whose cumulative cachedRead would
               // reach 1.5M (> 1M context window!) if summed, while actual occupancy is 310k.
@@ -270,7 +217,7 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
                 },
               }
             },
-          }) as any,
+          }),
       },
     )
     bridgeRef = bridge
@@ -319,18 +266,9 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
       readUsageDbBaseline: () => -1,
       readUsageDbDelta: () => undefined,
       createProc: (opts) =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: "acp-dbless" }),
-          resumeSession: async () => ({ sessionId: "acp-dbless" }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          notifyCancel: () => {},
-          cancel: async () => true,
-          dispose: async () => {},
+        createFakeProc({
+          opts,
+          sessionId: "acp-dbless",
           prompt: async (sid: string) => {
             opts.onUpdate?.(sid, {
               sessionUpdate: "tool_call",
@@ -360,7 +298,7 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
               },
             }
           },
-        }) as any,
+        }),
     })
     cleanups.push(() => bridge.disposeAll())
 
@@ -380,53 +318,15 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
   })
 
   test("index.ts wires AcpRpc stateChanged events when rpc registration provides events.emit", async () => {
-    const emitted: Array<{ name: string; data: any }> = []
-    let registeredHandlers: Record<string, (input: any) => Effect.Effect<any>> = {}
-    const store = new Map<string, string>()
-
-    const ctx = {
-      location: { directory: "/tmp/acp-rpc-push-test" },
-      storage: {
-        get: (k: string) => Effect.succeed(store.get(k)),
-        set: (k: string, v: string) => Effect.sync(() => { store.set(k, v) }),
-        remove: (k: string) => Effect.sync(() => { store.delete(k) }),
-      },
-      provider: {
-        transform: () => Effect.void,
-        reload: () => Effect.void,
-      },
-      aisdk: { hook: () => Effect.void },
-      session: {
-        hook: () => Effect.void,
-        update: () => Effect.void,
-        get: () => Effect.succeed({}),
-        messages: { create: () => Effect.void },
-      },
-      command: { transform: () => Effect.void },
-      mcp: { transform: () => Effect.void, list: () => Effect.succeed({}) },
-      rpc: {
-        register: (_def: unknown, handlers: Record<string, (input: any) => Effect.Effect<any>>) => {
-          registeredHandlers = handlers
-          return Effect.succeed({
-            events: {
-              emit: (name: string, data: unknown) =>
-                Effect.sync(() => {
-                  emitted.push({ name, data })
-                }),
-            },
-          })
-        },
-      },
-      event: {
-        subscribe: () => ({ pipe: () => Effect.void }),
-      },
-    } as any
+    const { ctx, rpcEmitted, getRpcHandlers } = createMockCtx({
+      directory: "/tmp/acp-rpc-push-test",
+    })
 
     await Effect.runPromise(
       Effect.scoped(
         Effect.gen(function* () {
           yield* plugin.effect(ctx)
-          const st = yield* registeredHandlers.setMode({ sessionID: "ses-rpc-evt", mode: "plan" })
+          const st = yield* getRpcHandlers().setMode({ sessionID: "ses-rpc-evt", mode: "plan" })
           expect(st.mode).toBe("plan")
           expect(st.contextUsage).toBeNull()
         }),
@@ -435,6 +335,6 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
 
     // Allow forked emit fiber to flush
     await new Promise((r) => setTimeout(r, 10))
-    expect(emitted.some((e) => e.name === "stateChanged" && e.data?.sessionID === "ses-rpc-evt" && e.data?.mode === "plan")).toBe(true)
+    expect(rpcEmitted.some((e) => e.name === "stateChanged" && e.data?.sessionID === "ses-rpc-evt" && e.data?.mode === "plan")).toBe(true)
   })
 })

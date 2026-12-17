@@ -1,14 +1,11 @@
 import { describe, expect, spyOn, test } from "bun:test"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { Effect, Queue, Scope, Stream } from "effect"
-import {
-  AcpProcess,
-  type AcpElicitationRequestParams,
-  type AcpPermissionRequestParams,
-  type AcpProcessOptions,
-  type AcpPromptResult,
-  type AcpSessionUpdate,
-} from "../src/acp-client.js"
+import { Effect, Scope } from "effect"
+import { AcpProcess } from "../src/acp-client.js"
+import { deferred, waitUntil } from "./_helpers/async.js"
+import { createDeferredProcFactory, type DeferredProcHandle } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
   ACP_PROVIDER_ID,
@@ -19,212 +16,37 @@ import {
 import pluginDef from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
-function deferred<T = void>() {
-  let resolve!: (value: T | PromiseLike<T>) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
-
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 1500): Promise<void> {
-  const start = Date.now()
-  while (!pred()) {
-    if (Date.now() - start > timeoutMs) {
-      throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
-    }
-    await new Promise((r) => setTimeout(r, 5))
-  }
-}
-
 function makeMockCtx(extra: {
   readonly options?: Record<string, unknown>
   readonly permissionAssert?: (input: any) => Effect.Effect<void, unknown>
 } = {}) {
-  const store = new Map<string, any>()
-  const eventSubscribers: Array<{
-    readonly types: readonly string[]
-    readonly emit: (evt: any) => void
-  }> = []
-
-  const ctx: any = {
-    location: { directory: "/tmp/acp-steer-test" },
-    options: extra.options ?? {},
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, val: any) =>
-        Effect.sync(() => {
-          store.set(key, val)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-steer-test" } }),
-      update: () => Effect.void,
-      synthetic: () => Effect.succeed({}),
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    permission: {
-      assert: extra.permissionAssert ?? (() => Effect.void),
-    },
-    provider: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () => Effect.void,
-    },
-    aisdk: {
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    rpc: {
-      register: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    event: {
-      subscribe: (filter: { readonly types: readonly string[] }) => {
-        const q = Effect.runSync(Queue.unbounded<any>())
-        eventSubscribers.push({
-          types: filter.types,
-          emit: (evt) => {
-            if (filter.types.includes(evt?.type)) {
-              Effect.runSync(Queue.offer(q, evt))
-            }
-          },
-        })
-        return Stream.fromQueue(q)
-      },
-    },
-    mcp: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    command: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-  }
-
-  return {
-    ctx,
-    store,
-    eventSubscribers,
-    emitEvent(evt: any) {
-      for (const sub of eventSubscribers) {
-        sub.emit(evt)
-      }
-    },
-  }
+  return createMockCtx({
+    directory: "/tmp/acp-steer-test",
+    enableEvents: true,
+    options: extra.options,
+    permissionAssert: extra.permissionAssert,
+  })
 }
 
-interface FakeProcHandle {
-  readonly proc: any
-  readonly opts: AcpProcessOptions
-  readonly promptCalls: Array<{
-    readonly sid: string
-    readonly blocks: any[]
-    readonly settle: ReturnType<typeof deferred<AcpPromptResult>>
-  }>
-  readonly cancelCalls: string[]
-  readonly newSessionCalls: any[]
-  readonly emitUpdate: (update: AcpSessionUpdate) => void
-  readonly requestPermission: (params: AcpPermissionRequestParams) => Promise<any>
-  readonly requestElicitation: (params: AcpElicitationRequestParams) => Promise<any>
-}
+type FakeProcHandle = DeferredProcHandle
 
 function createFakeProcFactory(options: {
   readonly autoSettleOnCancel?: boolean
   readonly onAuthenticate?: () => Promise<void>
   readonly onCancel?: (handle: FakeProcHandle, sid: string) => void
-  readonly onPromptStart?: (handle: FakeProcHandle, callIndex: number, sid: string, blocks: any[]) => void
+  readonly onPromptStart?: (handle: FakeProcHandle, callIndex: number, sid: string, blocks: readonly any[]) => void
 } = {}) {
-  const handles: FakeProcHandle[] = []
-  let seq = 0
-
-  const createProc = (opts: AcpProcessOptions) => {
-    const promptCalls: FakeProcHandle["promptCalls"] = []
-    const cancelCalls: string[] = []
-    const newSessionCalls: any[] = []
-
-    const proc: any = {
-      isClosed: false,
-      disposed: false,
-      agentCapabilities: undefined,
-      initialize: async () => {
-        const res = {
-          protocolVersion: 1,
-          agentCapabilities: { loadSession: true },
-        }
-        proc.agentCapabilities = res.agentCapabilities
-        return res
-      },
-      authenticate: async () => {
-        await options.onAuthenticate?.()
-        return {}
-      },
-      newSession: async (params: any) => {
-        newSessionCalls.push(params)
-        return { sessionId: `acp-steer-sess-${++seq}` }
-      },
-      resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-      setModel: async () => {},
-      setConfigOption: async () => {},
-      setMode: async () => {},
-      prompt: (sid: string, blocks: any[]) => {
-        const settle = deferred<AcpPromptResult>()
-        const idx = promptCalls.length
-        promptCalls.push({ sid, blocks, settle })
-        options.onPromptStart?.(handle, idx, sid, blocks)
-        return settle.promise
-      },
-      cancel: async (sid: string) => {
-        cancelCalls.push(sid)
-        options.onCancel?.(handle, sid)
-        if (options.autoSettleOnCancel !== false) {
-          const last = promptCalls.at(-1)
-          last?.settle.resolve({ stopReason: "cancelled" })
-        }
-        return true
-      },
-      notifyCancel: (sid: string) => {
-        cancelCalls.push(sid)
-      },
-      closeSession: async () => {},
-      dispose: async () => {
-        proc.disposed = true
-        proc.isClosed = true
-      },
-    }
-
-    const handle: FakeProcHandle = {
-      proc,
-      opts,
-      promptCalls,
-      cancelCalls,
-      newSessionCalls,
-      emitUpdate: (update) => {
-        const sid = promptCalls.at(-1)?.sid ?? `acp-steer-sess-${seq}`
-        opts.onUpdate?.(sid, update)
-      },
-      requestPermission: (params) => opts.onPermissionRequest!(params),
-      requestElicitation: (params) => opts.onElicitation!(params),
-    }
-
-    handles.push(handle)
-    return proc as AcpProcess
-  }
-
-  return { createProc, handles }
+  return createDeferredProcFactory({
+    sessionIdPrefix: "acp-steer-sess-",
+    initializeCapabilities: { loadSession: true },
+    autoSettleOnCancel: options.autoSettleOnCancel !== false,
+    notifyCancelCountsAsCancel: true,
+    onAuthenticate: options.onAuthenticate,
+    onCancel: options.onCancel,
+    onPrompt: options.onPromptStart
+      ? (handle, callIndex, sid, blocks) => options.onPromptStart!(handle, callIndex, sid, blocks)
+      : undefined,
+  })
 }
 
 describe("Steer config & capability capture", () => {

@@ -3,6 +3,10 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { Effect } from "effect"
+import { waitFor as waitForCondition } from "./_helpers/async.js"
+import { createFakeProc, type FakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import {
   AcpProcess,
   AgyNotFoundError,
@@ -65,43 +69,11 @@ afterEach(() => {
   }
 })
 
-function makeMockCtx(initialStorage?: Record<string, unknown>) {
-  const store = new Map<string, unknown>(Object.entries(initialStorage ?? {}))
-  return {
-    location: { directory: "/tmp/acp-test-dir" },
-    storage: {
-      get: (k: string) => Effect.succeed(store.get(k)),
-      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
-      remove: (k: string) => Effect.sync(() => void store.delete(k)),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
-      update: () => Effect.void,
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-  } as any
-}
+const makeMockCtx = (initialStorage?: Record<string, unknown>) =>
+  createMockCtx({ initialStorage }).ctx
 
-async function readAllParts(stream: ReadableStream<any>) {
-  const reader = stream.getReader()
-  const parts: any[] = []
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    parts.push(value)
-  }
-  return parts
-}
-
-async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
-  const t0 = Date.now()
-  while (!cond()) {
-    if (Date.now() - t0 > ms) throw new Error("timed out waiting for background warm")
-    await new Promise((r) => setTimeout(r, 10))
-  }
-}
+const waitFor = (cond: () => boolean, ms = 5000) =>
+  waitForCondition(cond, ms, 10, "timed out waiting for background warm")
 
 describe("resolveAgyBinary & missing binary handling", () => {
   test("respects AGY_BIN env override", () => {
@@ -183,12 +155,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     let settle!: (value: any) => void
     const prompt = new Promise<any>((resolve) => { settle = resolve })
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => ({
-        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
-        setMode: async () => {}, notifyCancel: () => {}, dispose: async () => {},
-        prompt: () => prompt,
-      } as any),
+      createProc: () => createFakeProc({ sessionId: "acp-relay", prompt: () => prompt }),
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const headers = { "x-opencode-session-id": "relay-test" }
@@ -246,26 +213,20 @@ describe("SessionBridgeManager native ACP tool results", () => {
     if (options?.assert) ctx.permission.assert = options.assert
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       pluginConfig: resolvePluginConfig({ defaultMode: "default" }, {}),
-      createProc: ({ onUpdate, onPermissionRequest }) => ({
-        isClosed: false,
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-native-tools" }),
-        setModel: async () => {},
-        setMode: async () => {},
-        notifyCancel: () => {},
-        dispose: async () => {},
-        prompt: async (sessionId: string) => {
-          for (const request of options?.requests ?? []) {
-            expect(await onPermissionRequest?.({ ...request, sessionId })).toEqual({
-              outcome: "selected",
-              optionId: "allow",
-            })
-          }
-          for (const update of updates) onUpdate?.(sessionId, update)
-          return { stopReason: "end_turn" }
-        },
-      } as any),
+      createProc: ({ onUpdate, onPermissionRequest }) =>
+        createFakeProc({
+          sessionId: "acp-native-tools",
+          prompt: async (sessionId: string) => {
+            for (const request of options?.requests ?? []) {
+              expect(await onPermissionRequest?.({ ...request, sessionId })).toEqual({
+                outcome: "selected",
+                optionId: "allow",
+              })
+            }
+            for (const update of updates) onUpdate?.(sessionId, update)
+            return { stopReason: "end_turn" }
+          },
+        }),
     })
     try {
       if (options?.tools) {
@@ -1242,33 +1203,15 @@ describe("History sanitizer & cross-model context handoff", () => {
     let openFirstInit!: () => void
     const makeFakeProc = () => {
       const callIndex = factoryCalls.length
-      const state = { disposed: false, closed: false }
       let resolveFirstInit!: () => void
       const firstGate = new Promise<void>((r) => {
         resolveFirstInit = r
       })
       if (callIndex === 0) openFirstInit = () => resolveFirstInit()
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
+      const fake = createFakeProc({
+        sessionId: `acp-fan-${callIndex}`,
         initialize: () => (callIndex === 0 ? firstGate : Promise.resolve()),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: `acp-fan-${callIndex}` }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-      }
+      })
       factoryCalls.push(fake)
       return fake
     }
@@ -1309,38 +1252,17 @@ describe("History sanitizer & cross-model context handoff", () => {
     let openFirstInitialize!: () => void
     const makeFakeProc = () => {
       const callIndex = factoryCalls.length
-      const state = { disposed: false, newSessionServers: [] as any[], closed: false }
       let resolveFirstInit!: () => void
       const firstGate = new Promise<void>((r) => {
         resolveFirstInit = r
       })
       if (callIndex === 0) openFirstInitialize = () => resolveFirstInit()
-      const fake: any = {
-        newSessionServers: state.newSessionServers,
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        // First start parks at initialize so the mode flip lands mid-startup;
-        // retries resolve immediately.
+      // First start parks at initialize so the mode flip lands mid-startup;
+      // retries resolve immediately.
+      const fake = createFakeProc({
+        sessionId: `acp-${callIndex}`,
         initialize: () => (callIndex === 0 ? firstGate : Promise.resolve()),
-        authenticate: async () => ({}),
-        newSession: async (params: any) => {
-          state.newSessionServers.push(params.mcpServers)
-          return { sessionId: `acp-${callIndex}` }
-        },
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        dispose: async () => {
-          state.disposed = true
-        },
-      }
+      })
       factoryCalls.push([fake])
       return fake
     }
@@ -1369,50 +1291,22 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(ensured.acpSessionId).toBe("acp-1")
     expect(factoryCalls[1][0].disposed).toBe(false)
     // Retry installed with the NEW mode: single oc MCP server.
-    expect(factoryCalls[1][0].newSessionServers).toHaveLength(1)
-    expect(factoryCalls[1][0].newSessionServers[0]).toHaveLength(1)
-    expect(factoryCalls[1][0].newSessionServers[0][0].name).toBe("oc")
+    expect(factoryCalls[1][0].newSessionCalls).toHaveLength(1)
+    expect(factoryCalls[1][0].newSessionCalls[0].mcpServers).toHaveLength(1)
+    expect(factoryCalls[1][0].newSessionCalls[0].mcpServers![0].name).toBe("oc")
     expect((bridge as any).getOrCreateSession("race-sess").proc).toBe(factoryCalls[1][0])
     expect(bridge.getState("race-sess").codeModeEnabled).toBe(true)
     await bridge.disposeAll()
   })
 
   test("warmSession(sessionID) pre-warms so the first turn reuses it without a second spawn", async () => {
-    const factoryCalls: any[] = []
-    const makeFakeProc = () => {
-      const state = { disposed: false, closed: false, prompts: [] as any[] }
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-warm-1" }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async () => {},
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async (_sid: string, prompt: any[]) => {
-          state.prompts.push(prompt)
-          return { stopReason: "end_turn" }
-        },
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-        _prompts: state.prompts,
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
+    const factoryCalls: FakeProc[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: () => {
+        const fake = createFakeProc({ sessionId: "acp-warm-1" })
+        factoryCalls.push(fake)
+        return fake
+      },
     })
 
     const st = await bridge.warmSession("ses-warm-1")
@@ -1431,50 +1325,24 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(parts.some((p) => p.type === "error")).toBe(false)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
     expect(factoryCalls.length).toBe(1)
-    expect(factoryCalls[0]._prompts).toHaveLength(1)
+    expect(factoryCalls[0].promptCalls).toHaveLength(1)
     await bridge.disposeAll()
   })
 
   test("warmed empty tools/list refreshes on first real turn with same proc", async () => {
     const newSessionCalls: any[] = []
-    let procInstance: any
-    const makeFakeProc = () => {
-      const state = { disposed: false, closed: false, prompts: [] as any[] }
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async (params: any) => {
-          newSessionCalls.push(params)
-          return { sessionId: `acp-sess-${newSessionCalls.length}` }
-        },
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async () => {},
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async (_sid: string, prompt: any[]) => {
-          state.prompts.push(prompt)
-          return { stopReason: "end_turn" }
-        },
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-        _prompts: state.prompts,
-      }
-      procInstance = fake
-      return fake
-    }
+    let procInstance: FakeProc | undefined
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: () => {
+        const fake = createFakeProc({
+          onNewSession: (params) => {
+            newSessionCalls.push(params)
+            return { sessionId: `acp-sess-${newSessionCalls.length}` }
+          },
+        })
+        procInstance = fake
+        return fake
+      },
     })
 
     // Warm creates the ACP session before contextSnapshot exists (empty tools).
@@ -1511,40 +1379,13 @@ describe("History sanitizer & cross-model context handoff", () => {
   })
 
   test("warmSession('') parks a spare that the first real session claims; disposeAll cleans unclaimed spares", async () => {
-    const factoryCalls: any[] = []
-    const makeFakeProc = () => {
-      const state = { disposed: false, closed: false, prompts: [] as any[] }
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-claimed-1" }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async (_sid: string, prompt: any[]) => {
-          state.prompts.push(prompt)
-          return { stopReason: "end_turn" }
-        },
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-        _prompts: state.prompts,
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
+    const factoryCalls: FakeProc[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: () => {
+        const fake = createFakeProc({ sessionId: "acp-claimed-1" })
+        factoryCalls.push(fake)
+        return fake
+      },
     })
 
     await bridge.warmSession("")
@@ -1565,7 +1406,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(factoryCalls.length).toBe(1)
     expect((bridge as any).warmSpare).toBeUndefined()
     expect((bridge as any).getOrCreateSession("ses-claim-1").proc).toBe(spare)
-    expect(spare._prompts).toHaveLength(1)
+    expect(spare.promptCalls).toHaveLength(1)
 
     // Park another spare, then dispose: the unclaimed spare must be disposed, zero leaks.
     await bridge.warmSession("")
@@ -1595,42 +1436,23 @@ describe("History sanitizer & cross-model context handoff", () => {
   })
 
   test("warmSession does not reinstall after a reset invalidates it", async () => {
-    const factoryCalls: any[] = []
+    const factoryCalls: FakeProc[] = []
     let openInit!: () => void
-    const makeFakeProc = () => {
-      const callIndex = factoryCalls.length
-      const state = { disposed: false, closed: false }
-      let resolveInit!: () => void
-      const gate = new Promise<void>((r) => {
-        resolveInit = r
-      })
-      if (callIndex === 0) openInit = () => resolveInit()
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: () => (callIndex === 0 ? gate : Promise.resolve()),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: `acp-warm-${callIndex}` }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: () => {
+        const callIndex = factoryCalls.length
+        let resolveInit!: () => void
+        const gate = new Promise<void>((r) => {
+          resolveInit = r
+        })
+        if (callIndex === 0) openInit = () => resolveInit()
+        const fake = createFakeProc({
+          sessionId: `acp-warm-${callIndex}`,
+          initialize: () => (callIndex === 0 ? gate : Promise.resolve()),
+        })
+        factoryCalls.push(fake)
+        return fake
+      },
     })
 
     // Kick off a background warm, then reset while it is still starting.
@@ -1664,51 +1486,26 @@ describe("History sanitizer & cross-model context handoff", () => {
   })
 
   test("quota trip on claude blocks its pool but preserves the session; gemini proceeds immediately", async () => {
-    const factoryCalls: any[] = []
+    const factoryCalls: FakeProc[] = []
     let failNextPrompt: Error | undefined = new Error(
       "API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached",
     )
-    const makeFakeProc = () => {
-      const state = { disposed: false, closed: false, prompts: [] as any[], setModels: [] as string[] }
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-quota-1" }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async (sid: string, modelId: string) => {
-          state.setModels.push(modelId)
-        },
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async (_sid: string, prompt: any[]) => {
-          state.prompts.push(prompt)
-          if (failNextPrompt) {
-            const err = failNextPrompt
-            failNextPrompt = undefined
-            throw err
-          }
-          return { stopReason: "end_turn" }
-        },
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-        _state: state,
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: () => {
+        const fake = createFakeProc({
+          sessionId: "acp-quota-1",
+          onPrompt: async () => {
+            if (failNextPrompt) {
+              const err = failNextPrompt
+              failNextPrompt = undefined
+              throw err
+            }
+            return { stopReason: "end_turn" }
+          },
+        })
+        factoryCalls.push(fake)
+        return fake
+      },
     })
 
     // Turn 1 on claude-opus-5-5 hits pool quota.
@@ -1733,7 +1530,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(await (bridge as any).runStorageGet("ses-quota-1")).toBe("acp-quota-1")
 
     // Same-pool retry is gated without spawning or prompting.
-    const promptsBefore = factoryCalls[0]._state.prompts.length
+    const promptsBefore = factoryCalls[0].promptCalls.length
     const lmSonnet = bridge.createLanguageModel("claude-sonnet-5-5")
     const resBlocked = await lmSonnet.doStream({
       prompt: [{ role: "user", content: [{ type: "text", text: "hello sonnet" }] }],
@@ -1742,7 +1539,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     const blockedParts = await readAllParts(resBlocked.stream)
     expect(blockedParts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("circuit_open")
     expect(factoryCalls.length).toBe(1)
-    expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore)
+    expect(factoryCalls[0].promptCalls.length).toBe(promptsBefore)
     // Session-bucket cooldown is exposed for the GUI banner.
     expect(bridge.getState("ses-quota-1").cooldownUntil).toBeGreaterThan(Date.now())
 
@@ -1757,48 +1554,24 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(okParts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
     expect(factoryCalls.length).toBe(1)
     expect((bridge as any).getOrCreateSession("ses-quota-1").proc).toBe(factoryCalls[0])
-    expect(factoryCalls[0]._state.prompts.length).toBe(promptsBefore + 1)
-    expect(factoryCalls[0]._state.setModels).toContain("gemini-4-hydrogen-high")
+    expect(factoryCalls[0].promptCalls.length).toBe(promptsBefore + 1)
+    expect(factoryCalls[0].setModelCalls.map((c) => c.modelId)).toContain("gemini-4-hydrogen-high")
     await bridge.disposeAll()
   })
 
   test("fatal 403 trips the global breaker and tears the session down", async () => {
-    const factoryCalls: any[] = []
-    const makeFakeProc = () => {
-      const state = { disposed: false, closed: false, prompts: [] as any[] }
-      const fake: any = {
-        get disposed() {
-          return state.disposed
-        },
-        get isClosed() {
-          return state.closed
-        },
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-fatal-1" }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async () => {},
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        killImmediate: () => {
-          state.closed = true
-        },
-        prompt: async () => {
-          throw new Error("API error (attempt 1): PERMISSION_DENIED (code 403): access denied")
-        },
-        dispose: async () => {
-          state.disposed = true
-          state.closed = true
-        },
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
+    const factoryCalls: FakeProc[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeFakeProc(),
+      createProc: () => {
+        const fake = createFakeProc({
+          sessionId: "acp-fatal-1",
+          onPrompt: async () => {
+            throw new Error("API error (attempt 1): PERMISSION_DENIED (code 403): access denied")
+          },
+        })
+        factoryCalls.push(fake)
+        return fake
+      },
     })
 
     const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -1878,45 +1651,11 @@ describe("History sanitizer & cross-model context handoff", () => {
 describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () => {
   const SESSION_KEY_PREFIX = "antigravity-acp:session:"
 
-  function makeIdleFakeProc(onPrompt?: (prompt: any[]) => Promise<any>) {
-    const state = {
-      disposed: false,
-      closed: false,
-      prompts: [] as any[],
-      setModels: [] as string[],
-    }
-    const fake: any = {
-      get disposed() {
-        return state.disposed
-      },
-      get isClosed() {
-        return state.closed
-      },
-      initialize: async () => ({}),
-      authenticate: async () => ({}),
+  const makeIdleFakeProc = (onPrompt?: (prompt: readonly any[]) => Promise<any>) =>
+    createFakeProc({
       newSession: async () => ({ sessionId: `acp-test-${Math.random().toString(36).slice(2, 8)}` }),
-      resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-      setModel: async (_sid: string, modelId: string) => {
-        state.setModels.push(modelId)
-      },
-      setMode: async () => {},
-      setConfigOption: async () => {},
-      closeSession: async () => {},
-      notifyCancel: () => {},
-      cancel: async () => {},
-      prompt: async (_sid: string, prompt: any[]) => {
-        state.prompts.push(prompt)
-        if (onPrompt) return onPrompt(prompt)
-        return { stopReason: "end_turn" }
-      },
-      dispose: async () => {
-        state.disposed = true
-        state.closed = true
-      },
-      _state: state,
-    }
-    return fake
-  }
+      onPrompt: onPrompt ? (_sid, blocks) => onPrompt(blocks) : undefined,
+    })
 
   test("finding 1: stale-start retry waits for reset cleanup before reading storage", async () => {
     const events: string[] = []
@@ -1943,39 +1682,20 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       }) as any
     }) as any
 
-    const factoryCalls: any[] = []
+    const factoryCalls: FakeProc[] = []
     let openInit!: () => void
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       createProc: () => {
         const callIndex = factoryCalls.length
-        const state = { disposed: false, closed: false }
         let resolveInit!: () => void
         const gate = new Promise<void>((r) => {
           resolveInit = r
         })
         if (callIndex === 0) openInit = () => resolveInit()
-        const fake: any = {
-          get disposed() {
-            return state.disposed
-          },
-          get isClosed() {
-            return state.closed
-          },
+        const fake = createFakeProc({
+          sessionId: `acp-race-${callIndex}`,
           initialize: () => (callIndex === 0 ? gate : Promise.resolve()),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: `acp-race-${callIndex}` }),
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setMode: async () => {},
-          setConfigOption: async () => {},
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          prompt: async () => ({ stopReason: "end_turn" }),
-          dispose: async () => {
-            state.disposed = true
-            state.closed = true
-          },
-        }
+        })
         factoryCalls.push(fake)
         return fake
       },
@@ -2190,24 +1910,12 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
   test("finding 6: follow-up turn waits for a cancelled prompt to settle before sending a new prompt", async () => {
     const order: string[] = []
     let resolveFirst!: (v: any) => void
-    const factoryCalls: any[] = []
+    const factoryCalls: FakeProc[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: () => {
-        const fake: any = {
-          get isClosed() {
-            return false
-          },
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: "acp-settle-1" }),
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setModel: async () => {},
-          setMode: async () => {},
-          setConfigOption: async () => {},
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          prompt: async () => {
+        const fake = createFakeProc({
+          sessionId: "acp-settle-1",
+          onPrompt: async () => {
             if (order.length === 0) {
               order.push("p1-sent")
               const v = await new Promise<any>((r) => {
@@ -2219,8 +1927,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
             order.push("p2-sent")
             return { stopReason: "end_turn" }
           },
-          dispose: async () => {},
-        }
+        })
         factoryCalls.push(fake)
         return fake
       },
@@ -2254,29 +1961,13 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
   })
 
   test("finding 6: wedged prompt is torn down after the settle timeout so the next turn starts fresh", async () => {
-    const factoryCalls: any[] = []
+    const factoryCalls: FakeProc[] = []
     let promptCalls = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: () => {
-        const state = { disposed: false, closed: false }
-        const fake: any = {
-          get disposed() {
-            return state.disposed
-          },
-          get isClosed() {
-            return state.closed
-          },
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: `acp-hang-${factoryCalls.length}` }),
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setModel: async () => {},
-          setMode: async () => {},
-          setConfigOption: async () => {},
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          prompt: async () => {
+        const fake = createFakeProc({
+          sessionId: `acp-hang-${factoryCalls.length}`,
+          onPrompt: async () => {
             promptCalls++
             if (promptCalls === 1) {
               // Only the very first prompt wedges forever: the replacement
@@ -2285,11 +1976,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
             }
             return { stopReason: "end_turn" }
           },
-          dispose: async () => {
-            state.disposed = true
-            state.closed = true
-          },
-        }
+        })
         factoryCalls.push(fake)
         return fake
       },
@@ -2507,33 +2194,10 @@ describe("Remaining fixes regression", () => {
   })
 
   test("LRU eviction preserves persisted acpSessionId in storage", async () => {
-    const factoryCalls: any[] = []
+    const factoryCalls: FakeProc[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: () => {
-        const idx = factoryCalls.length
-        const state = { disposed: false, closed: false }
-        const fake: any = {
-          get disposed() {
-            return state.disposed
-          },
-          get isClosed() {
-            return state.closed
-          },
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: `acp-lru-${idx}` }),
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setMode: async () => {},
-          setConfigOption: async () => {},
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          prompt: async () => ({ stopReason: "end_turn" }),
-          dispose: async () => {
-            state.disposed = true
-            state.closed = true
-          },
-        }
+        const fake = createFakeProc({ sessionId: `acp-lru-${factoryCalls.length}` })
         factoryCalls.push(fake)
         return fake
       },
@@ -2556,36 +2220,15 @@ describe("Remaining fixes regression", () => {
   })
 
   test("foreground reservation protects against LRU eviction during setModel", async () => {
-    const factoryCalls: any[] = []
+    const factoryCalls: FakeProc[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: () => {
-        const idx = factoryCalls.length
-        const state = { disposed: false, closed: false }
-        const fake: any = {
-          get disposed() {
-            return state.disposed
-          },
-          get isClosed() {
-            return state.closed
-          },
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: `acp-fg-${idx}` }),
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setMode: async () => {},
-          setConfigOption: async () => {},
+        const fake = createFakeProc({
+          sessionId: `acp-fg-${factoryCalls.length}`,
           setModel: async () => {
             await new Promise((r) => setTimeout(r, 50))
           },
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          prompt: async () => ({ stopReason: "end_turn" }),
-          dispose: async () => {
-            state.disposed = true
-            state.closed = true
-          },
-        }
+        })
         factoryCalls.push(fake)
         return fake
       },
@@ -2712,31 +2355,16 @@ describe("CodeRabbit final 8 findings", () => {
 
   test("cooldown recheck after settlingPrompt blocks tripped pool, other pools proceed", async () => {
     const promptCalls: string[] = []
-    const makeProc = () => {
-      const fake: any = {
-        get isClosed() {
-          return false
-        },
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: "acp-recheck-1" }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async () => {},
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async () => {
+    const makeProc = () =>
+      createFakeProc({
+        sessionId: "acp-recheck-1",
+        onPrompt: async () => {
           promptCalls.push("prompt")
           return { stopReason: "end_turn" }
         },
-        dispose: async () => {},
-      }
-      return fake
-    }
+      })
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeProc() as any,
+      createProc: () => makeProc(),
     })
     const sid = "ses-recheck-1"
     const s = (bridge as any).getOrCreateSession(sid)
@@ -2783,40 +2411,27 @@ describe("CodeRabbit final 8 findings", () => {
   test("setModel reset revalidation retries setup instead of prompting disposed proc", async () => {
     const promptCalls: string[] = []
     let bridgeRef: any
-    const factoryCalls: any[] = []
-    const makeProc = (idx: number) => {
-      const fake: any = {
-        get isClosed() {
-          return false
-        },
-        _idx: idx,
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async () => ({ sessionId: `acp-reval-${idx}` }),
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async () => {
-          if (idx === 0) {
-            // Simulate a user reset landing mid-setModel: disposes proc0.
-            await bridgeRef.resetSession("ses-reval-1")
-          }
-        },
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async () => {
-          promptCalls.push(`prompt-${idx}`)
-          return { stopReason: "end_turn" }
-        },
-        dispose: async () => {},
-      }
-      factoryCalls.push(fake)
-      return fake
-    }
+    const factoryCalls: FakeProc[] = []
     let n = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      createProc: () => makeProc(n++),
+      createProc: () => {
+        const idx = n++
+        const fake = createFakeProc({
+          sessionId: `acp-reval-${idx}`,
+          onSetModel: async () => {
+            if (idx === 0) {
+              // Simulate a user reset landing mid-setModel: disposes proc0.
+              await bridgeRef.resetSession("ses-reval-1")
+            }
+          },
+          onPrompt: async () => {
+            promptCalls.push(`prompt-${idx}`)
+            return { stopReason: "end_turn" }
+          },
+        })
+        factoryCalls.push(fake)
+        return fake
+      },
     })
     bridgeRef = bridge
     const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -2835,41 +2450,18 @@ describe("CodeRabbit final 8 findings", () => {
   test("warmup pendingFreshHandoff survives simulated restart before turn 1", async () => {
     const SESSION_ID = "ses-restart-handoff"
     const SESSION_KEY = `antigravity-acp:session:${SESSION_ID}`
-    const store = new Map<string, unknown>([[SESSION_KEY, "acp-stale-restart"]])
-    const ctx: any = {
-      location: { directory: "/tmp/acp-test-dir" },
-      storage: {
-        get: (k: string) => Effect.succeed(store.get(k)),
-        set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
-        remove: (k: string) => Effect.sync(() => void store.delete(k)),
-      },
-      session: {
-        get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }),
-        update: () => Effect.void,
-      },
-      permission: { assert: () => Effect.void },
-    }
-    const failingResume = () => ({
-      initialize: async () => ({}),
-      authenticate: async () => ({}),
-      newSession: async () => ({ sessionId: "acp-fresh-restart" }),
-      resumeSession: async () => {
-        throw new Error("session gone")
-      },
-      setModel: async () => {},
-      setMode: async () => {},
-      setConfigOption: async () => {},
-      closeSession: async () => {},
-      notifyCancel: () => {},
-      cancel: async () => {},
-      prompt: async () => ({ stopReason: "end_turn" }),
-      dispose: async () => {},
-      get isClosed() {
-        return false
-      },
-    })
+    const { ctx, store } = createMockCtx({ initialStorage: { [SESSION_KEY]: "acp-stale-restart" } })
+    const failingResume = (onPrompt?: (blocks: readonly any[]) => void) =>
+      createFakeProc({
+        sessionId: "acp-fresh-restart",
+        failResume: "session gone",
+        onPrompt: async (_sid, blocks) => {
+          onPrompt?.(blocks)
+          return { stopReason: "end_turn" }
+        },
+      })
     const bridge1 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => failingResume() as any,
+      createProc: () => failingResume(),
     })
     await bridge1.warmSession(SESSION_ID)
     await waitFor(() => (bridge1 as any).getOrCreateSession(SESSION_ID).proc !== undefined)
@@ -2880,17 +2472,12 @@ describe("CodeRabbit final 8 findings", () => {
 
     // Simulated restart: fresh manager, same storage. First real turn must
     // still deliver prior history via handoff (resume fails again → fresh).
-    let captured: any[] | undefined
+    let captured: readonly any[] | undefined
     const bridge2 = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      createProc: () => {
-        const base: any = failingResume()
-        const origPrompt = base.prompt
-        base.prompt = async (_sid: string, prompt: any[]) => {
+      createProc: () =>
+        failingResume((prompt) => {
           captured = prompt
-          return origPrompt()
-        }
-        return base
-      },
+        }),
     })
     const lm = bridge2.createLanguageModel("gemini-4-neon")
     const acpPrompt = [
@@ -2917,26 +2504,15 @@ describe("Token/context window usage reporting", () => {
     resetSharedCatalogForTests()
   })
 
-  function makeUsageBridge(promptImpl: (onUpdate: any) => (sid: string, prompt: any[]) => Promise<any>) {
+  function makeUsageBridge(promptImpl: (onUpdate: any) => (sid: string, prompt: any) => Promise<any>) {
     let onUpdateRef: any
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => {
         onUpdateRef = onUpdate
-        return {
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: "acp-usage-1" }),
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setModel: async () => {},
-          setMode: async () => {},
-          setConfigOption: async () => {},
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
+        return createFakeProc({
+          sessionId: "acp-usage-1",
           prompt: promptImpl(onUpdate),
-          dispose: async () => {},
-        } as any
+        })
       },
     })
     return { bridge, getOnUpdate: () => onUpdateRef }
@@ -3210,17 +2786,8 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const promptDone = new Promise<void>((r) => (releasePrompt = r))
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate, onElicitation }) =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: "acp-question" }),
-          setModel: async () => {},
-          setMode: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          closeSession: async () => {},
-          dispose: async () => {},
+        createFakeProc({
+          sessionId: "acp-question",
           prompt: async (sessionId: string) => {
             if (beforeAsk) beforeAsk(onUpdate!, sessionId)
             else
@@ -3237,7 +2804,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
             releasePrompt()
             return { stopReason: "end_turn" }
           },
-        }) as any,
+        }),
     })
     const SESSION = "ses-question"
     bridge.updateContextSnapshot(SESSION, {

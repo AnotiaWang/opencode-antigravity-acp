@@ -4,10 +4,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { Effect } from "effect"
-import type { AcpContentBlock, AcpProcess, AcpProcessOptions } from "../src/acp-client.js"
+import type { AcpContentBlock, AcpProcessOptions } from "../src/acp-client.js"
 import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
 import { readAcpPreamble } from "../src/preamble.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
+import { createFakeProc } from "./_helpers/fake-proc.js"
 
 let previousSwitch: string | undefined
 let previousFile: string | undefined
@@ -124,36 +125,32 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
       return readAcpPreamble(id, cwd, home)
     },
     createProc: (options: AcpProcessOptions) => {
-      const proc = {
-        isClosed: false,
-        initialize: async () => {},
-        authenticate: async () => {},
-        newSession: async ({ cwd }: { cwd: string }) => {
+      const proc = createFakeProc({
+        opts: options,
+        onNewSession: ({ cwd }) => {
           expect(cwd).toBe(directory)
           const sessionId = `agy-${newSessions.length + 1}`
           newSessions.push(sessionId)
           return { sessionId }
         },
-        resumeSession: async ({ sessionId }: { sessionId: string }) => {
+        onResumeSession: ({ sessionId }) => {
           resumeAttempts.push(sessionId)
           if (!resumeWorks) throw new Error("resume unavailable")
           return { sessionId }
         },
-        setMode: async () => {},
-        setModel: async () => { onSetModel?.() },
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        dispose: async () => { proc.isClosed = true },
-        prompt: async (id: string, blocks: readonly AcpContentBlock[]) => {
+        onSetModel: () => {
+          onSetModel?.()
+        },
+        onPrompt: (id, blocks) => {
           prompts.push({ id, blocks })
           return { stopReason: "end_turn" }
         },
-      }
+      })
       exit = () => {
         proc.isClosed = true
         options.onExit?.(1, null, "")
       }
-      return proc as unknown as AcpProcess
+      return proc
     },
   })
   const model = bridge.createLanguageModel(bridge.getModels()[0].id)

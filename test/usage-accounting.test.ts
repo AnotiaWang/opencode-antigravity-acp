@@ -1,7 +1,6 @@
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { Database } from "bun:sqlite"
 import { afterEach, expect, test } from "bun:test"
-import { Effect } from "effect"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
@@ -9,9 +8,11 @@ import type {
   AcpContentBlock,
   AcpMcpServer,
   AcpMcpServerHttp,
-  AcpProcess,
   AcpPromptResult,
 } from "../src/acp-client.js"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { encodeGenMetadataBlob } from "./_helpers/protobuf.js"
 import {
   readAgyUsageBaselineMaxIdx,
   readAgyUsageDelta,
@@ -33,15 +34,6 @@ afterEach(async () => {
   resetSharedCatalogForTests()
 })
 
-function encodeVarint(value: number): number[] {
-  const bytes: number[] = []
-  while (value >= 128) {
-    bytes.push((value % 128) + 128)
-    value = Math.floor(value / 128)
-  }
-  return [...bytes, value]
-}
-
 function openUsageDb() {
   const dir = mkdtempSync(join(tmpdir(), "acp-usage-accounting-"))
   const sid = basename(dir)
@@ -58,16 +50,7 @@ function openUsageDb() {
     options,
     createTable: () => writer.exec("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)"),
     insert(idx: number, usage: Usage) {
-      const fields = [
-        2 * 8, ...encodeVarint(usage.inputTokens ?? 0),
-        3 * 8, ...encodeVarint(usage.outputTokens ?? 0),
-        5 * 8, ...encodeVarint(usage.cachedReadTokens ?? 0),
-        9 * 8, ...encodeVarint(usage.thoughtTokens ?? 0),
-      ]
-      // root.f1 -> GenerationMetadata.f4 -> ChatModelUsage
-      const metadata = [34, ...encodeVarint(fields.length), ...fields]
-      const blob = new Uint8Array([10, ...encodeVarint(metadata.length), ...metadata])
-      writer.query("INSERT INTO gen_metadata VALUES (?, ?)").run(idx, blob)
+      writer.query("INSERT INTO gen_metadata VALUES (?, ?)").run(idx, encodeGenMetadataBlob(usage))
     },
   }
 }
@@ -81,22 +64,7 @@ function createBridge(
     relay: () => Promise<void>
   }) => AcpPromptResult | Promise<AcpPromptResult>,
 ) {
-  const store = new Map<string, string>()
-  const ctx = {
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, value: string) =>
-        Effect.sync(() => {
-          store.set(key, value)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: { update: () => Effect.void, get: () => Effect.succeed({}) },
-    mcp: { list: () => Effect.succeed({}) },
-  } as ConstructorParameters<typeof SessionBridgeManager>[0]
+  const { ctx } = createMockCtx()
   const promptCalls: Array<{ sid: string; blocks: readonly AcpContentBlock[] }> = []
   const bridge = new SessionBridgeManager(ctx, db.dir, undefined, {
     readPreamble: () => undefined,
@@ -106,22 +74,14 @@ function createBridge(
     readUsageDbDeltaWithCursor: (sid, baseline) => readAgyUsageDeltaWithCursor(sid, baseline, db.options),
     createProc: (opts) => {
       let relayServer: AcpMcpServerHttp | undefined
-      return {
-        isClosed: false,
-        initialize: async () => ({}),
-        authenticate: async () => undefined,
-        newSession: async (params: { mcpServers: readonly AcpMcpServer[] }) => {
-          const server = params.mcpServers.find((server) => server.name === "oc")
+      return createFakeProc({
+        opts,
+        sessionId: db.sid,
+        onNewSession: (params: { mcpServers?: readonly AcpMcpServer[] }) => {
+          const server = params.mcpServers?.find((server) => server.name === "oc")
           if (server && "url" in server) relayServer = server
           return { sessionId: db.sid }
         },
-        resumeSession: async () => ({ sessionId: db.sid }),
-        setModel: async () => ({}),
-        setMode: async () => ({}),
-        closeSession: async () => ({}),
-        notifyCancel: () => {},
-        cancel: async () => true,
-        dispose: async () => {},
         prompt: async (sid: string, blocks: readonly AcpContentBlock[]) => {
           promptCalls.push({ sid, blocks })
           return onPrompt({
@@ -156,7 +116,7 @@ function createBridge(
             },
           })
         },
-      } as unknown as AcpProcess
+      })
     },
   })
   cleanups.push(() => bridge.disposeAll())

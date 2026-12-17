@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { Effect } from "effect"
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
+import { waitFor } from "./_helpers/async.js"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
+import { createTempDirRegistry } from "./_helpers/temp.js"
 import {
   AcpSessionLeaseManager,
   defaultIsPidAlive,
@@ -12,140 +15,30 @@ import {
 import { TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
-const tempDirs: string[] = []
-
-function makeTempLeaseDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acp-lease-test-"))
-  tempDirs.push(dir)
-  return dir
-}
+const tempDirs = createTempDirRegistry("acp-lease-test-")
+const makeTempLeaseDir = () => tempDirs.make()
 
 afterEach(() => {
   resetSharedCatalogForTests()
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!
-    try {
-      fs.rmSync(dir, { recursive: true, force: true })
-    } catch {}
-  }
+  tempDirs.cleanup()
 })
 
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
-async function waitFor(predicate: () => boolean, timeoutMs = 1500): Promise<void> {
-  const deadline = Date.now() + timeoutMs
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("waitFor timed out")
-    await new Promise((r) => setTimeout(r, 5))
-  }
-}
-
-function makeMockCtx(initialStorage: Record<string, any> = {}) {
-  const store = new Map<string, any>(Object.entries(initialStorage))
-  const ctx: any = {
-    location: { directory: "/tmp/acp-lease-bridge-test" },
-    options: {},
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, val: any) =>
-        Effect.sync(() => {
-          store.set(key, val)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-lease-bridge-test" } }),
-      update: () => Effect.void,
-      synthetic: () => Effect.succeed({}),
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    provider: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () => Effect.void,
-    },
-    aisdk: {
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    rpc: {
-      register: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    event: {
-      subscribe: () => ({ pipe: () => Effect.void }),
-    },
-    mcp: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    command: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-  }
-  return { ctx, store }
-}
+const makeMockCtx = (initialStorage: Record<string, any> = {}) =>
+  createMockCtx({ directory: "/tmp/acp-lease-bridge-test", initialStorage })
 
 function makeFakeProc(overrides: {
   readonly onNewSession?: (params: any) => any
   readonly onResumeSession?: (params: any) => any
   readonly onPrompt?: (sid: string, blocks: any[]) => Promise<any>
 } = {}) {
-  const newSessionCalls: any[] = []
-  const resumeSessionCalls: any[] = []
-  const promptCalls: Array<{ sid: string; blocks: any[] }> = []
-  const closeSessionCalls: string[] = []
-  let seq = 0
-  const proc: any = {
-    isClosed: false,
-    disposed: false,
-    newSessionCalls,
-    resumeSessionCalls,
-    promptCalls,
-    closeSessionCalls,
-    initialize: async () => ({}),
-    authenticate: async () => ({}),
-    newSession: async (params: any) => {
-      newSessionCalls.push(params)
-      return overrides.onNewSession?.(params) ?? { sessionId: `acp-fresh-${++seq}` }
-    },
-    resumeSession: async (params: any) => {
-      resumeSessionCalls.push(params)
-      if (overrides.onResumeSession) return overrides.onResumeSession(params)
-      return { sessionId: params.sessionId }
-    },
-    setModel: async () => {},
-    setConfigOption: async () => {},
-    setMode: async () => {},
-    prompt: async (sid: string, blocks: any[]) => {
-      promptCalls.push({ sid, blocks })
-      return overrides.onPrompt?.(sid, blocks) ?? { stopReason: "end_turn" }
-    },
-    closeSession: async (sid: string) => {
-      closeSessionCalls.push(sid)
-    },
-    cancel: async () => {},
-    notifyCancel: () => {},
-    killImmediate: () => {
-      proc.isClosed = true
-    },
-    dispose: async () => {
-      proc.disposed = true
-      proc.isClosed = true
-    },
-  }
-  return proc
+  return createFakeProc({
+    sessionIdPrefix: "acp-fresh-",
+    onNewSession: overrides.onNewSession,
+    onResumeSession: overrides.onResumeSession,
+    onPrompt: overrides.onPrompt
+      ? (sid, blocks) => overrides.onPrompt!(sid, blocks as any[])
+      : undefined,
+  })
 }
 
 describe("AcpSessionLeaseManager", () => {

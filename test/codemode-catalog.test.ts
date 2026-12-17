@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
 import fs from "node:fs"
-import http from "node:http"
 import os from "node:os"
 import path from "node:path"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
+import { startTestServer } from "./_helpers/temp.js"
 import { AcpProcess, supportsAcpSystemPromptAppend } from "../src/acp-client.js"
 import {
   CODEMODE_BRIDGE_HEADER,
@@ -53,125 +56,30 @@ const SAMPLE_RAW_CATALOG = [
   "  - tools.tapd.list_stories(args: { workspace_id: string }): Promise<unknown>",
 ].join("\n")
 
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
-function makeMockCtx(dir = "/tmp/acp-codemode-test") {
-  const store = new Map<string, any>()
-  const ctx: any = {
-    location: { directory: dir },
-    options: {},
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, val: any) =>
-        Effect.sync(() => {
-          store.set(key, val)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: dir } }),
-      update: () => Effect.void,
-      synthetic: () => Effect.succeed({}),
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-  }
-  return { ctx, store }
-}
+const makeMockCtx = (dir = "/tmp/acp-codemode-test") => createMockCtx({ directory: dir })
 
 function makeFakeProc(opts?: {
   readonly supportsAppend?: boolean
   readonly onNewSession?: (params: any) => Promise<void> | void
   readonly onResumeSession?: (params: any) => Promise<void> | void
 }) {
-  let seq = 0
-  const newSessionCalls: any[] = []
-  const resumeSessionCalls: any[] = []
-  const closedSessionIds: string[] = []
   const promptCalls: Array<{ readonly sessionId: string }> = []
   const promptBlocks: any[][] = []
-  const supportsAppend = opts?.supportsAppend ?? true
-  const proc: any = {
-    isClosed: false,
-    newSessionCalls,
-    resumeSessionCalls,
-    closedSessionIds,
-    promptCalls,
-    promptBlocks,
-    agentCapabilities: supportsAppend
-      ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
-      : {},
-    supportsSystemPromptAppend: () => supportsAppend,
-    initialize: async () => ({
-      agentCapabilities: proc.agentCapabilities,
-    }),
-    authenticate: async () => ({}),
-    newSession: async (params: any) => {
-      newSessionCalls.push(params)
-      await opts?.onNewSession?.(params)
-      return { sessionId: `acp-ses-${++seq}` }
-    },
-    resumeSession: async (params: any) => {
-      resumeSessionCalls.push(params)
-      await opts?.onResumeSession?.(params)
-      return { sessionId: params.sessionId }
-    },
-    closeSession: async (sessionId: string) => {
-      closedSessionIds.push(sessionId)
-    },
-    setMode: async () => {},
-    setModel: async () => {},
-    prompt: async (sessionId: string, blocks: any[] = []) => {
+  const proc: any = createFakeProc({
+    sessionIdPrefix: "acp-ses-",
+    supportsAppend: opts?.supportsAppend ?? true,
+    onNewSession: opts?.onNewSession,
+    onResumeSession: opts?.onResumeSession,
+    onPrompt: async (sessionId, blocks) => {
       promptCalls.push({ sessionId })
-      promptBlocks.push(blocks)
+      promptBlocks.push([...blocks])
       return { stopReason: "end_turn" }
     },
-    notifyCancel: () => {},
-    dispose: async () => {
-      proc.isClosed = true
-    },
-  }
-  return proc
-}
-
-function startTestServer(
-  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
-): Promise<{ readonly url: string; readonly close: () => Promise<void> }> {
-  return new Promise((resolve, reject) => {
-    const server = http.createServer(handler)
-    server.once("error", reject)
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address()
-      if (!addr || typeof addr === "string") {
-        reject(new Error("failed to bind test server"))
-        return
-      }
-      resolve({
-        url: `http://127.0.0.1:${addr.port}`,
-        close: () =>
-          new Promise<void>((resClose) => {
-            try {
-              ;(server as any).closeAllConnections?.()
-            } catch {}
-            server.close(() => resClose())
-          }),
-      })
-    })
   })
+  proc.closedSessionIds = proc.closeSessionCalls
+  proc.promptCalls = promptCalls
+  proc.promptBlocks = promptBlocks
+  return proc
 }
 
 describe("Code Mode catalog extraction, filtering, and summarization", () => {
@@ -806,52 +714,10 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
   })
 
   test("index.ts context hook extracts ONLY core/codemode before clearing input.system and skips it in Pure ACP or without execute", async () => {
-    let contextHook: ((input: any) => Effect.Effect<void>) | undefined
-    let rpcHandlers: Record<string, (input: any) => Effect.Effect<any>> = {}
-
-    const ctx: any = {
-      location: { directory: "/tmp/acp-index-codemode-test" },
-      options: {},
-      storage: {
-        get: () => Effect.succeed(undefined),
-        set: () => Effect.void,
-        remove: () => Effect.void,
-      },
-      mcp: {
-        transform: () => Effect.void,
-      },
-      provider: {
-        transform: () => Effect.void,
-        reload: () => Effect.void,
-      },
-      aisdk: {
-        hook: () => Effect.void,
-      },
-      session: {
-        hook: (name: string, fn: any) => {
-          if (name === "context") contextHook = fn
-          return Effect.void
-        },
-        get: () => Effect.succeed({ location: { directory: "/tmp/acp-index-codemode-test" } }),
-        update: () => Effect.void,
-        synthetic: () => Effect.succeed({}),
-      },
-      command: {
-        transform: () => Effect.void,
-      },
-      rpc: {
-        register: (_def: any, handlers: any) => {
-          rpcHandlers = handlers
-          return Effect.void
-        },
-      },
-      event: {
-        subscribe: () => Stream.empty,
-      },
-      permission: {
-        assert: () => Effect.void,
-      },
-    }
+    const { ctx, hooks, getRpcHandlers } = createMockCtx({
+      directory: "/tmp/acp-index-codemode-test",
+      eventSubscribe: () => Stream.empty,
+    })
 
     const capturedSnapshots: Array<{ readonly sessionID: string; readonly input: any }> = []
     const origUpdateSnapshot = SessionBridgeManager.prototype.updateContextSnapshot
@@ -862,6 +728,8 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
 
     try {
       await Effect.runPromise(Effect.scoped((plugin as any).effect(ctx)))
+      const contextHook = hooks.get("context")?.[0]
+      const rpcHandlers = getRpcHandlers()
       expect(contextHook).toBeDefined()
 
       const makeSystem = () => [
@@ -1603,50 +1471,23 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
 
     let checkpointIdx = -1
     const procs: any[] = []
-    const ctx: any = {
-      location: { directory: "/tmp/acp-ghost-ns-test" },
-      options: {},
-      storage: {
-        get: () => Effect.succeed(undefined),
-        set: () => Effect.void,
-        remove: () => Effect.void,
-      },
-      session: {
-        get: () => Effect.succeed({ location: { directory: "/tmp/acp-ghost-ns-test" } }),
-        update: () => Effect.void,
-        synthetic: () => Effect.succeed({}),
-      },
-      permission: { assert: () => Effect.void },
-    }
+    const { ctx } = createMockCtx({ directory: "/tmp/acp-ghost-ns-test" })
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-ghost-ns-test", undefined, {
       pluginConfig: resolvePluginConfig(undefined, {}),
       discoverAgyMcps: () => [],
       readCheckpointStepBaseline: () => checkpointIdx,
       createProc: () => {
         const promptBlocks: any[][] = []
-        const proc: any = {
+        const proc: any = createFakeProc({
+          sessionId: "acp-ghost-1",
           agentVersion: "1.5.31",
-          agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-          isClosed: false,
-          promptBlocks,
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: "acp-ghost-1" }),
-          resumeSession: async () => ({ sessionId: "acp-ghost-1" }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          setConfigOption: async () => ({}),
-          closeSession: async () => ({}),
-          cancel: async () => true,
-          notifyCancel: () => {},
-          dispose: async () => {
-            proc.isClosed = true
-          },
-          prompt: async (_sid: string, blocks: any[]) => {
-            promptBlocks.push(blocks)
+          supportsAppend: true,
+          onPrompt: async (_sid, blocks) => {
+            promptBlocks.push([...blocks])
             return { stopReason: "end_turn" }
           },
-        }
+        })
+        proc.promptBlocks = promptBlocks
         procs.push(proc)
         return proc
       },

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
+import { createTempDirRegistry, writeJson as writeJsonFile } from "./_helpers/temp.js"
 import {
   clearAgyMcpDiscoveryCache,
   discoverAgyMcpServers,
@@ -12,25 +12,13 @@ import {
   normalizeStdioSignature,
 } from "../src/agy-mcp-discovery.js"
 
-const tempDirs: string[] = []
-
-function makeTempDir(prefix = "agy-mcp-test-"): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  tempDirs.push(dir)
-  return dir
-}
-
-function writeJson(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8")
-}
+const tempDirs = createTempDirRegistry("agy-mcp-test-")
+const makeTempDir = (prefix = "agy-mcp-test-") => tempDirs.make(prefix)
+const writeJson = (filePath: string, data: unknown) => writeJsonFile(filePath, data, true)
 
 afterEach(() => {
   clearAgyMcpDiscoveryCache()
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
+  tempDirs.cleanup()
 })
 
 describe("agy MCP normalization & tiered dedup matcher", () => {

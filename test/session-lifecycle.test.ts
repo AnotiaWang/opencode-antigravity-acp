@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect } from "effect"
 import type { AcpContentBlock, AcpProcess, AcpProcessOptions, AcpPromptResult } from "../src/acp-client.js"
+import { createFakeProc } from "./_helpers/fake-proc.js"
 import { AcpSessionLeaseManager } from "../src/acp-session-lease.js"
 import { resolvePluginConfig } from "../src/config.js"
 import { ACP_NOTICE_METADATA_SOURCE, ACP_PROVIDER_ID, isNonRetryableAcpError, TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
@@ -30,30 +31,42 @@ const history: Prompt = [
 
 function fakeProc(seq: number, callbacks: AcpProcessOptions) {
   let nextSession = 0
-  return {
-    isClosed: false,
-    agentVersion: undefined as string | undefined,
-    supportsSystemPromptAppend: () => true,
+  const newSession = mock(async () => ({ sessionId: `acp-${seq}-${++nextSession}` }))
+  const resumeSession = mock(async (_input: { sessionId: string }): Promise<{ sessionId: string }> => {
+    throw new Error("no session to resume")
+  })
+  const forkSession = mock(async (_input: Parameters<AcpProcess["forkSession"]>[0]) => ({
+    sessionId: `acp-fork-${seq}`,
+  }))
+  const closeSession = mock(async (_id: string) => {})
+  const setModel = mock(async (_id: string, _model: string) => {})
+  const setMode = mock(async (_id: string, _mode: string) => {})
+  const setConfigOption = mock(async (_id: string, _option: string, _value: string) => {})
+  const prompt = mock(async (_id: string, _blocks: readonly AcpContentBlock[]): Promise<AcpPromptResult> => ({ stopReason: "end_turn" }))
+  const proc = createFakeProc({
+    opts: callbacks,
+    supportsAppend: true,
     supportsSessionFork: () => true,
-    initialize: async () => {},
-    authenticate: async () => {},
-    newSession: mock(async () => ({ sessionId: `acp-${seq}-${++nextSession}` })),
-    resumeSession: mock(async (_input: { sessionId: string }): Promise<{ sessionId: string }> => {
-      throw new Error("no session to resume")
-    }),
-    forkSession: mock(async (_input: Parameters<AcpProcess["forkSession"]>[0]) => ({
-      sessionId: `acp-fork-${seq}`,
-    })),
-    closeSession: mock(async (_id: string) => {}),
-    setModel: mock(async (_id: string, _model: string) => {}),
-    setMode: mock(async (_id: string, _mode: string) => {}),
-    setConfigOption: mock(async (_id: string, _option: string, _value: string) => {}),
-    prompt: mock(async (_id: string, _blocks: readonly AcpContentBlock[]): Promise<AcpPromptResult> => ({ stopReason: "end_turn" })),
+    newSession,
+    resumeSession,
+    forkSession,
+    closeSession,
+    setModel,
+    setMode,
+    setConfigOption,
+    prompt,
+  })
+  return Object.assign(proc, {
+    newSession,
+    resumeSession,
+    forkSession,
+    closeSession,
+    setModel,
+    setMode,
+    setConfigOption,
+    prompt,
     callbacks,
-    async dispose() {
-      this.isClosed = true
-    },
-  }
+  })
 }
 
 const fixtures: Array<() => Promise<void>> = []

@@ -3,6 +3,8 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Effect, Scope } from "effect"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
 import { extractAcpPlanTier, type AcpProcessOptions } from "../src/acp-client.js"
 import pluginDef, { ACP_NOTICE_METADATA_SOURCE } from "../src/index.js"
 import { formatQuotaPercent, formatResetCountdown, formatWindowLabel } from "../src/quota-format.js"
@@ -78,137 +80,18 @@ function makeFakeProc(overrides?: {
   readonly authResult?: unknown
   readonly newSessionResult?: unknown
 }) {
-  return {
-    isClosed: false,
-    async initialize() {
-      return { protocolVersion: 1 }
-    },
-    async authenticate() {
-      return overrides?.authResult ?? {}
-    },
-    async newSession() {
-      return (
-        overrides?.newSessionResult ?? {
-          sessionId: "acp-tier-sess-1",
-          models: { availableModels: [] },
-        }
-      )
-    },
-    async resumeSession() {
-      throw new Error("not resumable")
-    },
-    async setMode() {
-      return {}
-    },
-    async setModel() {
-      return {}
-    },
-    async setConfigOption() {
-      return {}
-    },
-    async prompt() {
-      return { stopReason: "end_turn" }
-    },
-    async closeSession() {
-      return {}
-    },
-    async dispose() {
-      this.isClosed = true
-    },
-    killImmediate() {
-      this.isClosed = true
-    },
-    notifyCancel() {},
-    async cancel() {
-      return true
-    },
-  } as any
+  return createFakeProc({
+    failResume: "not resumable",
+    onAuthenticate: () => overrides?.authResult ?? {},
+    onNewSession: () =>
+      overrides?.newSessionResult ?? {
+        sessionId: "acp-tier-sess-1",
+        models: { availableModels: [] },
+      },
+  })
 }
 
-function makePluginMockCtx() {
-  const store = new Map<string, any>()
-  const commands = new Map<
-    string,
-    { name: string; description?: string; execute: (input: any) => Effect.Effect<void, unknown> }
-  >()
-  const notices: Array<{
-    sessionID: string
-    text: string
-    description?: string
-    metadata?: Record<string, unknown>
-    resume?: boolean
-  }> = []
-  let rpcHandlers: Record<string, (input: any) => Effect.Effect<any, any>> = {}
-
-  const ctx: any = {
-    location: { directory: "/tmp/acp-quota-test" },
-    options: {},
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, val: any) =>
-        Effect.sync(() => {
-          store.set(key, val)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-quota-test" } }),
-      update: () => Effect.void,
-      synthetic: (input: any) =>
-        Effect.sync(() => {
-          notices.push(input)
-          return {}
-        }),
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    provider: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () => Effect.void,
-    },
-    aisdk: {
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    rpc: {
-      register: (_def: any, handlers: Record<string, (input: any) => Effect.Effect<any, any>>) =>
-        Effect.sync(() => {
-          rpcHandlers = handlers
-          return { dispose: Effect.void }
-        }),
-    },
-    event: {
-      subscribe: () => ({ pipe: () => Effect.void }),
-    },
-    mcp: {
-      transform: (cb: (editor: any) => void) =>
-        Effect.sync(() => {
-          cb({ list: () => [] })
-          return { dispose: Effect.void }
-        }),
-    },
-    command: {
-      transform: (cb: (editor: any) => void) =>
-        Effect.sync(() => {
-          cb({
-            add: (cmd: any) => commands.set(cmd.name, cmd),
-          })
-          return { dispose: Effect.void }
-        }),
-    },
-  }
-
-  return {
-    ctx,
-    commands,
-    notices,
-    getRpcHandlers: () => rpcHandlers,
-  }
-}
+const makePluginMockCtx = () => createMockCtx({ directory: "/tmp/acp-quota-test" })
 
 afterEach(() => {
   setQuotaRunnerForTests(undefined)

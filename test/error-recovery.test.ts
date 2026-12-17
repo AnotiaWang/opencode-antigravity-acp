@@ -1,11 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { Effect } from "effect"
-import type {
-  AcpContentBlock,
-  AcpProcessOptions,
-  AcpPromptResult,
-  AcpSessionUpdate,
-} from "../src/acp-client.js"
+import type { AcpContentBlock, AcpPromptResult } from "../src/acp-client.js"
+import { deferred, waitUntil } from "./_helpers/async.js"
+import { createDeferredProcFactory, type DeferredProcHandle } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
@@ -22,99 +20,9 @@ import {
 } from "../src/history-sanitizer.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
-function deferred<T = void>() {
-  let resolve!: (value: T | PromiseLike<T>) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
+const makeMockCtx = () => createMockCtx({ directory: "/tmp/acp-recovery-test" })
 
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 1500): Promise<void> {
-  const start = Date.now()
-  while (!pred()) {
-    if (Date.now() - start > timeoutMs) {
-      throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
-    }
-    await new Promise((r) => setTimeout(r, 5))
-  }
-}
-
-function makeMockCtx() {
-  const store = new Map<string, any>()
-  const ctx: any = {
-    location: { directory: "/tmp/acp-recovery-test" },
-    options: {},
-    storage: {
-      get: (key: string) => Effect.sync(() => store.get(key)),
-      set: (key: string, val: any) =>
-        Effect.sync(() => {
-          store.set(key, val)
-        }),
-      remove: (key: string) =>
-        Effect.sync(() => {
-          store.delete(key)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: "/tmp/acp-recovery-test" } }),
-      update: () => Effect.void,
-      synthetic: () => Effect.succeed({}),
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    provider: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () => Effect.void,
-    },
-    aisdk: {
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    rpc: {
-      register: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    event: {
-      subscribe: () => ({ pipe: () => Effect.void }),
-    },
-    mcp: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    command: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-  }
-  return { ctx, store }
-}
-
-interface FakeProcHandle {
-  readonly proc: any
-  readonly opts: AcpProcessOptions
-  readonly promptCalls: Array<{
-    readonly sid: string
-    readonly blocks: readonly AcpContentBlock[]
-    readonly settle: ReturnType<typeof deferred<AcpPromptResult>>
-  }>
-  readonly cancelCalls: string[]
-  readonly notifyCancelCalls: string[]
-  readonly closeSessionCalls: string[]
-  readonly newSessionIds: string[]
-  readonly emitUpdate: (sid: string, update: AcpSessionUpdate) => void
-}
+type FakeProcHandle = DeferredProcHandle
 
 function createFakeProcFactory(options: {
   readonly onPrompt?: (
@@ -126,96 +34,11 @@ function createFakeProcFactory(options: {
   ) => void
   readonly autoSettleOnCancel?: boolean
 } = {}) {
-  const handles: FakeProcHandle[] = []
-  let sessionSeq = 0
-
-  const createProc = (opts: AcpProcessOptions) => {
-    const promptCalls: FakeProcHandle["promptCalls"] = []
-    const cancelCalls: string[] = []
-    const notifyCancelCalls: string[] = []
-    const closeSessionCalls: string[] = []
-    const newSessionIds: string[] = []
-
-    const proc: any = {
-      isClosed: false,
-      disposed: false,
-      agentCapabilities: undefined,
-      async initialize() {
-        return { protocolVersion: 1, agentCapabilities: {} }
-      },
-      async authenticate() {
-        return {}
-      },
-      async newSession() {
-        const sid = `acp-sess-${++sessionSeq}`
-        newSessionIds.push(sid)
-        return { sessionId: sid, models: { availableModels: [] } }
-      },
-      async resumeSession(sid: string) {
-        return { sessionId: sid, models: { availableModels: [] } }
-      },
-      async setMode() {
-        return {}
-      },
-      async setModel() {
-        return {}
-      },
-      async setConfigOption() {
-        return {}
-      },
-      prompt(sid: string, blocks: readonly AcpContentBlock[]) {
-        const settle = deferred<AcpPromptResult>()
-        const callIndex = promptCalls.length
-        promptCalls.push({ sid, blocks, settle })
-        options.onPrompt?.(handle, callIndex, sid, blocks, settle)
-        return settle.promise
-      },
-      notifyCancel(sid: string) {
-        notifyCancelCalls.push(sid)
-        if (options.autoSettleOnCancel) {
-          const latest = promptCalls[promptCalls.length - 1]
-          latest?.settle.resolve({ stopReason: "cancelled" })
-        }
-      },
-      async cancel(sid: string) {
-        cancelCalls.push(sid)
-        if (options.autoSettleOnCancel) {
-          const latest = promptCalls[promptCalls.length - 1]
-          latest?.settle.resolve({ stopReason: "cancelled" })
-        }
-        return true
-      },
-      async closeSession(sid: string) {
-        closeSessionCalls.push(sid)
-        return {}
-      },
-      async dispose() {
-        this.isClosed = true
-        this.disposed = true
-      },
-      killImmediate() {
-        this.isClosed = true
-        this.disposed = true
-      },
-    }
-
-    const handle: FakeProcHandle = {
-      proc,
-      opts,
-      promptCalls,
-      cancelCalls,
-      notifyCancelCalls,
-      closeSessionCalls,
-      newSessionIds,
-      emitUpdate(sid: string, update: AcpSessionUpdate) {
-        opts.onUpdate?.(sid, update)
-      },
-    }
-    handles.push(handle)
-    return proc
-  }
-
-  return { handles, createProc }
+  return createDeferredProcFactory({
+    autoSettleOnCancel: options.autoSettleOnCancel,
+    autoSettleOnNotifyCancel: options.autoSettleOnCancel,
+    onPrompt: options.onPrompt,
+  })
 }
 
 function collectText(parts: readonly any[]): string {

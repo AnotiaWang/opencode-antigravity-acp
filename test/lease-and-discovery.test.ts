@@ -1,27 +1,17 @@
 import { afterEach, expect, spyOn, test } from "bun:test"
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
+import { createTempDirRegistry, writeJson } from "./_helpers/temp.js"
 import { AcpSessionLeaseManager, type AcpSessionLeaseAcquireResult } from "../src/acp-session-lease.js"
 import { discoverAgyMcpServers, findDuplicateAgyMcp } from "../src/agy-mcp-discovery.js"
 import { mapNativeTool } from "../src/native-tool-map.js"
 import { parseQuestionToolAnswers } from "../src/question-bridge.js"
 
-const tempDirs: string[] = []
-
-function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lease-and-discovery-"))
-  tempDirs.push(dir)
-  return dir
-}
-
-function writeJson(filePath: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true })
-  fs.writeFileSync(filePath, JSON.stringify(value), "utf8")
-}
+const tempDirs = createTempDirRegistry("lease-and-discovery-")
+const makeTempDir = () => tempDirs.make()
 
 afterEach(() => {
-  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+  tempDirs.cleanup()
 })
 
 test("an exhausted contender reports no lease and leaves the winning lock intact", () => {

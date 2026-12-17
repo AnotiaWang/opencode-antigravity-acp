@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, Queue, Scope, Stream } from "effect"
+import { Effect, Scope } from "effect"
 import type { AcpProcessOptions, AcpSessionUpdate } from "../src/acp-client.js"
+import { deferred, waitUntil } from "./_helpers/async.js"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
   ACP_PROVIDER_ID,
@@ -22,37 +26,6 @@ const SAMPLE_PNG_BYTES = new Uint8Array([
 ])
 const SAMPLE_PNG_B64 = Buffer.from(SAMPLE_PNG_BYTES).toString("base64")
 
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
-
-function deferred<T = void>() {
-  let resolve!: (value: T | PromiseLike<T>) => void
-  let reject!: (reason?: unknown) => void
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res
-    reject = rej
-  })
-  return { promise, resolve, reject }
-}
-
-async function waitUntil(pred: () => boolean, timeoutMs = 1500): Promise<void> {
-  const start = Date.now()
-  while (!pred()) {
-    if (Date.now() - start > timeoutMs) {
-      throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
-    }
-    await new Promise((r) => setTimeout(r, 5))
-  }
-}
-
 function makeFakeProc(opts?: {
   readonly cwd?: string
   readonly dangerouslySkipPermissions?: boolean
@@ -65,44 +38,32 @@ function makeFakeProc(opts?: {
   ) => Promise<any>
   readonly onUpdate?: (sid: string, upd: AcpSessionUpdate) => void
 }) {
-  let seq = 0
+  const cancelCalls: string[] = []
   const state = {
     cwd: opts?.cwd ?? "/tmp/repo",
     dangerouslySkipPermissions: opts?.dangerouslySkipPermissions ?? false,
     newSessionCalls: [] as Array<{ cwd: string; mcpServers: readonly any[] }>,
     resumeSessionCalls: [] as Array<{ sessionId: string; cwd: string; mcpServers: readonly any[] }>,
     promptCalls: [] as Array<{ sessionId: string; blocks: readonly any[] }>,
-    cancelCalls: [] as string[],
+    cancelCalls,
     closeSessionCalls: [] as string[],
     disposed: false,
   }
 
-  const proc: any = {
-    isClosed: false,
-    state,
-    supportsSystemPromptAppend: () => true,
-    agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-    initialize: async () => ({ agentCapabilities: proc.agentCapabilities }),
-    authenticate: async () => ({}),
-    newSession: async (params: any) => {
+  const proc: any = createFakeProc({
+    supportsAppend: true,
+    failResume: opts?.resumeSucceeds ? false : "resume unsupported in mock",
+    onNewSession: (params) => {
       state.newSessionCalls.push({ cwd: params.cwd, mcpServers: params.mcpServers ?? [] })
-      return { sessionId: `acp-sess-${++seq}` }
     },
-    resumeSession: async (params: any) => {
+    onResumeSession: (params) => {
       state.resumeSessionCalls.push({
         sessionId: params.sessionId,
         cwd: params.cwd,
         mcpServers: params.mcpServers ?? [],
       })
-      if (opts?.resumeSucceeds) {
-        return { sessionId: params.sessionId }
-      }
-      throw new Error("resume unsupported in mock")
     },
-    setModel: async () => {},
-    setMode: async () => {},
-    setConfigOption: async () => {},
-    prompt: async (sessionId: string, blocks: readonly any[]) => {
+    onPrompt: async (sessionId, blocks) => {
       state.promptCalls.push({ sessionId, blocks })
       if (opts?.onPrompt) {
         return await opts.onPrompt(sessionId, blocks, proc, (upd) => {
@@ -115,20 +76,20 @@ function makeFakeProc(opts?: {
       })
       return { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } }
     },
-    cancel: async (sessionId: string) => {
-      state.cancelCalls.push(sessionId)
+    onCancel: (sessionId) => {
+      cancelCalls.push(sessionId)
     },
-    notifyCancel: (sessionId: string) => {
-      state.cancelCalls.push(sessionId)
+    onNotifyCancel: (sessionId) => {
+      cancelCalls.push(sessionId)
     },
-    closeSession: async (sessionId: string) => {
+    onCloseSession: (sessionId) => {
       state.closeSessionCalls.push(sessionId)
     },
-    dispose: async () => {
-      proc.isClosed = true
+    onDispose: () => {
       state.disposed = true
     },
-  }
+  })
+  proc.state = state
   return proc
 }
 
@@ -136,91 +97,13 @@ function makeMockCtx(opts?: {
   readonly directory?: string
   readonly sessionInfos?: Map<string, { location?: { directory: string }; parentID?: string }>
 }) {
-  const defaultDir = opts?.directory ?? "/tmp/acp-v2-test"
-  const storage = new Map<string, any>()
   const sessionInfos = opts?.sessionInfos ?? new Map()
-  const hooks = new Map<string, Array<(input: any) => any>>()
-  const eventSubscribers: Array<{
-    readonly types: readonly string[]
-    readonly emit: (evt: any) => void
-  }> = []
-
-  const ctx: any = {
-    location: { directory: defaultDir },
-    options: {},
-    storage: {
-      get: (k: string) => Effect.sync(() => storage.get(k)),
-      set: (k: string, v: any) =>
-        Effect.sync(() => {
-          storage.set(k, v)
-        }),
-      remove: (k: string) =>
-        Effect.sync(() => {
-          storage.delete(k)
-        }),
-    },
-    session: {
-      get: ({ sessionID }: { sessionID: string }) =>
-        Effect.sync(
-          () => sessionInfos.get(sessionID) ?? { location: { directory: defaultDir } },
-        ),
-      update: () => Effect.void,
-      synthetic: () => Effect.succeed({}),
-      hook: (name: string, fn: (input: any) => any) =>
-        Effect.sync(() => {
-          const list = hooks.get(name) ?? []
-          list.push(fn)
-          hooks.set(name, list)
-          return { dispose: Effect.void }
-        }),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    provider: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () => Effect.void,
-    },
-    aisdk: {
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    rpc: {
-      register: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    mcp: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    command: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    event: {
-      subscribe: (filter: { readonly types: readonly string[] }) => {
-        const q = Effect.runSync(Queue.unbounded<any>())
-        eventSubscribers.push({
-          types: filter.types,
-          emit: (evt) => {
-            if (filter.types.includes(evt?.type)) {
-              Effect.runSync(Queue.offer(q, evt))
-            }
-          },
-        })
-        return Stream.fromQueue(q)
-      },
-    },
-  }
-
-  return {
-    ctx,
-    storage,
+  const handle = createMockCtx({
+    directory: opts?.directory ?? "/tmp/acp-v2-test",
     sessionInfos,
-    hooks,
-    eventSubscribers,
-    emitEvent(evt: any) {
-      for (const sub of eventSubscribers) {
-        sub.emit(evt)
-      }
-    },
-  }
+    enableEvents: true,
+  })
+  return { ...handle, sessionInfos }
 }
 
 describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {

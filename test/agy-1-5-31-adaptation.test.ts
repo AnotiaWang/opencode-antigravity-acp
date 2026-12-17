@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { Effect, Scope } from "effect"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx, createPluginMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import {
   buildModelCatalog,
   resolveAcpModelTarget,
@@ -23,112 +26,11 @@ import {
   formatNativeUsageSummary,
 } from "../src/session-bridge.js"
 
-function makeFakeCtx(cwd = "/tmp/agy-1-5-31-test"): any {
-  const storage = new Map<string, unknown>()
-  return {
-    location: { directory: cwd },
-    storage: {
-      get: (k: string) => Effect.succeed(storage.get(k)),
-      set: (k: string, v: unknown) =>
-        Effect.sync(() => {
-          storage.set(k, v)
-        }),
-      remove: (k: string) =>
-        Effect.sync(() => {
-          storage.delete(k)
-        }),
-    },
-    session: {
-      get: () => Effect.fail(new Error("not found")),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    provider: {
-      reload: () => Effect.void,
-    },
-  }
-}
+const makeFakeCtx = (cwd = "/tmp/agy-1-5-31-test"): any =>
+  createMockCtx({ directory: cwd, failSessionGet: true }).ctx
 
-function makePluginMockCtx(cwd = "/tmp/agy-1-5-31-plugin-test") {
-  const storage = new Map<string, unknown>()
-  const commands = new Map<string, { name: string; description: string; execute: (input: any) => any }>()
-  const notices: Array<{ sessionID: string; text: string; description?: string; metadata?: any; resume?: boolean }> = []
-  let rpcHandlers: Record<string, (input: any) => any> = {}
-
-  const ctx: any = {
-    location: { directory: cwd },
-    options: {},
-    storage: {
-      get: (k: string) => Effect.succeed(storage.get(k)),
-      set: (k: string, v: unknown) =>
-        Effect.sync(() => {
-          storage.set(k, v)
-        }),
-      remove: (k: string) =>
-        Effect.sync(() => {
-          storage.delete(k)
-        }),
-    },
-    session: {
-      get: () => Effect.succeed({ location: { directory: cwd } }),
-      update: () => Effect.void,
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-      synthetic: (input: any) =>
-        Effect.sync(() => {
-          notices.push(input)
-          return {}
-        }),
-    },
-    provider: {
-      transform: () => Effect.sync(() => ({ dispose: Effect.void })),
-      reload: () => Effect.void,
-    },
-    aisdk: {
-      hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-    },
-    command: {
-      transform: (fn: (editor: any) => void) =>
-        Effect.sync(() => {
-          fn({
-            add: (cmd: any) => commands.set(cmd.name, cmd),
-          })
-          return { dispose: Effect.void }
-        }),
-    },
-    rpc: {
-      register: (_schema: any, handlers: Record<string, (input: any) => any>) =>
-        Effect.sync(() => {
-          rpcHandlers = handlers
-          return { dispose: Effect.void, events: { emit: () => Effect.void } }
-        }),
-    },
-    event: {
-      subscribe: () => ({ pipe: () => Effect.void }),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    logger: {
-      info: () => Effect.void,
-      warn: () => Effect.void,
-      debug: () => Effect.void,
-    },
-  }
-
-  return { ctx, commands, notices, getRpcHandlers: () => rpcHandlers }
-}
-
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
+const makePluginMockCtx = (cwd = "/tmp/agy-1-5-31-plugin-test") =>
+  createPluginMockCtx({ directory: cwd })
 
 function makeFakeProc(
   opts: AcpProcessOptions,
@@ -145,77 +47,29 @@ function makeFakeProc(
     ) => Promise<AcpPromptResult>
   },
 ) {
-  let closed = false
-  let sessionSeq = 0
-  const setModelCalls: Array<{ sid: string; modelId: string }> = []
-  const setConfigCalls: Array<{ sid: string; configId: string; value: string }> = []
-  const promptCalls: Array<{ sid: string; blocks: readonly AcpContentBlock[] }> = []
-  const cancelCalls: string[] = []
-
-  const proc: any = {
-    get isClosed() {
-      return closed
+  const proc: any = createFakeProc({
+    opts,
+    sessionIdPrefix: "acp-ses-",
+    agentVersion: config?.agentVersion,
+    planTier: config?.planTier ?? null,
+    availableCommands: config?.availableCommands,
+    agentCapabilities: {
+      mcpCapabilities: { http: true },
+      promptCapabilities: { image: true, audio: true, embeddedContext: true },
     },
-    get agentVersion() {
-      return config?.agentVersion
-    },
-    get planTier() {
-      return config?.planTier ?? null
-    },
-    get agentCapabilities() {
-      return { mcpCapabilities: { http: true }, promptCapabilities: { image: true, audio: true, embeddedContext: true } }
-    },
-    supportsSystemPromptAppend: () => false,
-    supportsAutoReview: () => false,
-    supportsSessionFork: () => false,
-    supportsHttpMcp: () => true,
-    supportsAudioPrompt: () => true,
-    supportsEmbeddedContextPrompt: () => true,
-    supportsMultimodalResourcePrompt: () => true,
-    initialize: async () => ({
-      agentInfo: config?.agentVersion ? { version: config.agentVersion } : {},
-      agentCapabilities: proc.agentCapabilities,
-    }),
-    authenticate: async () => undefined,
-    newSession: async () => {
-      const sid = `acp-ses-${++sessionSeq}`
-      if (config?.availableCommands) {
-        opts.onUpdate?.(sid, {
-          sessionUpdate: "available_commands_update",
-          availableCommands: config.availableCommands,
-        })
-      }
-      return {
-        sessionId: sid,
-        ...(config?.planTier ? { _meta: { antigravity: { tier: { name: config.planTier } } } } : {}),
-      }
-    },
-    resumeSession: async (p: { sessionId: string }) => {
-      if (config?.availableCommands) {
-        opts.onUpdate?.(p.sessionId, {
-          sessionUpdate: "available_commands_update",
-          availableCommands: config.availableCommands,
-        })
-      }
-      return { sessionId: p.sessionId }
-    },
-    setModel: async (sid: string, modelId: string) => {
-      setModelCalls.push({ sid, modelId })
+    onSetModel: (_sid, modelId) => {
       if (config?.failSetModelIds?.has(modelId)) {
         throw new Error(`Unsupported modelId: ${modelId}`)
       }
       return {}
     },
-    setMode: async () => ({}),
-    setConfigOption: async (sid: string, configId: string, value: string) => {
-      setConfigCalls.push({ sid, configId, value })
+    onSetConfigOption: (_sid, configId, value) => {
       if (configId === "model" && config?.failSetConfigModelIds?.has(value)) {
         throw new Error(`Unsupported config model: ${value}`)
       }
       return {}
     },
-    prompt: async (sid: string, blocks: readonly AcpContentBlock[]) => {
-      promptCalls.push({ sid, blocks })
+    onPrompt: async (sid, blocks) => {
       if (config?.onPrompt) {
         return config.onPrompt(sid, blocks, (u) => opts.onUpdate?.(sid, u))
       }
@@ -225,21 +79,11 @@ function makeFakeProc(
       })
       return { stopReason: "end_turn" }
     },
-    notifyCancel: (sid: string) => {
-      cancelCalls.push(sid)
+    onNotifyCancel: (sid) => {
+      proc.cancelCalls.push(sid)
     },
-    closeSession: async () => undefined,
-    dispose: async () => {
-      closed = true
-    },
-    killImmediate: () => {
-      closed = true
-    },
-    setModelCalls,
-    setConfigCalls,
-    promptCalls,
-    cancelCalls,
-  }
+  })
+  proc.setConfigCalls = proc.setConfigOptionCalls
   return proc
 }
 

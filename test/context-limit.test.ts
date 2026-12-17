@@ -10,6 +10,7 @@ import {
 } from "../src/config.js"
 import pluginDef, { buildModelEntries } from "../src/index.js"
 import { resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
 
 const LIMIT_ENV_KEYS = [
   "ANTIGRAVITY_ACP_CONTEXT_LIMIT",
@@ -484,8 +485,9 @@ describe("buildModelEntries and ctx.provider.transform integration", () => {
       })
     }
 
-    const ctx: any = {
-      location: { directory: "/tmp/acp-context-limit-test" },
+    const { ctx } = createMockCtx({
+      directory: "/tmp/acp-context-limit-test",
+      initialStorage: Object.fromEntries(store.entries()),
       options: {
         contextLimit: "300k",
         contextLimits: {
@@ -497,54 +499,17 @@ describe("buildModelEntries and ctx.provider.transform integration", () => {
           "claude-sonnet-5-5": "32k",
         },
       },
-      storage: {
-        get: (key: string) => Effect.sync(() => store.get(key)),
-        set: (key: string, val: unknown) =>
-          Effect.sync(() => {
-            store.set(key, val)
-          }),
-        remove: (key: string) =>
-          Effect.sync(() => {
-            store.delete(key)
-          }),
-      },
-      session: {
-        get: () => Effect.succeed({ location: { directory: "/tmp/acp-context-limit-test" } }),
-        update: () => Effect.void,
-        synthetic: () => Effect.succeed({}),
-        hook: () => Effect.sync(() => ({ dispose: Effect.void })),
-      },
-      permission: { assert: () => Effect.void },
-      provider: {
-        transform: (cb: (editor: any) => void) =>
-          Effect.sync(() => {
-            transformFn = cb
-            runTransform()
-            return { dispose: Effect.void }
-          }),
-        reload: () =>
-          Effect.sync(() => {
-            runTransform()
-          }),
-      },
-      aisdk: { hook: () => Effect.sync(() => ({ dispose: Effect.void })) },
-      rpc: { register: () => Effect.sync(() => ({ dispose: Effect.void })) },
-      event: { subscribe: () => ({ pipe: () => Effect.void }) },
-      mcp: {
-        transform: (cb: (editor: any) => void) =>
-          Effect.sync(() => {
-            cb({ list: () => [] })
-            return { dispose: Effect.void }
-          }),
-      },
-      command: {
-        transform: (cb: (editor: any) => void) =>
-          Effect.sync(() => {
-            cb({ add: () => {} })
-            return { dispose: Effect.void }
-          }),
-      },
-    }
+      providerTransform: (cb: (editor: any) => void) =>
+        Effect.sync(() => {
+          transformFn = cb
+          runTransform()
+          return { dispose: Effect.void }
+        }),
+      providerReload: () =>
+        Effect.sync(() => {
+          runTransform()
+        }),
+    })
 
     const scope = Effect.runSync(Scope.make())
     try {

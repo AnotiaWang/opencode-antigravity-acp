@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { Effect } from "effect"
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
+import { createTempDirRegistry } from "./_helpers/temp.js"
 import {
   AgySubagentProgressWatcher,
   extractLaunchedSubagentId,
@@ -18,70 +20,18 @@ import {
   SessionBridgeManager,
 } from "../src/session-bridge.js"
 
-const tempDirs: string[] = []
-
-function makeTempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix))
-  tempDirs.push(dir)
-  return dir
-}
+const tempDirs = createTempDirRegistry("agy-subagent-")
+const makeTempDir = (prefix: string) => tempDirs.make(prefix)
 
 function appendJsonLine(filePath: string, entry: Record<string, unknown>): void {
   mkdirSync(dirname(filePath), { recursive: true })
   appendFileSync(filePath, `${JSON.stringify(entry)}\n`, "utf8")
 }
 
-function createFakeCtx() {
-  const store = new Map<string, string>()
-  return {
-    config: {
-      get: () => Effect.succeed({}),
-    },
-    kv: {
-      get: (key: string) => Effect.succeed(store.get(key)),
-      set: (key: string, value: string) => {
-        store.set(key, value)
-        return Effect.succeed(undefined)
-      },
-      delete: (key: string) => {
-        store.delete(key)
-        return Effect.succeed(undefined)
-      },
-    },
-    mcp: {
-      status: () => Effect.succeed({}),
-      clients: () => Effect.succeed({}),
-    },
-    question: {
-      ask: () => Effect.succeed({ answers: [] }),
-    },
-    permission: {
-      ask: () => Effect.succeed(undefined),
-    },
-    provider: {
-      reload: () => Effect.succeed(undefined),
-    },
-  } as any
-}
-
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const parts: any[] = []
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    parts.push(value)
-  }
-  return parts
-}
+const createFakeCtx = () => createMockCtx().ctx
 
 afterEach(() => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!
-    try {
-      rmSync(dir, { recursive: true, force: true })
-    } catch {}
-  }
+  tempDirs.cleanup()
 })
 
 describe("agy-subagent-transcript unit helpers", () => {
@@ -276,14 +226,9 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
     const bridge = new SessionBridgeManager(createFakeCtx(), home, undefined, {
       readPreamble: () => undefined,
       createProc: (opts) =>
-        ({
-          initialize: async () => ({}),
-          authenticate: async () => {},
-          newSession: async () => ({ sessionId: parent }),
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          closeSession: async () => ({}),
-          dispose: async () => {},
+        createFakeProc({
+          opts,
+          sessionId: parent,
           prompt: () =>
             new Promise((resolve) => {
               finish = resolve
@@ -316,7 +261,7 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
                 toolCallId: callId,
               })
             }),
-        }) as any,
+        }),
     })
 
     const prevHome = process.env.HOME
@@ -412,23 +357,13 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
       readPreamble: () => undefined,
       discoverAgyMcps: () => [],
       createProc: () =>
-        ({
-          isClosed: false,
-          agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-          initialize: async () => ({
-            agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-          }),
-          authenticate: async () => {},
-          newSession: async (params: any) => {
+        createFakeProc({
+          supportsAppend: true,
+          onNewSession: (params) => {
             newSessionCalls.push(params)
             return { sessionId: `acp-${newSessionCalls.length}` }
           },
-          setModel: async () => ({}),
-          setMode: async () => ({}),
-          prompt: async () => ({ stopReason: "end_turn" }),
-          closeSession: async () => ({}),
-          dispose: async () => {},
-        }) as any,
+        }),
     })
 
     try {

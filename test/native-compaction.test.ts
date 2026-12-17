@@ -4,6 +4,10 @@ import { Effect } from "effect"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createFakeProc as buildFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { encodeCheckpointPayload } from "./_helpers/protobuf.js"
+import { readAllParts } from "./_helpers/stream.js"
 import {
   MIN_AGY_NATIVE_COMPACT_VERSION,
   extractAcpAgentVersion,
@@ -22,74 +26,7 @@ import {
 } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
-function encodeVarint(value: number): number[] {
-  const bytes: number[] = []
-  let v = value
-  while (v >= 0x80) {
-    bytes.push((v & 0x7f) | 0x80)
-    v = Math.floor(v / 128)
-  }
-  bytes.push(v & 0x7f)
-  return bytes
-}
-
-function encodeBytesField(fieldNumber: number, payload: readonly number[]): number[] {
-  return [...encodeVarint(fieldNumber * 8 + 2), ...encodeVarint(payload.length), ...payload]
-}
-
-function encodeCheckpointPayload(summaryText: string, outerField = 30, innerField = 5): Uint8Array {
-  const utf8 = Array.from(new TextEncoder().encode(summaryText))
-  const inner = encodeBytesField(innerField, utf8)
-  return new Uint8Array(encodeBytesField(outerField, inner))
-}
-
-function createFakeCtx() {
-  const store = new Map<string, string>()
-  const titleUpdates: string[] = []
-  return {
-    store,
-    titleUpdates,
-    ctx: {
-      storage: {
-        get: (k: string) => Effect.succeed(store.get(k)),
-        set: (k: string, v: string) =>
-          Effect.sync(() => {
-            store.set(k, v)
-          }),
-        remove: (k: string) =>
-          Effect.sync(() => {
-            store.delete(k)
-          }),
-      },
-      session: {
-        update: (args: any) =>
-          Effect.sync(() => {
-            if (typeof args?.title === "string") titleUpdates.push(args.title)
-          }),
-        get: () => Effect.succeed({}),
-        instructions: {
-          entry: {
-            list: () => Effect.succeed({ entries: [] }),
-          },
-        },
-      },
-      mcp: {
-        list: () => Effect.succeed({}),
-      },
-    } as any,
-  }
-}
-
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
+const createFakeCtx = () => createMockCtx({ includeInstructionsApi: true })
 
 interface FakeProcHarness {
   readonly proc: any
@@ -115,7 +52,6 @@ function createFakeProc(
   } = {},
 ): FakeProcHarness {
   let seq = 0
-  let closed = false
   const prompts: FakeProcHarness["prompts"] = []
   const cancelled: string[] = []
   const closedSessions: string[] = []
@@ -134,66 +70,31 @@ function createFakeProc(
     },
   }
 
-  const emitInitialCommands = (sid: string) => {
-    if (config.availableCommands !== undefined) {
-      opts.onUpdate?.(sid, {
-        sessionUpdate: "available_commands_update",
-        availableCommands: config.availableCommands,
-      })
-    }
-  }
-
-  const proc: any = {
-    get isClosed() {
-      return closed
-    },
-    get agentVersion() {
-      return config.agentVersion
-    },
-    get planTier() {
-      return null
-    },
+  const proc = buildFakeProc({
+    opts,
+    agentVersion: config.agentVersion,
+    availableCommands: config.availableCommands,
+    failResume: config.failResume,
     supportsSystemPromptAppend: () => false,
     supportsSessionFork: () => false,
-    supportsNativeCompactVersion: () =>
-      isAgyVersionAtLeast(config.agentVersion, MIN_AGY_NATIVE_COMPACT_VERSION),
-    initialize: async () => ({
-      protocolVersion: 1,
-      agentInfo: config.agentVersion
-        ? { name: "Antigravity ACP Server", version: config.agentVersion }
-        : { name: "Antigravity ACP Server" },
-    }),
-    authenticate: async () => undefined,
-    newSession: async () => {
+    onNewSession: () => {
       seq++
       newSessionCalls.push(seq)
-      const sid = `acp-sess-${seq}`
-      emitInitialCommands(sid)
-      return { sessionId: sid }
+      return { sessionId: `acp-sess-${seq}` }
     },
-    resumeSession: async (params: { sessionId: string }) => {
+    onResumeSession: (params) => {
       resumeCalls.push(params.sessionId)
-      if (config.failResume) {
-        throw new Error("Session not found (-32002)")
-      }
-      emitInitialCommands(params.sessionId)
-      return { sessionId: params.sessionId }
     },
-    closeSession: async (sid: string) => {
+    onCloseSession: (sid) => {
       closedSessions.push(sid)
     },
-    setModel: async () => {},
-    setMode: async () => {},
-    setConfigOption: async () => {},
-    prompt: async (sessionId: string, blocks: any[]) => {
+    onPrompt: async (sessionId, blocks) => {
       const text = blocks
-        .filter((b) => b?.type === "text" && typeof b.text === "string")
-        .map((b) => b.text)
+        .filter((b: any) => b?.type === "text" && typeof b.text === "string")
+        .map((b: any) => b.text)
         .join("\n")
-      prompts.push({ sessionId, text, blocks })
-      if (config.onPrompt) {
-        return config.onPrompt(sessionId, blocks, harness)
-      }
+      prompts.push({ sessionId, text, blocks: [...blocks] })
+      if (config.onPrompt) return config.onPrompt(sessionId, [...blocks], harness)
       if (text.trim() === "/compact") {
         opts.onUpdate?.(sessionId, {
           sessionUpdate: "usage_update",
@@ -214,21 +115,13 @@ function createFakeProc(
         usage: { inputTokens: 1200, cachedReadTokens: 0, outputTokens: 20, thoughtTokens: 0 },
       }
     },
-    notifyCancel: (sid: string) => {
-      cancelled.push(sid)
-    },
-    cancel: async (sid: string) => {
+    onNotifyCancel: (sid) => cancelled.push(sid),
+    onCancel: (sid) => {
       cancelled.push(sid)
       return true
     },
-    dispose: async () => {
-      closed = true
-    },
-    killImmediate: () => {
-      closed = true
-    },
-  }
-  harness.proc = proc
+  })
+  ;(harness as any).proc = proc
   return harness
 }
 

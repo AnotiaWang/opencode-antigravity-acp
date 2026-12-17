@@ -1,6 +1,7 @@
 // Bun resolves bare `solid-js` to its SSR build, where createEffect is inert.
 // Inject the browser runtime into the GUI bundle so these effects really run.
 import { afterEach, beforeAll, expect, test } from "bun:test"
+import { deferred } from "./_helpers/async.js"
 import { isBuiltin } from "node:module"
 import { resolve } from "node:path"
 import * as guiSDK from "@opencode/plugin/gui"
@@ -111,16 +112,6 @@ function state(sessionID: string, overrides: Partial<AcpSessionState> = {}): Acp
     contextUsage: null,
     ...overrides,
   }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (reason: unknown) => void
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes
-    reject = no
-  })
-  return { promise, resolve, reject }
 }
 
 function mountGui(handlers: {

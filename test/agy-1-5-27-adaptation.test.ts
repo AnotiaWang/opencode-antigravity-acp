@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { Effect } from "effect"
+import { createFakeProc } from "./_helpers/fake-proc.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
+import { readAllParts } from "./_helpers/stream.js"
 import {
   AcpProcess,
   isAcpInvalidParams,
@@ -26,43 +28,8 @@ import {
 import { buildModelEntries, formatMcpStatusNotice } from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
-function makeFakeCtx(cwd = "/tmp/agy-1-5-27-test"): any {
-  const storage = new Map<string, unknown>()
-  return {
-    location: { directory: cwd },
-    storage: {
-      get: (k: string) => Effect.succeed(storage.get(k)),
-      set: (k: string, v: unknown) =>
-        Effect.sync(() => {
-          storage.set(k, v)
-        }),
-      remove: (k: string) =>
-        Effect.sync(() => {
-          storage.delete(k)
-        }),
-    },
-    session: {
-      get: () => Effect.fail(new Error("not found")),
-    },
-    permission: {
-      assert: () => Effect.void,
-    },
-    provider: {
-      reload: () => Effect.void,
-    },
-  }
-}
-
-async function readAllParts(stream: ReadableStream<any>): Promise<any[]> {
-  const reader = stream.getReader()
-  const out: any[] = []
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    out.push(value)
-  }
-  return out
-}
+const makeFakeCtx = (cwd = "/tmp/agy-1-5-27-test"): any =>
+  createMockCtx({ directory: cwd, failSessionGet: true }).ctx
 
 describe("agy 1.5.26 / 1.5.27 capability helpers & config", () => {
   test("detects HTTP MCP, audio, embeddedContext, and multimodal resource capabilities accurately", () => {
@@ -383,45 +350,27 @@ describe("SessionBridgeManager agy 1.5.26 / 1.5.27 integration", () => {
       createProc: (opts: AcpProcessOptions) => {
         const rec = { processPerSession: opts.processPerSession, disposed: false }
         spawns.push(rec)
-        let closed = false
-        const fakeProc: any = {
-          get isClosed() {
-            return closed
-          },
+        return createFakeProc({
+          opts,
           agentVersion: "1.5.25",
           agentCapabilities: opts.processPerSession
             ? { mcpCapabilities: { http: true } }
             : { promptCapabilities: { image: true } },
-          supportsSystemPromptAppend: () => false,
-          supportsSessionFork: () => false,
-          supportsAudioPrompt: () => false,
-          supportsMultimodalResourcePrompt: () => false,
-          initialize: async () => ({
-            agentInfo: { version: "1.5.25" },
-            agentCapabilities: fakeProc.agentCapabilities,
-          }),
-          authenticate: async () => undefined,
-          newSession: async (params: any) => {
+          onNewSession: (params) => {
             sessionCalls.push(params)
             return { sessionId: `legacy-sid-${sessionCalls.length}` }
           },
-          setModel: async () => undefined,
-          setMode: async () => undefined,
-          setConfigOption: async () => undefined,
-          prompt: async (_sid: string, _blocks: readonly AcpContentBlock[]): Promise<AcpPromptResult> => {
+          onPrompt: async (): Promise<AcpPromptResult> => {
             opts.onUpdate?.(`legacy-sid-${sessionCalls.length}`, {
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: "ok" },
             })
             return { stopReason: "end_turn" }
           },
-          closeSession: async () => undefined,
-          dispose: async () => {
-            closed = true
+          onDispose: () => {
             rec.disposed = true
           },
-        }
-        return fakeProc
+        })
       },
     })
 
@@ -469,36 +418,18 @@ describe("SessionBridgeManager agy 1.5.26 / 1.5.27 integration", () => {
       ),
       createProc: (opts: AcpProcessOptions) => {
         expect(opts.processPerSession).toBeUndefined()
-        let closed = false
-        return {
-          get isClosed() {
-            return closed
-          },
+        return createFakeProc({
+          opts,
+          sessionId: "modern-sid-1",
           agentVersion: "1.5.27",
           agentCapabilities: {
             mcpCapabilities: { http: true },
             promptCapabilities: { image: true, audio: true, embeddedContext: true },
           },
-          supportsSystemPromptAppend: () => false,
-          supportsSessionFork: () => false,
-          supportsAudioPrompt: () => true,
-          supportsMultimodalResourcePrompt: () => true,
-          initialize: async () => ({
-            agentInfo: { version: "1.5.27" },
-            agentCapabilities: {
-              mcpCapabilities: { http: true },
-              promptCapabilities: { image: true, audio: true, embeddedContext: true },
-            },
-          }),
-          authenticate: async () => undefined,
-          newSession: async (params: any) => {
+          onNewSession: (params) => {
             seenSessionParams.push(params)
-            return { sessionId: "modern-sid-1" }
           },
-          setModel: async () => undefined,
-          setMode: async () => undefined,
-          setConfigOption: async () => undefined,
-          prompt: async (_sid: string, blocks: readonly AcpContentBlock[]): Promise<AcpPromptResult> => {
+          onPrompt: async (_sid, blocks): Promise<AcpPromptResult> => {
             seenPrompts.push(blocks)
             if (failNextWithInvalidParams) {
               failNextWithInvalidParams = false
@@ -512,11 +443,7 @@ describe("SessionBridgeManager agy 1.5.26 / 1.5.27 integration", () => {
             })
             return { stopReason: "end_turn" }
           },
-          closeSession: async () => undefined,
-          dispose: async () => {
-            closed = true
-          },
-        } as any
+        })
       },
     })
 
@@ -610,29 +537,15 @@ describe("SessionBridgeManager agy 1.5.26 / 1.5.27 integration", () => {
       createProc: (opts: AcpProcessOptions) => {
         const rec = { processPerSession: opts.processPerSession, disposed: false }
         spawns.push(rec)
-        let closed = false
-        const fakeProc: any = {
-          get isClosed() {
-            return closed
-          },
+        return createFakeProc({
+          opts,
+          sessionId: "warm-legacy-sid",
           agentVersion: "1.5.25",
           agentCapabilities: opts.processPerSession ? { mcpCapabilities: { http: true } } : {},
-          initialize: async () => ({
-            agentInfo: { version: "1.5.25" },
-            agentCapabilities: fakeProc.agentCapabilities,
-          }),
-          authenticate: async () => undefined,
-          newSession: async () => ({ sessionId: "warm-legacy-sid" }),
-          setModel: async () => undefined,
-          setMode: async () => undefined,
-          setConfigOption: async () => undefined,
-          closeSession: async () => undefined,
-          dispose: async () => {
-            closed = true
+          onDispose: () => {
             rec.disposed = true
           },
-        }
-        return fakeProc
+        })
       },
     })
 
