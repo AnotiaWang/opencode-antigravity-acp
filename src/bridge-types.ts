@@ -1,0 +1,922 @@
+import type {
+  JSONObject,
+  LanguageModelV3FinishReason,
+  LanguageModelV3StreamPart,
+} from "@ai-sdk/provider"
+import type { Form } from "@opencode/schema/form"
+import type { Session } from "@opencode/schema/session"
+import type { SessionMessage } from "@opencode/schema/session-message"
+import type { Effect } from "effect"
+import {
+  needsAcpProcessPerSessionFallback,
+  supportsAcpAudioPrompt,
+  supportsAcpMultimodalResourcePrompt,
+  supportsAcpSystemPromptAppend,
+  type AcpDiscoveredModel,
+  type AcpProcess,
+  type AcpProcessOptions,
+  type AcpPromptResult,
+  type AcpSessionUpdate,
+  type extractAcpTurnUsage,
+} from "./acp-client.js"
+import { acpEditDiffs } from "./acp-edit-diff.js"
+import type { AcpSessionLeaseManager } from "./acp-session-lease.js"
+import type { AgyMcpServerDescriptor } from "./agy-mcp-discovery.js"
+import type { AgySubagentProgressWatcher } from "./agy-subagent-transcript.js"
+import type {
+  AgyUsageDeltaWithCursor,
+  DecodedGenMetadataUsage,
+  readAgyToolStep,
+} from "./agy-usage-db.js"
+import type { CodeModeCatalogFingerprint } from "./codemode-catalog.js"
+import type { ResolvedPluginConfig } from "./config.js"
+import {
+  ACP_NOTICE_METADATA_SOURCE,
+  ACP_PROVIDER_ID,
+  advanceStreamTextState,
+  createStreamTextState,
+  type AcpPromptMediaCapabilities,
+  type StreamTextState,
+} from "./history-sanitizer.js"
+import type { ApiInstructionHashes } from "./host-instructions.js"
+import type { McpCallToolResult, McpToolDescriptor } from "./mcp-relay.js"
+import type { readAcpPreamble } from "./preamble.js"
+import type {
+  AcpContextUsage,
+  AcpMcpPassthroughMode,
+  AcpMcpServerSummary,
+  AcpMode,
+} from "./rpc.js"
+
+/** OpenCode's built-in tool that asks the user questions. */
+export const OPENCODE_QUESTION_TOOL = "question"
+
+/** Core OpenCode / Code Mode tools that MCP prefix deduplication must never hide. */
+export const PROTECTED_RELAY_TOOLS = new Set(["execute", "search", "subagent", OPENCODE_QUESTION_TOOL])
+
+export const PLUGIN_RELOAD_TOOL_FALLBACK = {
+  status: "cancelled",
+  message: "Tool call interrupted by plugin reload.",
+} as const
+
+export const API_ERROR_TOOL_FALLBACK = {
+  status: "cancelled",
+  message: "Tool call interrupted: turn halted on upstream API/quota error.",
+} as const
+
+/** Timeout for an `agy acp` native `/compact` prompt before cancelling and falling back. */
+export const NATIVE_COMPACT_TIMEOUT_MS = 90_000
+/** Backoff after a failed native `/compact` attempt so repeated turns don't hammer a broken endpoint. */
+export const NATIVE_COMPACT_RETRY_COOLDOWN_MS = 60_000
+
+export interface CompactSessionOptions {
+  readonly modelID?: string
+  readonly variant?: string
+  readonly fallbackSummary: string
+  /**
+   * Summary already supplied by another compaction hook. The hook preserves it
+   * as the committed summary, so deferred native compaction must fingerprint it
+   * instead of the locally generated fallback.
+   */
+  readonly adoptedSummary?: string
+  /**
+   * True when the compaction input messages contain unseen non-ACP assistant
+   * turns since the last ACP turn, meaning any existing `acpSessionId` has
+   * diverged and must rotate via handoff instead of running native `/compact`.
+   */
+  readonly hasUnseenNonAcpHistory?: boolean
+}
+
+export interface CompactSessionResult {
+  readonly summary: string
+  readonly compactedNative: boolean
+  readonly deferred?: boolean
+}
+
+export class PluginDisposedError extends Error {
+  constructor() {
+    super("Antigravity ACP plugin instance was disposed")
+    this.name = "PluginDisposedError"
+  }
+}
+
+/**
+ * Thrown when an in-flight `ensureAcpSession` start is invalidated by a
+ * concurrent `setCodeMode()` / `resetSession()` (mode flip or generation bump).
+ * The stale proc is disposed without being installed; the caller retries once
+ * with the current mode.
+ */
+export class StaleAcpStartError extends Error {
+  constructor() {
+    super("ACP session start superseded by a mode change; retrying")
+    this.name = "StaleAcpStartError"
+  }
+}
+
+export const NATIVE_SHADOWED_TOOLS = new Set([
+  "read",
+  "write",
+  "edit",
+  "multiedit",
+  "apply_patch",
+  "bash",
+  "shell",
+  "grep",
+  "glob",
+  "ls",
+  "list",
+  "webfetch",
+  "web_fetch",
+  "websearch",
+  "web_search",
+  "todowrite",
+  "todo_write",
+  "todoread",
+  "todo_read",
+  "codesearch",
+  "code_search",
+  // agy's own ask_question is bridged to this tool, so don't offer it twice.
+  OPENCODE_QUESTION_TOOL,
+])
+
+export const CODE_MODE_ONLY_TOOLS = new Set(["execute", "search", "subagent"])
+
+export const CODE_MODE_SUBAGENT_GUIDANCE = [
+  "# Subagent Delegation",
+  "When delegating general tasks to a subagent, prefer OpenCode's `mcp_oc_subagent` tool over native `invoke_subagent` so the host UI streams live child-session progress, tool calls, and cancellation. Reserve native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: \"branch\"`, or `send_message` coordination).",
+].join("\n")
+
+/**
+ * Passive background wait native tools (`schedule` -> `acp_schedule`,
+ * `swarm_wait` -> `acp_swarm_wait`) stay `in_progress` across the entire sleep
+ * or wait window. Within a single OpenCode step they remain in
+ * `turn.activeNativeTools` so `finishUnconfirmedNativeTools` still emits a
+ * terminal `cancelled` tool-result on steer/turn cancellation, while never
+ * blocking steer deferral or relayed `mcp_oc_*` tool call flushing. If a
+ * relayed flush closes the current OpenCode step while they are still open,
+ * `settleOpenNativeToolsBeforeStepClose` closes them in that step and ignores
+ * their late terminal `tool_call_update` in subsequent steps so OpenCode never
+ * throws `Tool result before call`.
+ */
+export const PASSIVE_WAIT_NATIVE_TOOLS = new Set(["acp_schedule", "acp_swarm_wait"])
+
+export interface SessionContextSnapshot {
+  readonly systemText: string
+  readonly agent: string
+  readonly toolSignature: string
+  readonly dedupFilterSignature: string
+  readonly rawCodeModeCatalog?: string
+  readonly effectiveCodeModeCatalog?: string
+  readonly codeModeFallbackSummary?: string
+  readonly initialApiInstructions?: ReadonlyMap<string, string>
+  readonly apiInstructionsSignature: string
+  readonly tools: Record<string, { readonly description: string; readonly input: any }>
+  readonly mcpSafeToOriginal: Map<string, string>
+  readonly mcpDescriptors: McpToolDescriptor[]
+}
+
+export interface SessionPublicState {
+  readonly sessionID: string
+  readonly mode: AcpMode
+  readonly codeModeEnabled: boolean
+  readonly starting: boolean
+  readonly acpSessionId: string | null
+  readonly connected: boolean
+  readonly busy: boolean
+  readonly modelCount: number
+  readonly relayedToolCount: number
+  readonly lastError: string | null
+  readonly cooldownUntil: number | null
+  readonly sandboxEnabled: boolean
+  readonly extraDirs: readonly string[]
+  readonly mcpPassthroughMode: AcpMcpPassthroughMode
+  readonly agyMcpCount: number
+  readonly passthroughMcpServers: readonly string[]
+  readonly availableMcpServers: readonly AcpMcpServerSummary[]
+  readonly planTier: string | null
+  readonly contextUsage: AcpContextUsage | null
+}
+
+export interface SessionBridgeOptions {
+  readonly onCatalogChanged?: () => void
+  readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
+  /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
+  readonly createProc?: (options: AcpProcessOptions) => AcpProcess
+  readonly readPreamble?: typeof readAcpPreamble
+  readonly pluginConfig?: ResolvedPluginConfig
+  /** Injectable `agy` MCP discoverer for tests; defaults to `discoverAgyMcpServers`. */
+  readonly discoverAgyMcps?: (cwd: string) => readonly AgyMcpServerDescriptor[]
+  readonly relayedToolDrainTimeoutMs?: number
+  /** Idle delay before closing an open text block while native background tools are still running. */
+  readonly backgroundTextIdleFlushMs?: number
+  /** Injectable cross-process lease manager for tests; defaults to real `AcpSessionLeaseManager`. */
+  readonly sessionLease?: AcpSessionLeaseManager
+  /** Injectable `agy` SQLite `gen_metadata` baseline reader for tests. */
+  readonly readUsageDbBaseline?: (acpSessionId: string) => number | undefined
+  /** Injectable `agy` SQLite `gen_metadata` delta reader for tests. */
+  readonly readUsageDbDelta?: (
+    acpSessionId: string,
+    baselineMaxIdx: number | undefined,
+  ) => AcpPromptResult["usage"] | undefined
+  /** Injectable cursor-advancing `gen_metadata` reader for intermediate relay steps. */
+  readonly readUsageDbDeltaWithCursor?: (
+    acpSessionId: string,
+    baselineMaxIdx: number | undefined,
+  ) => AgyUsageDeltaWithCursor | undefined
+  /** Injectable latest-row `gen_metadata` reader for throttled live context telemetry fallback. */
+  readonly readLatestContextUsage?: (
+    acpSessionId: string,
+  ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
+  readonly readToolStep?: typeof readAgyToolStep
+  /** Injectable `agy` checkpoint step baseline reader for native `/compact` summary extraction. */
+  readonly readCheckpointStepBaseline?: (acpSessionId: string) => number | undefined
+  /** Injectable `agy` checkpoint summary reader for native `/compact` summary extraction. */
+  readonly readLatestCheckpointSummary?: (
+    acpSessionId: string,
+    baselineStepIdx?: number,
+  ) => string | undefined
+  /** Override failure retry cooldown (ms) for native `/compact` in tests. */
+  readonly nativeCompactRetryCooldownMs?: number
+}
+
+export interface PendingMcpCall {
+  readonly toolCallId: string
+  readonly mcpName: string
+  readonly openCodeToolName: string
+  readonly args: unknown
+  emittedToOpenCode: boolean
+  resolved: boolean
+  readonly resolve: (res: McpCallToolResult) => void
+  /** Terminal host result, retained only until this particular relay resolves. */
+  hostResult?: McpCallToolResult
+  abortCleanup?: () => void
+  readonly userQuestion?: boolean
+  /** agy's own pending ask_question call, closed when the question is shown. */
+  readonly nativeToolCallId?: string
+  /**
+   * Question relayed to OpenCode while agy's own ask_question call could not
+   * be identified: flush even if other native tools are still open, so the
+   * user is actually asked instead of the turn hanging.
+   */
+  readonly bypassNativeTools?: boolean
+}
+
+export interface StreamBlockState {
+  openTextId?: string
+  textStreamState?: StreamTextState
+  openReasoningId?: string
+  partSeq: number
+}
+
+export interface StreamedUsage {
+  /** Cumulative within a single session/prompt; resets on a 404 continuation. */
+  snapshot?: ReturnType<typeof extractAcpTurnUsage>
+  /** Latest input and summed output since the previous OpenCode relay boundary. */
+  pending?: AcpPromptResult["usage"]
+  relayed?: boolean
+}
+
+export interface ActiveTurn extends StreamBlockState {
+  controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
+  controllerCleanup?: () => void
+  readonly bufferedParts: LanguageModelV3StreamPart[]
+  readonly activeNativeTools: Map<string, string>
+  /** Only commands with an agy task ID, never just a WaitMsBeforeAsync option. */
+  backgroundCommands?: Set<string>
+  /** Exact per-call measurements until the matching tool-result closes the card. */
+  toolContexts?: Map<string, JSONObject>
+  nativeSubagentRoles?: Map<string, string>
+  parentTranscriptOffset?: number
+  subagentWatcher?: AgySubagentProgressWatcher
+  subagentProgressAfter?: number
+  /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
+  nativeToolText?: Map<string, string>
+  readonly relayedUpdateIds: Set<string>
+  /** In-flight relayed (`mcp_oc_*` / `ask_question`) ACP tool calls awaiting terminal `tool_call_update`. */
+  readonly activeRelayedTools: Set<string>
+  relayedToolsDrainWaiters?: Array<() => void>
+  /** Cancel hooks for in-flight permission and form prompts. */
+  readonly pendingPermissionCancels: Set<() => void>
+  pendingForms?: Map<string, (answer?: Form.Answer) => void>
+  readonly pendingMcpCalls: Map<string, PendingMcpCall>
+  readonly dispatchedCallIds: Set<string>
+  flushTimer?: ReturnType<typeof setTimeout>
+  idleTextFlushTimer?: ReturnType<typeof setTimeout>
+  promptSettled: boolean
+  promptPromise?: Promise<AcpPromptResult>
+  aborted?: boolean
+  finished?: boolean
+  abortedOnApiError?: boolean
+  /** Set when `agent_message_chunk` reports a transient upstream NOT_FOUND (404) blip. */
+  sawTransientNotFound404?: boolean
+  /** Number of automatic `"Continue."` retries already dispatched on this turn (bounded to 1). */
+  notFoundRetryCount?: number
+  /** Set when `agent_message_chunk` (or prompt error) reports a Cortex trajectory desync. */
+  sawTrajectoryDesyncError?: boolean
+  /** Armed on first steer while tool(s) are in flight; fires steer-cancel once all open tools settle. */
+  pendingSteerCancel?: boolean
+  /** True while Code Mode / ask_question trailing-steer handoff is draining relayed tool results before cancel. */
+  handingOffSteer?: boolean
+  /** True once a steer-cancel has been initiated on this turn. */
+  steered?: boolean
+  steerCancelPromise?: Promise<void>
+  promptResult?: AcpPromptResult
+  promptError?: Error
+  /** ACP session ID bound to this turn for SQLite `gen_metadata` fallback lookup. */
+  acpSessionId?: string
+  acpGeneration?: number
+  /** Last message/thought step in this ACP prompt, never an OpenCode message ID. */
+  forkMessageId?: string
+  sentHandoff?: boolean
+  /** An update or client-side tool/permission request makes this attempt unsafe to replay. */
+  promptActivity?: boolean
+  /** `MAX(idx)` in `agy`'s `gen_metadata` table captured right before this turn's first prompt. */
+  usageDbBaselineMaxIdx?: number
+  /** Advancing `MAX(idx)` cursor updated as intermediate relay `tool-calls` steps emit usage. */
+  usageDbCursorMaxIdx?: number
+  /** Raw sum of rows already consumed at relay boundaries, for RPC tail subtraction. */
+  consumedIntermediateUsage?: AcpPromptResult["usage"]
+  /** Protocol fallback when SQLite is unavailable. A relay commits the turn to one source. */
+  streamedUsage?: StreamedUsage
+  /** Latest positive `usage_update` observed during this turn. */
+  lastUsageUpdate?: { readonly used: number; readonly size: number | null }
+  /** Separate from the accounting cursor: observing a round must not bill it. */
+  liveGenerationIndex?: number
+  /** Number of native tool calls started in this turn. */
+  nativeToolCallCount: number
+  /** False once any `session/prompt` settles without positive usage. */
+  allPromptsHadUsage: boolean
+  /**
+   * Only after OpenCode applies a checkpoint during this turn. The old ACP
+   * window would retrigger compaction until the deferred native reset runs.
+   */
+  suppressContextOverflowUsage?: boolean
+}
+
+export interface RevertForkBaseline {
+  readonly acpSessionId: string
+  readonly baselineApiHashes?: ApiInstructionHashes
+  readonly baselineCodeModeCatalog?: CodeModeCatalogFingerprint
+}
+
+export interface NativeForkSource {
+  readonly id: string
+  readonly messageId?: string
+  readonly isHeadFork?: boolean
+  readonly baselineApiHashes?: ApiInstructionHashes
+  readonly baselineCodeModeCatalog?: CodeModeCatalogFingerprint
+  readonly deliveredApiHashes?: ApiInstructionHashes
+  readonly deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
+  readonly isCurrent: () => boolean
+}
+
+export interface AcpSessionOwner {
+  readonly proc: AcpProcess
+  readonly acpSessionId: string
+  readonly generation: number
+}
+
+export interface BridgeSession {
+  runInLocation?: typeof Effect.runPromise
+  readonly sessionID: string
+  cwd: string
+  mode: AcpMode
+  codeModeEnabled: boolean
+  acpSessionId?: string
+  proc?: AcpProcess
+  lastModelId?: string
+  lastOpenCodeModelId?: string
+  lastError: string | null
+  lastTitleSent?: string
+  contextSnapshot?: SessionContextSnapshot
+  activeTurn?: ActiveTurn
+  /** Only installed while a foreground request is preparing its first ACP prompt. */
+  startupSteers?: Set<string>
+  startLock?: Promise<void>
+  /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
+  startGeneration: number
+  completedAcpTurn?: AcpSessionOwner & { readonly checkpoint: string }
+  forkPending?: boolean
+  /**
+   * Armed by `handleSessionRevert` so the next foreground turn tries a native
+   * `session/fork` at the last surviving ACP assistant turn's `forkPoint`
+   * before falling back to plain-text handoff.
+   */
+  pendingRevertFork?: boolean
+  /**
+   * Pre-revert `S0` baseline snapshotted by `handleSessionRevert` so a
+   * subsequent native revert `session/fork` retains the source trajectory's
+   * true `systemPrompt.append` baseline instead of mistaking live state for `S0`.
+   */
+  revertForkBaseline?: RevertForkBaseline
+  forkOrigin?: NonNullable<Session.Info["fork"]>
+  forkResolved?: boolean
+  forkNeedsStorageProof?: boolean
+  lostAcpSessionId?: string
+  lostStorageCleanup?: Promise<void>
+  /** An empty replacement must not be resumed as if its handoff already arrived. */
+  deferHandoffStorage?: boolean
+  promptStorageWrite?: Promise<void>
+  /**
+   * Settles when the latest resetSession cleanup (including runStorageRemove)
+   * finishes. Joiners and stale-start retries await it before reading storage
+   * or spawning, so a replacement session never resumes a half-torn-down id.
+   */
+  resetLock?: Promise<void>
+  /**
+   * Set when a fresh `agy acp` session is installed while the OpenCode thread
+   * already has prior turns (e.g. resume failed during a background warm).
+   * Consumed by the next real turn, which restores context via text handoff.
+   */
+  pendingFreshHandoff?: boolean
+  /**
+   * Set when `agy acp` reports a Cortex trajectory desync error (`agent executor error:
+   * expected (pending) tool step at index N`). Consumed at the start of the next turn
+   * to run `softResetForHandoff` and re-establish a fresh `acpSessionId` via text handoff.
+   */
+  pendingDesyncReset?: boolean
+  /** Warming can create a session before its first prompt is dispatched. */
+  pendingPreambleSessionId?: string
+  /**
+   * Settles when the latest `proc.prompt()` so a follow-up turn can wait for a
+   * cancelled prompt to settle server-side before sending a new prompt on
+   * the same live proc. Never rejects; cleared on settle.
+   */
+  settlingPrompt?: Promise<void>
+  /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
+  foregroundCount?: number
+  /**
+   * Signature of the MCP tool set actually served to `acpSessionId` at
+   * session/new time (`agy acp` fetches `tools/list` once and caches it).
+   * Compared against the live snapshot in `ensureAcpSession` so a warmed
+   * empty-list session (or a mid-session tool change) forces a fresh ACP
+   * session instead of reusing a stale 0-tool id.
+   */
+  acpToolsSignature?: string
+  /** Cached `supportsSystemPromptAppend()` capability of the active/starting `agy` proc. */
+  systemPromptAppendSupported?: boolean
+  /**
+   * Immutable `S0` Code Mode catalog fingerprint delivered via `systemPrompt.append`
+   * when `acpSessionId` was created (`agy` persists it in `trajectory_metadata_blob`
+   * across `/compact` and `session/resume`).
+   */
+  baselineCodeModeCatalog?: CodeModeCatalogFingerprint
+  /**
+   * Effective Code Mode catalog fingerprint last delivered to `acpSessionId`
+   * (`S0` overlaid with any post-checkpoint in-band prompt deltas).
+   */
+  deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
+  /**
+   * Direct MCP server names attached at the last `session/new` /
+   * `session/resume` for this session. Used to compute the live catalog without
+   * excluding servers that are only desired for a future launch.
+   */
+  acpAttachedServerNames?: string[]
+  /** Signature for which the live-session drift diagnostic was already logged. */
+  softToolDriftSignature?: string
+  /**
+   * Immutable `S0` per-key SHA-256 hashes of `api/*` entries delivered via
+   * `systemPrompt.append` when `acpSessionId` was created. `undefined` only for
+   * legacy sessions without a recorded `S0` baseline.
+   */
+  baselineApiHashes?: ApiInstructionHashes
+  /** Latest per-key SHA-256 hashes of `api/*` entries visible in the active epoch (`D_cur`). */
+  deliveredApiHashes?: ApiInstructionHashes
+  /** True when `deliveredApiHashes` was populated from live `session.instructions.entry.list`. */
+  deliveredApiFromLiveList?: boolean
+  /** Monotonic version bumped whenever `api/*` entries may have drifted and should be re-read. */
+  apiInstructionsVersion: number
+  /** Highest `apiInstructionsVersion` whose state has been applied to `acpSessionId`. */
+  deliveredApiInstructionsVersion: number
+  /**
+   * True ONLY when a legacy session (without a recorded `S0` baseline) goes
+   * through compaction and needs a one-time conservative refresh on the next prompt.
+   */
+  pendingLegacyContextRebaseline?: boolean
+  /**
+   * True after compaction on a session with a recorded `S0` `api/*` baseline so
+   * the next prompt includes a concise reminder for unchanged `<context>` keys
+   * without duplicating their full system-prompt bodies.
+   */
+  pendingPostCompactionApiReminder?: boolean
+  /**
+   * Set when a legacy session without a persisted context-sync record is
+   * resumed before any `context` hook has delivered a catalog snapshot, so the
+   * first prompt adopts the live catalog instead of re-emitting a duplicate copy.
+   */
+  adoptUnrecordedCatalogBaseline?: boolean
+  /**
+   * Set when a legacy session without a persisted context-sync record is
+   * resumed before `entry.list` or a `context` hook has delivered `api/*`
+   * entries, so the first prompt adopts them without emitting a duplicate copy.
+   */
+  adoptUnrecordedApiBaseline?: boolean
+  /**
+   * Highest `steps.idx` of `step_type = 23` (CHECKPOINT) already accounted for
+   * on `acpSessionId`, so `agy`'s internal auto-compactions are also detected.
+   */
+  lastCheckpointStepIdx?: number
+  /** Serializes durable context-sync writes for this session. */
+  contextSyncWrite?: Promise<void>
+  /** True once the current `acpSessionId` has dispatched at least one real `proc.prompt` (or was resumed). */
+  acpSessionHasDispatchedPrompt?: boolean
+  /** Latest live context-window occupancy observed for this session (shown in ComposerPill / popover). */
+  contextUsage?: AcpContextUsage
+  /**
+   * Whether the active `agy acp` session advertised `/compact` via
+   * `available_commands_update`. `undefined` until received (falls back to
+   * `agentInfo.version >= 1.3.5` check).
+   */
+  nativeCompactSupported?: boolean
+  /**
+   * Whether the active `agy acp` session advertised `/usage` via
+   * `available_commands_update`. `undefined` until received (falls back to
+   * `agentInfo.version >= 1.5.31` check).
+   */
+  nativeUsageSupported?: boolean
+  /** In-flight native `/usage` barrier awaited by foreground turns, compaction, and resets. */
+  nativeUsagePromise?: Promise<void>
+  /** Active text capture buffer while a native `/usage` command is executing on an idle session. */
+  nativeUsageCapture?: string[]
+  /** True while a native `/compact` prompt is actively executing on this session. */
+  compactingNative?: boolean
+  /**
+   * Deferred native `/compact` requested while `activeTurn` was running (e.g.
+   * OpenCode auto-compaction between MCP relay steps). Flushed on turn stop or
+   * right before the next foreground prompt.
+   */
+  pendingNativeCompact?: boolean
+  /**
+   * Deferred session rotation fallback when compaction fired on an older `agy`
+   * (< 1.3.5) that does not support `/compact`. Consumed on the next turn via
+   * `softResetForHandoff` so the underlying context actually resets.
+   */
+  pendingCompactHandoff?: boolean
+  /** In-flight native `/compact` barrier awaited by foreground turns and resets. */
+  compactingPromise?: Promise<void>
+  /**
+   * False immediately after a successful compaction until a real prompt is
+   * dispatched, preventing redundant back-to-back `/compact` RPCs.
+   */
+  hasPromptSinceLastCompact?: boolean
+  /**
+   * Fingerprint of the summary returned by the latest `compactSession()`
+   * call that has not yet appeared in an incoming OpenCode prompt. When
+   * OpenCode caches a background pre-compaction, runs intervening prompts
+   * (setting `hasPromptSinceLastCompact = true`), and only later adopts that
+   * cached summary without calling the `compaction` hook again, matching this
+   * fingerprint tells us `agy` needs a fresh `/compact` before the prompt runs.
+   */
+  unobservedCompactionSummaryFp?: string
+  /**
+   * True when `unobservedCompactionSummaryFp` came from a mid-turn deferred
+   * `compactSession()` call (no native `/compact` ran yet), false when idle
+   * `compactSession()` already ran native `/compact` or rotated the session.
+   */
+  unobservedCompactionDeferred?: boolean
+  /** Timestamp of the last failed native `/compact` attempt (for backoff). */
+  lastNativeCompactFailedAt?: number
+}
+
+export interface PersistedContextSyncState {
+  readonly version: 2
+  readonly acpSessionId: string
+  readonly baselineApiHashes?: ApiInstructionHashes
+  readonly baselineCodeModeCatalog?: CodeModeCatalogFingerprint
+  readonly deliveredApiHashes?: ApiInstructionHashes
+  readonly deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
+  readonly pendingLegacyContextRebaseline?: boolean
+  readonly pendingPostCompactionApiReminder?: boolean
+  readonly lastCheckpointStepIdx?: number
+}
+
+export interface WarmSpare {
+  proc: AcpProcess
+  cwd: string
+  dangerouslySkipPermissions: boolean
+  sandbox: boolean
+  processPerSession: boolean
+  extraDirsKey: string
+  holder: { owner?: BridgeSession }
+}
+
+export const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
+export const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
+export const FORK_STORAGE_KEY_PREFIX = "antigravity-acp:fork-ready:"
+export const CONTEXT_SYNC_STORAGE_KEY_PREFIX = "antigravity-acp:context-sync:"
+export const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
+export const PASSTHROUGH_MCP_STORAGE_KEY_V1 = "antigravity-acp:passthrough-mcp:v1"
+export const PASSTHROUGH_MCP_STORAGE_KEY = "antigravity-acp:passthrough-mcp:v2"
+export const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
+export const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
+
+/**
+ * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
+ * not accumulate unbounded `agy acp` children; the LRU victim is torn down via
+ * resetSession (never a session with an active turn or an in-flight start).
+ */
+export const MAX_IDLE_WARMED_SESSIONS = 2
+
+export type QuotaBucket = "claude-gpt" | "gemini" | "other"
+
+export type CooldownBucket = QuotaBucket | "global"
+
+export const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"]
+
+/**
+ * Upper bound for waiting on a previously cancelled ACP prompt to settle
+ * server-side before a follow-up turn sends a new prompt on the same live
+ * proc. If it hangs, the proc is torn down so the replacement starts clean.
+ */
+export const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/**
+ * Bounded grace window in `executeSteerCancel` after sending `session/cancel`
+ * (a fire-and-forget notification) so `agy` can finish settling the cancelled
+ * `session/prompt` and flush its `gen_metadata` row to SQLite before we report
+ * turn usage. The next steered turn would await `s.settlingPrompt` anyway, so
+ * waiting here adds zero end-to-end latency while preventing 0-token reports.
+ */
+export const STEER_CANCEL_SETTLE_TIMEOUT_MS = 500
+
+/**
+ * When a native background tool (e.g. a long-running `run_command` or subagent)
+ * keeps `session/prompt` open while the model pauses after streaming an interim
+ * status message, close the open `text` block after this idle interval so
+ * OpenCode persists the full text and stops showing "writing reply".
+ */
+export const BACKGROUND_TEXT_IDLE_FLUSH_MS = 4000
+
+/**
+ * Bounded fallback when waiting for `agy acp` to emit a terminal
+ * `tool_call_update` after a relayed MCP / `ask_question` result is resolved
+ * (empirically ~2ms on live `agy acp`).
+ */
+export const RELAYED_TOOL_DRAIN_TIMEOUT_MS = 500
+
+/**
+ * How long a plugin reload waits for active turns (including in-flight tool
+ * calls) to finish naturally before force-cancelling them.
+ */
+export const PLUGIN_RELOAD_GRACE_MS_DEFAULT = 30_000
+
+export function resolvePluginReloadGraceMs(): number {
+  const raw = process.env.ANTIGRAVITY_ACP_RELOAD_GRACE_MS
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed
+  }
+  return PLUGIN_RELOAD_GRACE_MS_DEFAULT
+}
+
+export function isTerminalToolStatus(status: string): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "error" ||
+    status === "cancelled"
+  )
+}
+
+export function hasBlockingNativeTools(turn: ActiveTurn): boolean {
+  for (const [id, name] of turn.activeNativeTools) {
+    if (!PASSIVE_WAIT_NATIVE_TOOLS.has(name) && !turn.backgroundCommands?.has(id)) return true
+  }
+  return false
+}
+
+export function isTurnClosing(turn: ActiveTurn): boolean {
+  return !!(turn.finished || turn.aborted || turn.steered || turn.handingOffSteer || turn.abortedOnApiError)
+}
+
+export async function awaitWithTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+  unref = false,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = await Promise.race([
+    promise.then(
+      () => false,
+      () => false,
+    ),
+    new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), timeoutMs)
+      if (unref) timer.unref?.()
+    }),
+  ])
+  if (timer) clearTimeout(timer)
+  return timedOut
+}
+
+export const ACP_STREAM_META = { providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } } as const
+
+export function closeStreamTextBlock(
+  state: StreamBlockState,
+  emit: (part: LanguageModelV3StreamPart) => void,
+  meta?: typeof ACP_STREAM_META,
+): void {
+  state.textStreamState = undefined
+  if (state.openTextId) {
+    const id = state.openTextId
+    state.openTextId = undefined
+    emit({ type: "text-end", id, ...meta })
+  }
+}
+
+export function closeStreamReasoningBlock(
+  state: StreamBlockState,
+  emit: (part: LanguageModelV3StreamPart) => void,
+  meta?: typeof ACP_STREAM_META,
+): void {
+  if (state.openReasoningId) {
+    const id = state.openReasoningId
+    state.openReasoningId = undefined
+    emit({ type: "reasoning-end", id, ...meta })
+  }
+}
+
+export function emitStreamReasoningDelta(
+  state: StreamBlockState,
+  emit: (part: LanguageModelV3StreamPart) => void,
+  text: string,
+  meta?: typeof ACP_STREAM_META,
+): void {
+  closeStreamTextBlock(state, emit, meta)
+  if (!state.openReasoningId) {
+    state.openReasoningId = `r_${++state.partSeq}`
+    emit({ type: "reasoning-start", id: state.openReasoningId, ...meta })
+  }
+  emit({ type: "reasoning-delta", id: state.openReasoningId, delta: text })
+}
+
+export function emitStreamTextDelta(
+  state: StreamBlockState,
+  emit: (part: LanguageModelV3StreamPart) => void,
+  text: string,
+  meta?: typeof ACP_STREAM_META,
+): void {
+  closeStreamReasoningBlock(state, emit, meta)
+  if (!state.openTextId) {
+    state.openTextId = `t_${++state.partSeq}`
+    state.textStreamState = createStreamTextState()
+    emit({ type: "text-start", id: state.openTextId, ...meta })
+  }
+  state.textStreamState ??= createStreamTextState()
+  advanceStreamTextState(state.textStreamState, text)
+  emit({ type: "text-delta", id: state.openTextId, delta: text })
+}
+
+export function acpFinishReason(raw = "end_turn"): LanguageModelV3FinishReason {
+  return { unified: raw === "max_tokens" ? "length" : raw === "refusal" ? "content-filter" : "stop", raw }
+}
+
+export function isEffectiveForkMessage(message: SessionMessage.Info): boolean {
+  return message.metadata?.source !== ACP_NOTICE_METADATA_SOURCE &&
+    !(message.type === "idle" && message.outcome === "succeeded")
+}
+
+// OpenCode regenerates IDs on copy and inserts its own fork notice just
+// before the first new user message. Keep it in the prompt, but do not
+// mistake it for a change to the inherited history.
+export function isForkNotice(message: SessionMessage.Info, childID: string): boolean {
+  return message.type === "synthetic" && message.id === `msg_fork_notice_${childID}`
+}
+
+/**
+ * Reads the `forkCheckpoint` stored by OpenCode on an assistant message.
+ * Real OpenCode unwraps `providerMetadata[providerID]` into `message.native`
+ * directly (`{ acp: true, forkCheckpoint }`); keep the provider-scoped shape
+ * as a fallback for callers/hosts that preserve nesting.
+ */
+export function readForkCheckpoint(message: SessionMessage.Info | undefined) {
+  if (message?.type !== "assistant" || message.model.providerID !== ACP_PROVIDER_ID || message.error) return
+  const native = message.native
+  const data = native?.forkCheckpoint ? native : native?.[ACP_PROVIDER_ID]
+  if (!data || typeof data !== "object" || !("forkCheckpoint" in data) ||
+    typeof data.forkCheckpoint !== "string" || !data.forkCheckpoint) return
+  const point = "forkPoint" in data ? data.forkPoint : undefined
+  return {
+    checkpoint: data.forkCheckpoint,
+    point: point && typeof point === "object" && "sessionId" in point && "messageId" in point &&
+      typeof point.sessionId === "string" && typeof point.messageId === "string" && point.messageId.trim()
+      ? { sessionId: point.sessionId, messageId: point.messageId } : undefined,
+  }
+}
+
+/**
+ * Maps a model ID to its upstream quota pool. Claude & GPT models share one
+ * pool, Gemini & Orchestrator models share another, everything else is "other".
+ */
+export function quotaBucketForModel(modelID: string): QuotaBucket {
+  const id = (modelID ?? "").toLowerCase()
+  if (id.includes("claude") || id.includes("gpt")) return "claude-gpt"
+  if (id.includes("gemini") || id.includes("orchestrator")) return "gemini"
+  return "other"
+}
+
+/**
+ * Fatal/auth-level errors trip the "global" cooldown (all models blocked).
+ * Everything else reaching the breaker is pool quota exhaustion.
+ */
+export function isGlobalBreakerError(message: string): boolean {
+  return /\(code 403\)|PERMISSION_DENIED/i.test(message)
+}
+
+export function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
+  if (!Array.isArray(raw) || raw.length === 0) return false
+  return raw.every((item) => {
+    if (!item || typeof item !== "object") return false
+    const rec = item as Record<string, unknown>
+    return (
+      typeof rec.id === "string" &&
+      typeof rec.name === "string" &&
+      typeof rec.defaultAcpModelId === "string" &&
+      Array.isArray(rec.variants)
+    )
+  })
+}
+
+export function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDiscoveredModel[] {
+  return models.map((m) => ({
+    ...m,
+    family: m.family || m.id,
+  }))
+}
+
+export function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
+  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
+}
+
+export function extractToolContentText(update: AcpSessionUpdate, displayName: string): unknown {
+  if (displayName === "edit" && update.status === "completed") {
+    const patches = acpEditDiffs(update.content).map(({ patch }) => patch)
+    if (patches.length > 0 && patches.every(Boolean)) {
+      const output = update.rawOutput
+      const hasOutput = output != null && (typeof output !== "object" || Object.keys(output).length > 0)
+      const result = patches.join("\n")
+      return hasOutput ? `${result}\n${typeof output === "string" ? output : JSON.stringify(output)}` : result
+    }
+  }
+  if (update.rawOutput !== undefined) return update.rawOutput
+  if (Array.isArray(update.content)) {
+    const texts: string[] = []
+    for (const block of update.content as ReadonlyArray<Record<string, unknown>>) {
+      if (block?.type === "text" && typeof block.text === "string") {
+        texts.push(block.text)
+      } else if (
+        block?.content &&
+        typeof block.content === "object" &&
+        (block.content as Record<string, unknown>).type === "text" &&
+        typeof (block.content as Record<string, unknown>).text === "string"
+      ) {
+        texts.push((block.content as { readonly text: string }).text)
+      } else {
+        texts.push(JSON.stringify(block))
+      }
+    }
+    if (texts.length > 0) return texts.join("\n")
+  }
+  return { status: update.status ?? "completed", title: update.title }
+}
+
+type ProcCapabilityProbe = AcpProcess & {
+  readonly supportsSystemPromptAppend?: () => boolean
+  readonly supportsAudioPrompt?: () => boolean
+  readonly supportsMultimodalResourcePrompt?: () => boolean
+  readonly agentCapabilities?: Record<string, unknown>
+  readonly agentVersion?: string
+}
+
+export function procSupportsSystemPromptAppend(proc: AcpProcess | undefined): boolean {
+  if (!proc) return false
+  const probe = proc as ProcCapabilityProbe
+  if (typeof probe.supportsSystemPromptAppend === "function") {
+    return Boolean(probe.supportsSystemPromptAppend())
+  }
+  return supportsAcpSystemPromptAppend(probe.agentCapabilities)
+}
+
+export function procNeedsProcessPerSessionFallback(proc: AcpProcess | undefined): boolean {
+  if (!proc) return false
+  const probe = proc as ProcCapabilityProbe
+  return needsAcpProcessPerSessionFallback(probe.agentCapabilities, probe.agentVersion)
+}
+
+export function procPromptMediaCapabilities(proc: AcpProcess | undefined): AcpPromptMediaCapabilities {
+  if (!proc) return {}
+  const probe = proc as ProcCapabilityProbe
+  const audio =
+    typeof probe.supportsAudioPrompt === "function"
+      ? Boolean(probe.supportsAudioPrompt())
+      : supportsAcpAudioPrompt(probe.agentCapabilities)
+  const multimodalResource =
+    typeof probe.supportsMultimodalResourcePrompt === "function"
+      ? Boolean(probe.supportsMultimodalResourcePrompt())
+      : supportsAcpMultimodalResourcePrompt(probe.agentCapabilities, probe.agentVersion)
+  return {
+    audio,
+    video: multimodalResource,
+    pdf: multimodalResource,
+  }
+}

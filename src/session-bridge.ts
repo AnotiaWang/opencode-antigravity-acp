@@ -19,22 +19,15 @@ import {
   FALLBACK_MODELS,
   MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION,
   MIN_AGY_FORK_POINT_VERSION,
-  MIN_AGY_NATIVE_COMPACT_VERSION,
-  MIN_AGY_NATIVE_USAGE_VERSION,
   buildModelCatalog,
   discoverAcpModels,
   extractAcpAutoReview,
   extractAcpPlanTier,
-  extractAcpTurnUsage,
   formatAcpAutoReviewNote,
   isAcpSessionNotFound,
   isAgyVersionAtLeast,
-  needsAcpProcessPerSessionFallback,
   resolveAcpModelTarget,
   selectAcpAllowOption,
-  supportsAcpAudioPrompt,
-  supportsAcpMultimodalResourcePrompt,
-  supportsAcpSystemPromptAppend,
   type AcpContentBlock,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
@@ -47,13 +40,8 @@ import {
   type AcpSessionUpdate,
 } from "./acp-client.js"
 import { AcpSessionLeaseManager } from "./acp-session-lease.js"
-import {
-  discoverAgyMcpServers,
-  findDuplicateAgyMcp,
-  type AgyMcpDuplicateMatch,
-  type AgyMcpServerDescriptor,
-  type DiscoveredAgyMcpServers,
-} from "./agy-mcp-discovery.js"
+import { acpEditDiffs } from "./acp-edit-diff.js"
+import type { AgyMcpServerDescriptor } from "./agy-mcp-discovery.js"
 import {
   AgySubagentProgressWatcher,
   formatSubagentProgressLine,
@@ -70,65 +58,177 @@ import {
   type AgyUsageDeltaWithCursor,
   type DecodedGenMetadataUsage,
 } from "./agy-usage-db.js"
-import { acpEditDiffs } from "./acp-edit-diff.js"
+import {
+  clearNativeCompactState,
+  compactSession as runCompactSession,
+  deferNativeCompact,
+  extractAvailableCommandNames,
+  flushDeferredNativeCompact,
+  handleCompactionEnded as runHandleCompactionEnded,
+  queryNativeUsage as runQueryNativeUsage,
+  recordProcAvailableCompact,
+  runNativeCompact,
+  waitForCompactingBarrier,
+  type BridgeCompactionHost,
+} from "./bridge-compaction.js"
+import {
+  applyInstalledContextSyncState,
+  captureContextSyncSnapshot,
+  clearContextSyncState,
+  fetchLiveApiInstructions,
+  hasLiveApiInstructionsEndpoint,
+  installFreshContextBaseline,
+  isApiInstructionsDirty,
+  needsWarmZeroTurnApiRefresh,
+  persistContextSyncState,
+  readPersistedContextSyncState,
+  resolveCurrentApiInstructions,
+  revertDeliveredContextToBaseline,
+  safeReadCheckpointStepBaseline,
+  snapshotRevertForkBaseline,
+  syncCheckpointAdvancement,
+  systemPromptAppendForSession,
+  type BridgeContextSyncHost,
+} from "./bridge-context-sync.js"
+import {
+  createCooldownStream,
+  createDisposedStream,
+  createImmediateTextStream,
+  runIsolatedGenerateStream,
+  type BridgeIsolatedGenerateHost,
+} from "./bridge-isolated-generate.js"
+import {
+  acpToolsSignatureForSession,
+  applyContextSnapshotUpdate,
+  buildMcpServersForSession,
+  canSoftAcceptAcpToolDrift,
+  enrichMcpToolDescription,
+  ensureFreshDescriptors,
+  hasActiveHttpPassthrough,
+  isOcRelayToolCall,
+  liveCodeModeCatalogForSession,
+  loadPersistedPassthroughMcps as runLoadPersistedPassthroughMcps,
+  persistPassthroughMcps,
+  resolveEffectivePassthroughMcps,
+  shouldMountOcRelay,
+  syncHttpProxyTargets,
+  type BridgeMcpPassthroughHost,
+} from "./bridge-mcp-passthrough.js"
+import {
+  ACP_STREAM_META,
+  API_ERROR_TOOL_FALLBACK,
+  BACKGROUND_TEXT_IDLE_FLUSH_MS,
+  CODE_MODE_SUBAGENT_GUIDANCE,
+  COOLDOWN_BUCKETS,
+  COOLDOWN_STORAGE_KEY,
+  CONTEXT_SYNC_STORAGE_KEY_PREFIX,
+  FORK_STORAGE_KEY_PREFIX,
+  MAX_IDLE_WARMED_SESSIONS,
+  MODEL_CATALOG_STORAGE_KEY,
+  MODEL_CATALOG_TTL_MS,
+  NATIVE_COMPACT_RETRY_COOLDOWN_MS,
+  OPENCODE_QUESTION_TOOL,
+  PASSIVE_WAIT_NATIVE_TOOLS,
+  PLUGIN_RELOAD_TOOL_FALLBACK,
+  PREAMBLE_STORAGE_KEY_PREFIX,
+  RELAYED_TOOL_DRAIN_TIMEOUT_MS,
+  SETTLING_PROMPT_TIMEOUT_MS,
+  STEER_CANCEL_SETTLE_TIMEOUT_MS,
+  STORAGE_KEY_PREFIX,
+  PluginDisposedError,
+  StaleAcpStartError,
+  awaitWithTimeout,
+  catalogSignature,
+  closeStreamReasoningBlock,
+  closeStreamTextBlock,
+  emitStreamReasoningDelta,
+  emitStreamTextDelta,
+  extractToolContentText,
+  hasBlockingNativeTools,
+  isEffectiveForkMessage,
+  isForkNotice,
+  isGlobalBreakerError,
+  isTerminalToolStatus,
+  isTurnClosing,
+  isValidCatalog,
+  normalizeCatalog,
+  procNeedsProcessPerSessionFallback,
+  procPromptMediaCapabilities,
+  procSupportsSystemPromptAppend,
+  quotaBucketForModel,
+  readForkCheckpoint,
+  resolvePluginReloadGraceMs,
+  type AcpSessionOwner,
+  type ActiveTurn,
+  type BridgeSession,
+  type CompactSessionOptions,
+  type CompactSessionResult,
+  type CooldownBucket,
+  type NativeForkSource,
+  type PendingMcpCall,
+  type QuotaBucket,
+  type RevertForkBaseline,
+  type SessionBridgeOptions,
+  type SessionContextSnapshot,
+  type SessionPublicState,
+  type WarmSpare,
+} from "./bridge-types.js"
+import {
+  buildUsage,
+  consumeIntermediateStepUsage,
+  finalizeTurnStop,
+  finishStreamedPrompt,
+  handleUsageUpdate,
+  hasPromptUsageMetrics,
+  mergePromptUsage,
+  observeToolStep,
+  recordStreamedUsage,
+  resolveTurnUsage,
+  type BridgeUsageHost,
+  type FinalizeTurnStopHost,
+} from "./bridge-usage.js"
 import {
   buildCodeModeCatalogDeltaFromFingerprint,
   codeModeCatalogFingerprintsEqual,
-  filterCodeModeCatalog,
   fingerprintCodeModeCatalog,
-  summarizeCodeModeNamespaces,
-  type CodeModeCatalogFingerprint,
 } from "./codemode-catalog.js"
 import {
-  apiInstructionHashesEqual,
-  apiInstructionsSignature,
-  buildApiInstructionsBaseline,
-  buildApiInstructionsDeltaFromHashes,
-  buildPostCompactionApiReminder,
-  hashApiInstructionEntries,
-  normalizeApiInstructionEntries,
-  renderApiInstructionsAppend,
-  type ApiInstructionHashes,
-} from "./host-instructions.js"
-import {
-  DEFAULT_CONTEXT_LIMIT,
   normalizeExtraDirs,
   parseAcpMode,
-  parseMcpPassthroughMode,
-  resolveModelLimits,
   resolvePluginConfig,
-  toAcpMcpServer,
   type OpenCodeMcpServerConfig,
   type ResolvedPluginConfig,
 } from "./config.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
-  ACP_NOTICE_METADATA_SOURCE,
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   TRAJECTORY_DESYNC_ERROR_PATTERN,
-  advanceStreamTextState,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
-  createStreamTextState,
   extractCompactionCheckpointFingerprints,
   extractToolResultsFromPrompt,
   extractTrajectoryDesyncChunk,
   extractUpstreamApiErrorChunk,
-  hasTrailingUserMessageAfterToolResults,
   hasNonAcpAssistantHistory,
+  hasTrailingUserMessageAfterToolResults,
   hasUnseenNonAcpAssistantHistory,
-  hashCompactionSummary,
   isCompactionCheckpointOnlyPrompt,
   isLocalStatusMessage,
   isSyntheticRestartAfterError,
   isTransientNotFound404Chunk,
   separateAdjacentTextBlocks,
-  type AcpPromptMediaCapabilities,
-  type StreamTextState,
 } from "./history-sanitizer.js"
-import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
+import {
+  apiInstructionHashesEqual,
+  buildApiInstructionsBaseline,
+  buildApiInstructionsDeltaFromHashes,
+  buildPostCompactionApiReminder,
+  hashApiInstructionEntries,
+} from "./host-instructions.js"
+import { McpRelayServer, type McpCallToolResult } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
+import { formatNativeUsageMarkdown, formatNativeUsageSummary } from "./native-usage-format.js"
 import { readAcpPreamble } from "./preamble.js"
 import {
   elicitationToQuestions,
@@ -136,726 +236,23 @@ import {
   parseQuestionToolAnswers,
   type OpenCodeQuestion,
 } from "./question-bridge.js"
-import type { AcpContextUsage, AcpMcpPassthroughMode, AcpMcpServerSummary, AcpMode } from "./rpc.js"
+import type { AcpMcpPassthroughMode, AcpMcpServerSummary, AcpMode } from "./rpc.js"
 
-/** OpenCode's built-in tool that asks the user questions. */
-const OPENCODE_QUESTION_TOOL = "question"
-
-/** Core OpenCode / Code Mode tools that MCP prefix deduplication must never hide. */
-const PROTECTED_RELAY_TOOLS = new Set(["execute", "search", "subagent", OPENCODE_QUESTION_TOOL])
-
-const PLUGIN_RELOAD_TOOL_FALLBACK = {
-  status: "cancelled",
-  message: "Tool call interrupted by plugin reload.",
-} as const
-
-const API_ERROR_TOOL_FALLBACK = {
-  status: "cancelled",
-  message: "Tool call interrupted: turn halted on upstream API/quota error.",
-} as const
-
-/** Timeout for an `agy acp` native `/compact` prompt before cancelling and falling back. */
-const NATIVE_COMPACT_TIMEOUT_MS = 90_000
-/** Backoff after a failed native `/compact` attempt so repeated turns don't hammer a broken endpoint. */
-const NATIVE_COMPACT_RETRY_COOLDOWN_MS = 60_000
-
-export interface CompactSessionOptions {
-  readonly modelID?: string
-  readonly variant?: string
-  readonly fallbackSummary: string
-  /**
-   * Summary already supplied by another compaction hook. The hook preserves it
-   * as the committed summary, so deferred native compaction must fingerprint it
-   * instead of the locally generated fallback.
-   */
-  readonly adoptedSummary?: string
-  /**
-   * True when the compaction input messages contain unseen non-ACP assistant
-   * turns since the last ACP turn, meaning any existing `acpSessionId` has
-   * diverged and must rotate via handoff instead of running native `/compact`.
-   */
-  readonly hasUnseenNonAcpHistory?: boolean
+export {
+  CODE_MODE_SUBAGENT_GUIDANCE,
+  buildUsage,
+  enrichMcpToolDescription,
+  formatNativeUsageMarkdown,
+  formatNativeUsageSummary,
+  quotaBucketForModel,
 }
-
-export interface CompactSessionResult {
-  readonly summary: string
-  readonly compactedNative: boolean
-  readonly deferred?: boolean
-}
-
-class PluginDisposedError extends Error {
-  constructor() {
-    super("Antigravity ACP plugin instance was disposed")
-    this.name = "PluginDisposedError"
-  }
-}
-
-/**
- * Thrown when an in-flight `ensureAcpSession` start is invalidated by a
- * concurrent `setCodeMode()` / `resetSession()` (mode flip or generation bump).
- * The stale proc is disposed without being installed; the caller retries once
- * with the current mode.
- */
-class StaleAcpStartError extends Error {
-  constructor() {
-    super("ACP session start superseded by a mode change; retrying")
-    this.name = "StaleAcpStartError"
-  }
-}
-
-const NATIVE_SHADOWED_TOOLS = new Set([
-  "read",
-  "write",
-  "edit",
-  "multiedit",
-  "apply_patch",
-  "bash",
-  "shell",
-  "grep",
-  "glob",
-  "ls",
-  "list",
-  "webfetch",
-  "web_fetch",
-  "websearch",
-  "web_search",
-  "todowrite",
-  "todo_write",
-  "todoread",
-  "todo_read",
-  "codesearch",
-  "code_search",
-  // agy's own ask_question is bridged to this tool, so don't offer it twice.
-  OPENCODE_QUESTION_TOOL,
-])
-
-const CODE_MODE_ONLY_TOOLS = new Set(["execute", "search", "subagent"])
-
-/**
- * Passive background wait native tools (`schedule` -> `acp_schedule`,
- * `swarm_wait` -> `acp_swarm_wait`) stay `in_progress` across the entire sleep
- * or wait window. Within a single OpenCode step they remain in
- * `turn.activeNativeTools` so `finishUnconfirmedNativeTools` still emits a
- * terminal `cancelled` tool-result on steer/turn cancellation, while never
- * blocking steer deferral or relayed `mcp_oc_*` tool call flushing. If a
- * relayed flush closes the current OpenCode step while they are still open,
- * `settleOpenNativeToolsBeforeStepClose` closes them in that step and ignores
- * their late terminal `tool_call_update` in subsequent steps so OpenCode never
- * throws `Tool result before call`.
- */
-const PASSIVE_WAIT_NATIVE_TOOLS = new Set(["acp_schedule", "acp_swarm_wait"])
-
-export interface SessionContextSnapshot {
-  readonly systemText: string
-  readonly agent: string
-  readonly toolSignature: string
-  readonly dedupFilterSignature: string
-  readonly rawCodeModeCatalog?: string
-  readonly effectiveCodeModeCatalog?: string
-  readonly codeModeFallbackSummary?: string
-  readonly initialApiInstructions?: ReadonlyMap<string, string>
-  readonly apiInstructionsSignature: string
-  readonly tools: Record<string, { readonly description: string; readonly input: any }>
-  readonly mcpSafeToOriginal: Map<string, string>
-  readonly mcpDescriptors: McpToolDescriptor[]
-}
-
-export interface SessionPublicState {
-  readonly sessionID: string
-  readonly mode: AcpMode
-  readonly codeModeEnabled: boolean
-  readonly starting: boolean
-  readonly acpSessionId: string | null
-  readonly connected: boolean
-  readonly busy: boolean
-  readonly modelCount: number
-  readonly relayedToolCount: number
-  readonly lastError: string | null
-  readonly cooldownUntil: number | null
-  readonly sandboxEnabled: boolean
-  readonly extraDirs: readonly string[]
-  readonly mcpPassthroughMode: AcpMcpPassthroughMode
-  readonly agyMcpCount: number
-  readonly passthroughMcpServers: readonly string[]
-  readonly availableMcpServers: readonly AcpMcpServerSummary[]
-  readonly planTier: string | null
-  readonly contextUsage: AcpContextUsage | null
-}
-
-interface PendingMcpCall {
-  readonly toolCallId: string
-  readonly mcpName: string
-  readonly openCodeToolName: string
-  readonly args: unknown
-  emittedToOpenCode: boolean
-  resolved: boolean
-  readonly resolve: (res: McpCallToolResult) => void
-  /** Terminal host result, retained only until this particular relay resolves. */
-  hostResult?: McpCallToolResult
-  abortCleanup?: () => void
-  readonly userQuestion?: boolean
-  /** agy's own pending ask_question call, closed when the question is shown. */
-  readonly nativeToolCallId?: string
-  /**
-   * Question relayed to OpenCode while agy's own ask_question call could not
-   * be identified: flush even if other native tools are still open, so the
-   * user is actually asked instead of the turn hanging.
-   */
-  readonly bypassNativeTools?: boolean
-}
-
-interface StreamBlockState {
-  openTextId?: string
-  textStreamState?: StreamTextState
-  openReasoningId?: string
-  partSeq: number
-}
-
-interface ActiveTurn extends StreamBlockState {
-  controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
-  controllerCleanup?: () => void
-  readonly bufferedParts: LanguageModelV3StreamPart[]
-  readonly activeNativeTools: Map<string, string>
-  /** Only commands with an agy task ID, never just a WaitMsBeforeAsync option. */
-  backgroundCommands?: Set<string>
-  /** Exact per-call measurements until the matching tool-result closes the card. */
-  toolContexts?: Map<string, JSONObject>
-  nativeSubagentRoles?: Map<string, string>
-  parentTranscriptOffset?: number
-  subagentWatcher?: AgySubagentProgressWatcher
-  subagentProgressAfter?: number
-  /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
-  nativeToolText?: Map<string, string>
-  readonly relayedUpdateIds: Set<string>
-  /** In-flight relayed (`mcp_oc_*` / `ask_question`) ACP tool calls awaiting terminal `tool_call_update`. */
-  readonly activeRelayedTools: Set<string>
-  relayedToolsDrainWaiters?: Array<() => void>
-  /** Cancel hooks for in-flight permission and form prompts. */
-  readonly pendingPermissionCancels: Set<() => void>
-  pendingForms?: Map<string, (answer?: Form.Answer) => void>
-  readonly pendingMcpCalls: Map<string, PendingMcpCall>
-  readonly dispatchedCallIds: Set<string>
-  flushTimer?: ReturnType<typeof setTimeout>
-  idleTextFlushTimer?: ReturnType<typeof setTimeout>
-  promptSettled: boolean
-  promptPromise?: Promise<AcpPromptResult>
-  aborted?: boolean
-  finished?: boolean
-  abortedOnApiError?: boolean
-  /** Set when `agent_message_chunk` reports a transient upstream NOT_FOUND (404) blip. */
-  sawTransientNotFound404?: boolean
-  /** Number of automatic `"Continue."` retries already dispatched on this turn (bounded to 1). */
-  notFoundRetryCount?: number
-  /** Set when `agent_message_chunk` (or prompt error) reports a Cortex trajectory desync. */
-  sawTrajectoryDesyncError?: boolean
-  /** Armed on first steer while tool(s) are in flight; fires steer-cancel once all open tools settle. */
-  pendingSteerCancel?: boolean
-  /** True while Code Mode / ask_question trailing-steer handoff is draining relayed tool results before cancel. */
-  handingOffSteer?: boolean
-  /** True once a steer-cancel has been initiated on this turn. */
-  steered?: boolean
-  steerCancelPromise?: Promise<void>
-  promptResult?: AcpPromptResult
-  promptError?: Error
-  /** ACP session ID bound to this turn for SQLite `gen_metadata` fallback lookup. */
-  acpSessionId?: string
-  acpGeneration?: number
-  /** Last message/thought step in this ACP prompt, never an OpenCode message ID. */
-  forkMessageId?: string
-  sentHandoff?: boolean
-  /** An update or client-side tool/permission request makes this attempt unsafe to replay. */
-  promptActivity?: boolean
-  /** `MAX(idx)` in `agy`'s `gen_metadata` table captured right before this turn's first prompt. */
-  usageDbBaselineMaxIdx?: number
-  /** Advancing `MAX(idx)` cursor updated as intermediate relay `tool-calls` steps emit usage. */
-  usageDbCursorMaxIdx?: number
-  /** Raw sum of rows already consumed at relay boundaries, for RPC tail subtraction. */
-  consumedIntermediateUsage?: AcpPromptResult["usage"]
-  /** Protocol fallback when SQLite is unavailable. A relay commits the turn to one source. */
-  streamedUsage?: StreamedUsage
-  /** Latest positive `usage_update` observed during this turn. */
-  lastUsageUpdate?: { readonly used: number; readonly size: number | null }
-  /** Separate from the accounting cursor: observing a round must not bill it. */
-  liveGenerationIndex?: number
-  /** Number of native tool calls started in this turn. */
-  nativeToolCallCount: number
-  /** False once any `session/prompt` settles without positive usage. */
-  allPromptsHadUsage: boolean
-  /**
-   * Only after OpenCode applies a checkpoint during this turn. The old ACP
-   * window would retrigger compaction until the deferred native reset runs.
-   */
-  suppressContextOverflowUsage?: boolean
-}
-
-interface RevertForkBaseline {
-  readonly acpSessionId: string
-  readonly baselineApiHashes?: ApiInstructionHashes
-  readonly baselineCodeModeCatalog?: CodeModeCatalogFingerprint
-}
-
-interface NativeForkSource {
-  readonly id: string
-  readonly messageId?: string
-  readonly isHeadFork?: boolean
-  readonly baselineApiHashes?: ApiInstructionHashes
-  readonly baselineCodeModeCatalog?: CodeModeCatalogFingerprint
-  readonly deliveredApiHashes?: ApiInstructionHashes
-  readonly deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
-  readonly isCurrent: () => boolean
-}
-
-interface AcpSessionOwner {
-  readonly proc: AcpProcess
-  readonly acpSessionId: string
-  readonly generation: number
-}
-
-interface BridgeSession {
-  runInLocation?: typeof Effect.runPromise
-  readonly sessionID: string
-  cwd: string
-  mode: AcpMode
-  codeModeEnabled: boolean
-  acpSessionId?: string
-  proc?: AcpProcess
-  lastModelId?: string
-  lastOpenCodeModelId?: string
-  lastError: string | null
-  lastTitleSent?: string
-  contextSnapshot?: SessionContextSnapshot
-  activeTurn?: ActiveTurn
-  /** Only installed while a foreground request is preparing its first ACP prompt. */
-  startupSteers?: Set<string>
-  startLock?: Promise<void>
-  /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
-  startGeneration: number
-  completedAcpTurn?: AcpSessionOwner & { readonly checkpoint: string }
-  forkPending?: boolean
-  /**
-   * Armed by `handleSessionRevert` so the next foreground turn tries a native
-   * `session/fork` at the last surviving ACP assistant turn's `forkPoint`
-   * before falling back to plain-text handoff.
-   */
-  pendingRevertFork?: boolean
-  /**
-   * Pre-revert `S0` baseline snapshotted by `handleSessionRevert` so a
-   * subsequent native revert `session/fork` retains the source trajectory's
-   * true `systemPrompt.append` baseline instead of mistaking live state for `S0`.
-   */
-  revertForkBaseline?: RevertForkBaseline
-  forkOrigin?: NonNullable<Session.Info["fork"]>
-  forkResolved?: boolean
-  forkNeedsStorageProof?: boolean
-  lostAcpSessionId?: string
-  lostStorageCleanup?: Promise<void>
-  /** An empty replacement must not be resumed as if its handoff already arrived. */
-  deferHandoffStorage?: boolean
-  promptStorageWrite?: Promise<void>
-  /**
-   * Settles when the latest resetSession cleanup (including runStorageRemove)
-   * finishes. Joiners and stale-start retries await it before reading storage
-   * or spawning, so a replacement session never resumes a half-torn-down id.
-   */
-  resetLock?: Promise<void>
-  /**
-   * Set when a fresh `agy acp` session is installed while the OpenCode thread
-   * already has prior turns (e.g. resume failed during a background warm).
-   * Consumed by the next real turn, which restores context via text handoff.
-   */
-  pendingFreshHandoff?: boolean
-  /**
-   * Set when `agy acp` reports a Cortex trajectory desync error (`agent executor error:
-   * expected (pending) tool step at index N`). Consumed at the start of the next turn
-   * to run `softResetForHandoff` and re-establish a fresh `acpSessionId` via text handoff.
-   */
-  pendingDesyncReset?: boolean
-  /** Warming can create a session before its first prompt is dispatched. */
-  pendingPreambleSessionId?: string
-  /**
-   * Settles when the latest `proc.prompt()` so a follow-up turn can wait for a
-   * cancelled prompt to settle server-side before sending a new prompt on
-   * the same live proc. Never rejects; cleared on settle.
-   */
-  settlingPrompt?: Promise<void>
-  /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
-  foregroundCount?: number
-  /**
-   * Signature of the MCP tool set actually served to `acpSessionId` at
-   * session/new time (`agy acp` fetches `tools/list` once and caches it).
-   * Compared against the live snapshot in `ensureAcpSession` so a warmed
-   * empty-list session (or a mid-session tool change) forces a fresh ACP
-   * session instead of reusing a stale 0-tool id.
-   */
-  acpToolsSignature?: string
-  /** Cached `supportsSystemPromptAppend()` capability of the active/starting `agy` proc. */
-  systemPromptAppendSupported?: boolean
-  /**
-   * Immutable `S0` Code Mode catalog fingerprint delivered via `systemPrompt.append`
-   * when `acpSessionId` was created (`agy` persists it in `trajectory_metadata_blob`
-   * across `/compact` and `session/resume`).
-   */
-  baselineCodeModeCatalog?: CodeModeCatalogFingerprint
-  /**
-   * Effective Code Mode catalog fingerprint last delivered to `acpSessionId`
-   * (`S0` overlaid with any post-checkpoint in-band prompt deltas).
-   */
-  deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
-  /**
-   * Direct MCP server names attached at the last `session/new` /
-   * `session/resume` for this session. Used to compute the live catalog without
-   * excluding servers that are only desired for a future launch.
-   */
-  acpAttachedServerNames?: string[]
-  /** Signature for which the live-session drift diagnostic was already logged. */
-  softToolDriftSignature?: string
-  /**
-   * Immutable `S0` per-key SHA-256 hashes of `api/*` entries delivered via
-   * `systemPrompt.append` when `acpSessionId` was created. `undefined` only for
-   * legacy sessions without a recorded `S0` baseline.
-   */
-  baselineApiHashes?: ApiInstructionHashes
-  /** Latest per-key SHA-256 hashes of `api/*` entries visible in the active epoch (`D_cur`). */
-  deliveredApiHashes?: ApiInstructionHashes
-  /** True when `deliveredApiHashes` was populated from live `session.instructions.entry.list`. */
-  deliveredApiFromLiveList?: boolean
-  /** Monotonic version bumped whenever `api/*` entries may have drifted and should be re-read. */
-  apiInstructionsVersion: number
-  /** Highest `apiInstructionsVersion` whose state has been applied to `acpSessionId`. */
-  deliveredApiInstructionsVersion: number
-  /**
-   * True ONLY when a legacy session (without a recorded `S0` baseline) goes
-   * through compaction and needs a one-time conservative refresh on the next prompt.
-   */
-  pendingLegacyContextRebaseline?: boolean
-  /**
-   * True after compaction on a session with a recorded `S0` `api/*` baseline so
-   * the next prompt includes a concise reminder for unchanged `<context>` keys
-   * without duplicating their full system-prompt bodies.
-   */
-  pendingPostCompactionApiReminder?: boolean
-  /**
-   * Set when a legacy session without a persisted context-sync record is
-   * resumed before any `context` hook has delivered a catalog snapshot, so the
-   * first prompt adopts the live catalog instead of re-emitting a duplicate copy.
-   */
-  adoptUnrecordedCatalogBaseline?: boolean
-  /**
-   * Set when a legacy session without a persisted context-sync record is
-   * resumed before `entry.list` or a `context` hook has delivered `api/*`
-   * entries, so the first prompt adopts them without emitting a duplicate copy.
-   */
-  adoptUnrecordedApiBaseline?: boolean
-  /**
-   * Highest `steps.idx` of `step_type = 23` (CHECKPOINT) already accounted for
-   * on `acpSessionId`, so `agy`'s internal auto-compactions are also detected.
-   */
-  lastCheckpointStepIdx?: number
-  /** Serializes durable context-sync writes for this session. */
-  contextSyncWrite?: Promise<void>
-  /** True once the current `acpSessionId` has dispatched at least one real `proc.prompt` (or was resumed). */
-  acpSessionHasDispatchedPrompt?: boolean
-  /** Latest live context-window occupancy observed for this session (shown in ComposerPill / popover). */
-  contextUsage?: AcpContextUsage
-  /**
-   * Whether the active `agy acp` session advertised `/compact` via
-   * `available_commands_update`. `undefined` until received (falls back to
-   * `agentInfo.version >= 1.3.5` check).
-   */
-  nativeCompactSupported?: boolean
-  /**
-   * Whether the active `agy acp` session advertised `/usage` via
-   * `available_commands_update`. `undefined` until received (falls back to
-   * `agentInfo.version >= 1.5.31` check).
-   */
-  nativeUsageSupported?: boolean
-  /** In-flight native `/usage` barrier awaited by foreground turns, compaction, and resets. */
-  nativeUsagePromise?: Promise<void>
-  /** Active text capture buffer while a native `/usage` command is executing on an idle session. */
-  nativeUsageCapture?: string[]
-  /** True while a native `/compact` prompt is actively executing on this session. */
-  compactingNative?: boolean
-  /**
-   * Deferred native `/compact` requested while `activeTurn` was running (e.g.
-   * OpenCode auto-compaction between MCP relay steps). Flushed on turn stop or
-   * right before the next foreground prompt.
-   */
-  pendingNativeCompact?: boolean
-  /**
-   * Deferred session rotation fallback when compaction fired on an older `agy`
-   * (< 1.3.5) that does not support `/compact`. Consumed on the next turn via
-   * `softResetForHandoff` so the underlying context actually resets.
-   */
-  pendingCompactHandoff?: boolean
-  /** In-flight native `/compact` barrier awaited by foreground turns and resets. */
-  compactingPromise?: Promise<void>
-  /**
-   * False immediately after a successful compaction until a real prompt is
-   * dispatched, preventing redundant back-to-back `/compact` RPCs.
-   */
-  hasPromptSinceLastCompact?: boolean
-  /**
-   * Fingerprint of the summary returned by the latest `compactSession()`
-   * call that has not yet appeared in an incoming OpenCode prompt. When
-   * OpenCode caches a background pre-compaction, runs intervening prompts
-   * (setting `hasPromptSinceLastCompact = true`), and only later adopts that
-   * cached summary without calling the `compaction` hook again, matching this
-   * fingerprint tells us `agy` needs a fresh `/compact` before the prompt runs.
-   */
-  unobservedCompactionSummaryFp?: string
-  /**
-   * True when `unobservedCompactionSummaryFp` came from a mid-turn deferred
-   * `compactSession()` call (no native `/compact` ran yet), false when idle
-   * `compactSession()` already ran native `/compact` or rotated the session.
-   */
-  unobservedCompactionDeferred?: boolean
-  /** Timestamp of the last failed native `/compact` attempt (for backoff). */
-  lastNativeCompactFailedAt?: number
-}
-
-interface PersistedContextSyncState {
-  readonly version: 2
-  readonly acpSessionId: string
-  readonly baselineApiHashes?: ApiInstructionHashes
-  readonly baselineCodeModeCatalog?: CodeModeCatalogFingerprint
-  readonly deliveredApiHashes?: ApiInstructionHashes
-  readonly deliveredCodeModeCatalog?: CodeModeCatalogFingerprint
-  readonly pendingLegacyContextRebaseline?: boolean
-  readonly pendingPostCompactionApiReminder?: boolean
-  readonly lastCheckpointStepIdx?: number
-}
-
-interface WarmSpare {
-  proc: AcpProcess
-  cwd: string
-  dangerouslySkipPermissions: boolean
-  sandbox: boolean
-  processPerSession: boolean
-  extraDirsKey: string
-  holder: { owner?: BridgeSession }
-}
-
-const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
-const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
-const FORK_STORAGE_KEY_PREFIX = "antigravity-acp:fork-ready:"
-const CONTEXT_SYNC_STORAGE_KEY_PREFIX = "antigravity-acp:context-sync:"
-const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
-const PASSTHROUGH_MCP_STORAGE_KEY_V1 = "antigravity-acp:passthrough-mcp:v1"
-const PASSTHROUGH_MCP_STORAGE_KEY = "antigravity-acp:passthrough-mcp:v2"
-const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
-const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
-
-/**
- * Upper bound on idle pre-warmed sessions. Clicking across many sessions must
- * not accumulate unbounded `agy acp` children; the LRU victim is torn down via
- * resetSession (never a session with an active turn or an in-flight start).
- */
-const MAX_IDLE_WARMED_SESSIONS = 2
-
-export type QuotaBucket = "claude-gpt" | "gemini" | "other"
-
-type CooldownBucket = QuotaBucket | "global"
-
-const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "gemini", "other"]
-
-/**
- * Upper bound for waiting on a previously cancelled ACP prompt to settle
- * server-side before a follow-up turn sends a new prompt on the same live
- * proc. If it hangs, the proc is torn down so the replacement starts clean.
- */
-const SETTLING_PROMPT_TIMEOUT_MS = 2000
-
-/**
- * Bounded grace window in `executeSteerCancel` after sending `session/cancel`
- * (a fire-and-forget notification) so `agy` can finish settling the cancelled
- * `session/prompt` and flush its `gen_metadata` row to SQLite before we report
- * turn usage. The next steered turn would await `s.settlingPrompt` anyway, so
- * waiting here adds zero end-to-end latency while preventing 0-token reports.
- */
-const STEER_CANCEL_SETTLE_TIMEOUT_MS = 500
-
-/**
- * When a native background tool (e.g. a long-running `run_command` or subagent)
- * keeps `session/prompt` open while the model pauses after streaming an interim
- * status message, close the open `text` block after this idle interval so
- * OpenCode persists the full text and stops showing "writing reply".
- */
-const BACKGROUND_TEXT_IDLE_FLUSH_MS = 4000
-
-/**
- * Bounded fallback when waiting for `agy acp` to emit a terminal
- * `tool_call_update` after a relayed MCP / `ask_question` result is resolved
- * (empirically ~2ms on live `agy acp`).
- */
-const RELAYED_TOOL_DRAIN_TIMEOUT_MS = 500
-
-/**
- * How long a plugin reload waits for active turns (including in-flight tool
- * calls) to finish naturally before force-cancelling them.
- */
-const PLUGIN_RELOAD_GRACE_MS_DEFAULT = 30_000
-
-function resolvePluginReloadGraceMs(): number {
-  const raw = process.env.ANTIGRAVITY_ACP_RELOAD_GRACE_MS
-  if (raw !== undefined && raw.trim() !== "") {
-    const parsed = Number(raw)
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed
-  }
-  return PLUGIN_RELOAD_GRACE_MS_DEFAULT
-}
-
-function isTerminalToolStatus(status: string): boolean {
-  return (
-    status === "completed" ||
-    status === "failed" ||
-    status === "error" ||
-    status === "cancelled"
-  )
-}
-
-function hasBlockingNativeTools(turn: ActiveTurn): boolean {
-  for (const [id, name] of turn.activeNativeTools) {
-    if (!PASSIVE_WAIT_NATIVE_TOOLS.has(name) && !turn.backgroundCommands?.has(id)) return true
-  }
-  return false
-}
-
-function isTurnClosing(turn: ActiveTurn): boolean {
-  return !!(turn.finished || turn.aborted || turn.steered || turn.handingOffSteer || turn.abortedOnApiError)
-}
-
-async function awaitWithTimeout(
-  promise: Promise<unknown>,
-  timeoutMs: number,
-  unref = false,
-): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timedOut = await Promise.race([
-    promise.then(
-      () => false,
-      () => false,
-    ),
-    new Promise<true>((resolve) => {
-      timer = setTimeout(() => resolve(true), timeoutMs)
-      if (unref) timer.unref?.()
-    }),
-  ])
-  if (timer) clearTimeout(timer)
-  return timedOut
-}
-
-const ACP_STREAM_META = { providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } } as const
-
-function closeStreamTextBlock(
-  state: StreamBlockState,
-  emit: (part: LanguageModelV3StreamPart) => void,
-  meta?: typeof ACP_STREAM_META,
-): void {
-  state.textStreamState = undefined
-  if (state.openTextId) {
-    const id = state.openTextId
-    state.openTextId = undefined
-    emit({ type: "text-end", id, ...meta })
-  }
-}
-
-function closeStreamReasoningBlock(
-  state: StreamBlockState,
-  emit: (part: LanguageModelV3StreamPart) => void,
-  meta?: typeof ACP_STREAM_META,
-): void {
-  if (state.openReasoningId) {
-    const id = state.openReasoningId
-    state.openReasoningId = undefined
-    emit({ type: "reasoning-end", id, ...meta })
-  }
-}
-
-function emitStreamReasoningDelta(
-  state: StreamBlockState,
-  emit: (part: LanguageModelV3StreamPart) => void,
-  text: string,
-  meta?: typeof ACP_STREAM_META,
-): void {
-  closeStreamTextBlock(state, emit, meta)
-  if (!state.openReasoningId) {
-    state.openReasoningId = `r_${++state.partSeq}`
-    emit({ type: "reasoning-start", id: state.openReasoningId, ...meta })
-  }
-  emit({ type: "reasoning-delta", id: state.openReasoningId, delta: text })
-}
-
-function emitStreamTextDelta(
-  state: StreamBlockState,
-  emit: (part: LanguageModelV3StreamPart) => void,
-  text: string,
-  meta?: typeof ACP_STREAM_META,
-): void {
-  closeStreamReasoningBlock(state, emit, meta)
-  if (!state.openTextId) {
-    state.openTextId = `t_${++state.partSeq}`
-    state.textStreamState = createStreamTextState()
-    emit({ type: "text-start", id: state.openTextId, ...meta })
-  }
-  state.textStreamState ??= createStreamTextState()
-  advanceStreamTextState(state.textStreamState, text)
-  emit({ type: "text-delta", id: state.openTextId, delta: text })
-}
-
-function acpFinishReason(raw = "end_turn"): LanguageModelV3FinishReason {
-  return { unified: raw === "max_tokens" ? "length" : raw === "refusal" ? "content-filter" : "stop", raw }
-}
-
-function isEffectiveForkMessage(message: SessionMessage.Info): boolean {
-  return message.metadata?.source !== ACP_NOTICE_METADATA_SOURCE &&
-    !(message.type === "idle" && message.outcome === "succeeded")
-}
-
-// OpenCode regenerates IDs on copy and inserts its own fork notice just
-// before the first new user message. Keep it in the prompt, but do not
-// mistake it for a change to the inherited history.
-function isForkNotice(message: SessionMessage.Info, childID: string): boolean {
-  return message.type === "synthetic" && message.id === `msg_fork_notice_${childID}`
-}
-
-/**
- * Reads the `forkCheckpoint` stored by OpenCode on an assistant message.
- * Real OpenCode unwraps `providerMetadata[providerID]` into `message.native`
- * directly (`{ acp: true, forkCheckpoint }`); keep the provider-scoped shape
- * as a fallback for callers/hosts that preserve nesting.
- */
-function readForkCheckpoint(message: SessionMessage.Info | undefined) {
-  if (message?.type !== "assistant" || message.model.providerID !== ACP_PROVIDER_ID || message.error) return
-  const native = message.native
-  const data = native?.forkCheckpoint ? native : native?.[ACP_PROVIDER_ID]
-  if (!data || typeof data !== "object" || !("forkCheckpoint" in data) ||
-    typeof data.forkCheckpoint !== "string" || !data.forkCheckpoint) return
-  const point = "forkPoint" in data ? data.forkPoint : undefined
-  return {
-    checkpoint: data.forkCheckpoint,
-    point: point && typeof point === "object" && "sessionId" in point && "messageId" in point &&
-      typeof point.sessionId === "string" && typeof point.messageId === "string" && point.messageId.trim()
-      ? { sessionId: point.sessionId, messageId: point.messageId } : undefined,
-  }
-}
-
-/**
- * Maps a model ID to its upstream quota pool. Claude & GPT models share one
- * pool, Gemini & Orchestrator models share another, everything else is "other".
- */
-export function quotaBucketForModel(modelID: string): QuotaBucket {
-  const id = (modelID ?? "").toLowerCase()
-  if (id.includes("claude") || id.includes("gpt")) return "claude-gpt"
-  if (id.includes("gemini") || id.includes("orchestrator")) return "gemini"
-  return "other"
-}
-
-/**
- * Fatal/auth-level errors trip the "global" cooldown (all models blocked).
- * Everything else reaching the breaker is pool quota exhaustion.
- */
-function isGlobalBreakerError(message: string): boolean {
-  return /\(code 403\)|PERMISSION_DENIED/i.test(message)
+export type {
+  CompactSessionOptions,
+  CompactSessionResult,
+  QuotaBucket,
+  SessionBridgeOptions,
+  SessionContextSnapshot,
+  SessionPublicState,
 }
 
 let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
@@ -866,425 +263,6 @@ export function resetSharedCatalogForTests(): void {
   sharedCatalog = undefined
   sharedCatalogUpdatedAt = 0
   sharedDiscoveryPromise = undefined
-}
-
-function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
-  if (!Array.isArray(raw) || raw.length === 0) return false
-  return raw.every(
-    (item) =>
-      item &&
-      typeof item === "object" &&
-      typeof (item as any).id === "string" &&
-      typeof (item as any).name === "string" &&
-      typeof (item as any).defaultAcpModelId === "string" &&
-      Array.isArray((item as any).variants),
-  )
-}
-
-function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDiscoveredModel[] {
-  return models.map((m) => ({
-    ...m,
-    family: m.family || m.id,
-  }))
-}
-
-function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
-  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
-}
-
-/**
- * Merges two ACP `session/prompt` usage payloads using OpenCode / ClaudeAISDK
- * context-window semantics:
- * - `inputTokens` / `cachedReadTokens` / `cachedWriteTokens`: taken from the
- *   **latest** step (`next` when it carries positive input, else `prev`) so
- *   retries/continuations never multiply context occupancy.
- * - `outputTokens` / `thoughtTokens`: **summed** across steps.
- */
-function mergePromptUsage(
-  prev?: AcpPromptResult["usage"],
-  next?: AcpPromptResult["usage"],
-): AcpPromptResult["usage"] {
-  if (!prev) return next
-  if (!next) return prev
-  const normPrev = buildUsage(prev)
-  const normNext = buildUsage(next)
-  const nextInputTotal = normNext.inputTokens.total ?? 0
-  const useNextInput = nextInputTotal > 0 || (normPrev.inputTokens.total ?? 0) === 0
-  const srcInput = useNextInput ? normNext.inputTokens : normPrev.inputTokens
-  const inputTokens = srcInput.noCache ?? 0
-  const cachedReadTokens = srcInput.cacheRead ?? 0
-  const cachedWriteTokens = srcInput.cacheWrite ?? 0
-  const outputTokens = (normPrev.outputTokens.total ?? 0) + (normNext.outputTokens.total ?? 0)
-  const thoughtTokens = (normPrev.outputTokens.reasoning ?? 0) + (normNext.outputTokens.reasoning ?? 0)
-  const totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
-  return {
-    inputTokens,
-    outputTokens,
-    cachedReadTokens,
-    cachedWriteTokens,
-    thoughtTokens,
-    totalTokens,
-  }
-}
-
-/**
- * Pure additive sum across two ACP usage payloads (used only to track
- * cumulative intermediate usage for DB-less fallback subtraction).
- */
-function sumPromptUsage(
-  prev?: AcpPromptResult["usage"],
-  next?: AcpPromptResult["usage"],
-): AcpPromptResult["usage"] {
-  if (!prev) return next
-  if (!next) return prev
-  const normPrev = buildUsage(prev)
-  const normNext = buildUsage(next)
-  const inputTokens = (normPrev.inputTokens.noCache ?? 0) + (normNext.inputTokens.noCache ?? 0)
-  const cachedReadTokens = (normPrev.inputTokens.cacheRead ?? 0) + (normNext.inputTokens.cacheRead ?? 0)
-  const cachedWriteTokens = (normPrev.inputTokens.cacheWrite ?? 0) + (normNext.inputTokens.cacheWrite ?? 0)
-  const outputTokens = (normPrev.outputTokens.total ?? 0) + (normNext.outputTokens.total ?? 0)
-  const thoughtTokens = (normPrev.outputTokens.reasoning ?? 0) + (normNext.outputTokens.reasoning ?? 0)
-  const totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
-  return {
-    inputTokens,
-    outputTokens,
-    cachedReadTokens,
-    cachedWriteTokens,
-    thoughtTokens,
-    totalTokens,
-  }
-}
-
-/**
- * Caps/scales cumulative multi-step RPC input tokens down to observed context
- * occupancy when SQLite `gen_metadata` is unavailable, preserving the
- * noCache / cacheRead / cacheWrite ratio and exact output/reasoning totals.
- */
-function capInputUsageToContextOccupancy(
-  raw: NonNullable<AcpPromptResult["usage"]>,
-  contextUsed: number,
-): NonNullable<AcpPromptResult["usage"]> {
-  if (!Number.isFinite(contextUsed) || contextUsed <= 0) return raw
-  const norm = buildUsage(raw)
-  const noCache = norm.inputTokens.noCache ?? 0
-  const cacheRead = norm.inputTokens.cacheRead ?? 0
-  const cacheWrite = norm.inputTokens.cacheWrite ?? 0
-  const inputTotal = noCache + cacheRead + cacheWrite
-  if (inputTotal <= contextUsed) return raw
-
-  const scale = contextUsed / inputTotal
-  const scaledCacheRead = Math.round(cacheRead * scale)
-  const scaledCacheWrite = Math.round(cacheWrite * scale)
-  const scaledNoCache = Math.max(0, Math.round(contextUsed) - scaledCacheRead - scaledCacheWrite)
-  const outputTokens = norm.outputTokens.total ?? 0
-  const thoughtTokens = norm.outputTokens.reasoning ?? 0
-  return {
-    inputTokens: scaledNoCache,
-    outputTokens,
-    cachedReadTokens: scaledCacheRead,
-    cachedWriteTokens: scaledCacheWrite,
-    thoughtTokens,
-    totalTokens: scaledNoCache + scaledCacheRead + scaledCacheWrite + outputTokens,
-  }
-}
-
-/**
- * Subtracts usage already emitted on intermediate `finish=tool-calls` steps
- * from a turn's total `session/prompt` usage so:
- * - the sum across all OpenCode messages in the turn equals exact turn billing,
- * - and the final `finish=stop` message only carries the remaining tail step(s)
- *   rather than inflating OpenCode's context-window check with earlier steps.
- */
-function subtractPromptUsage(
-  total: NonNullable<AcpPromptResult["usage"]>,
-  emitted: NonNullable<AcpPromptResult["usage"]>,
-): NonNullable<AcpPromptResult["usage"]> {
-  const normTotal = buildUsage(total)
-  const normEmitted = buildUsage(emitted)
-  const sub = (a: number | undefined, b: number | undefined): number =>
-    Math.max(0, (a ?? 0) - (b ?? 0))
-  const inputTokens = sub(normTotal.inputTokens.noCache, normEmitted.inputTokens.noCache)
-  const cachedReadTokens = sub(normTotal.inputTokens.cacheRead, normEmitted.inputTokens.cacheRead)
-  const cachedWriteTokens = sub(normTotal.inputTokens.cacheWrite, normEmitted.inputTokens.cacheWrite)
-  const outputTokens = sub(normTotal.outputTokens.total, normEmitted.outputTokens.total)
-  const thoughtTokens = Math.min(
-    outputTokens,
-    sub(normTotal.outputTokens.reasoning, normEmitted.outputTokens.reasoning),
-  )
-  const totalTokens = inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens
-  return {
-    inputTokens,
-    outputTokens,
-    cachedReadTokens,
-    cachedWriteTokens,
-    thoughtTokens,
-    totalTokens,
-  }
-}
-
-function hasPromptUsageMetrics(raw?: AcpPromptResult["usage"]): boolean {
-  if (!raw || typeof raw !== "object") return false
-  const r = raw as Record<string, unknown>
-  const keys = [
-    "inputTokens",
-    "input_tokens",
-    "outputTokens",
-    "output_tokens",
-    "cachedReadTokens",
-    "cached_read_tokens",
-    "cachedWriteTokens",
-    "cached_write_tokens",
-    "thoughtTokens",
-    "thought_tokens",
-    "totalTokens",
-    "total_tokens",
-  ]
-  return keys.some((k) => {
-    const v = r[k]
-    return typeof v === "number" && Number.isFinite(v) && v > 0
-  })
-}
-
-interface StreamedUsage {
-  /** Cumulative within a single session/prompt; resets on a 404 continuation. */
-  snapshot?: ReturnType<typeof extractAcpTurnUsage>
-  /** Latest input and summed output since the previous OpenCode relay boundary. */
-  pending?: AcpPromptResult["usage"]
-  relayed?: boolean
-}
-
-function recordStreamedUsage(turn: ActiveTurn, update: AcpSessionUpdate): void {
-  // Once SQLite billed a relay, its cursor owns the remaining rows.
-  if (turn.consumedIntermediateUsage) return
-  const next = extractAcpTurnUsage(update)
-  if (!next) return
-  const stream = turn.streamedUsage ??= { pending: turn.promptResult?.usage }
-  const prev = stream.snapshot
-  if (prev && (next.totalTokens <= prev.totalTokens || next.inputTokens < prev.inputTokens ||
-    next.cachedReadTokens < prev.cachedReadTokens || next.cachedWriteTokens < prev.cachedWriteTokens ||
-    next.outputTokens < prev.outputTokens || next.thoughtTokens < prev.thoughtTokens)) return
-
-  // Adjacent snapshots give one model call. If notifications were skipped,
-  // bound the combined input by occupancy, never the cumulative billed total.
-  const delta = prev ? subtractPromptUsage(next, prev) : next
-  stream.pending = mergePromptUsage(stream.pending, capInputUsageToContextOccupancy(delta, update.used ?? 0))
-  stream.snapshot = next
-}
-
-function finishStreamedPrompt(stream: StreamedUsage, usage: NonNullable<AcpPromptResult["usage"]>): void {
-  // The reply normally repeats the last snapshot. If an update was lost, only
-  // add the unreported tail. The previous call's window cannot bound this one.
-  const tail = stream.snapshot ? subtractPromptUsage(usage, stream.snapshot) : usage
-  if (hasPromptUsageMetrics(tail)) stream.pending = mergePromptUsage(stream.pending, tail)
-}
-
-export function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
-  const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
-  const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined
-  const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
-  const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
-  const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
-  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
-  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
-  const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
-  const derivedInputFromTotal =
-    rawTotal !== undefined && rawOutput !== undefined
-      ? Math.max(0, rawTotal - rawOutput)
-      : undefined
-  const rawCacheTotal = (rawCacheRead ?? 0) + (rawCacheWrite ?? 0)
-  // `agy acp` reports non-inclusive `inputTokens` (uncached input only) with
-  // `totalTokens === inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`.
-  // Only treat `rawInput` as inclusive of cache when `rawTotal` explicitly proves
-  // `rawTotal === rawInput + rawOutput` and `rawCacheTotal <= rawInput`.
-  const inputIsInclusive =
-    rawInput !== undefined &&
-    rawCacheTotal > 0 &&
-    rawCacheTotal <= rawInput &&
-    rawTotal !== undefined &&
-    rawOutput !== undefined &&
-    rawTotal === rawInput + rawOutput
-
-  let inputTotal: number | undefined
-  let cacheRead: number | undefined
-  let cacheWrite: number | undefined
-  let noCache: number | undefined
-
-  if (rawInput !== undefined && !inputIsInclusive) {
-    cacheRead = rawCacheRead
-    cacheWrite = rawCacheWrite
-    noCache = rawInput
-    inputTotal = rawInput + rawCacheTotal
-  } else {
-    inputTotal = rawInput ?? derivedInputFromTotal
-    cacheRead =
-      rawCacheRead !== undefined && inputTotal !== undefined
-        ? Math.min(rawCacheRead, inputTotal)
-        : rawCacheRead
-    cacheWrite =
-      rawCacheWrite !== undefined && inputTotal !== undefined
-        ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
-        : rawCacheWrite
-    noCache =
-      inputTotal !== undefined
-        ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-        : undefined
-  }
-
-  const outputTotal = rawOutput
-  const text =
-    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
-  return {
-    inputTokens: {
-      total: inputTotal,
-      noCache,
-      cacheRead,
-      cacheWrite,
-    },
-    outputTokens: {
-      total: outputTotal,
-      text,
-      reasoning,
-    },
-  }
-}
-
-function sanitizeMcpToolName(name: string, used: Set<string>): string {
-  let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
-  if (!base) base = "tool"
-  let candidate = base
-  let n = 2
-  while (used.has(candidate)) {
-    candidate = `${base}_${n++}`
-  }
-  used.add(candidate)
-  return candidate
-}
-
-export const CODE_MODE_SUBAGENT_GUIDANCE = [
-  "# Subagent Delegation",
-  "When delegating general tasks to a subagent, prefer OpenCode's `mcp_oc_subagent` tool over native `invoke_subagent` so the host UI streams live child-session progress, tool calls, and cancellation. Reserve native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: \"branch\"`, or `send_message` coordination).",
-].join("\n")
-
-export function enrichMcpToolDescription(
-  toolName: string,
-  rawDescription: string,
-  options?: { readonly codeModeFallbackSummary?: string },
-): string {
-  const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
-  if (toolName === "subagent") {
-    return `${base}\n\nPrefer this OpenCode subagent tool over native \`invoke_subagent\` for general delegation so the host displays live child-session progress and tool activity; reserve \`invoke_subagent\` for Antigravity-specific capabilities (\`research\`, \`image-generator\`, \`workspace: "branch"\`, or \`send_message\`). Always pick \`agent\` strictly from the \`Available subagents:\` list in this tool description (other agent names may be denied by host permissions). Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
-  }
-  if (toolName === "execute") {
-    const suffix = options?.codeModeFallbackSummary
-      ? `\n\n${options.codeModeFallbackSummary}`
-      : ""
-    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` inside \`execute\` to discover and invoke Code Mode tools.${suffix}`
-  }
-  return base
-}
-
-function isExcludedByMcpPrefix(toolName: string, excludedPrefixes?: ReadonlySet<string>): boolean {
-  if (!excludedPrefixes || excludedPrefixes.size === 0) return false
-  if (PROTECTED_RELAY_TOOLS.has(toolName)) return false
-  for (const prefix of excludedPrefixes) {
-    if (toolName.startsWith(prefix)) return true
-  }
-  return false
-}
-
-function buildDescriptors(
-  tools: Record<string, { readonly description: string; readonly input: any }>,
-  excludedMcpPrefixes?: ReadonlySet<string>,
-  excludeCodeModeOnly = false,
-  codeModeFallbackSummary?: string,
-): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
-  const used = new Set<string>()
-  const mcpSafeToOriginal = new Map<string, string>()
-  const mcpDescriptors: McpToolDescriptor[] = []
-
-  for (const [toolName, info] of Object.entries(tools)) {
-    if (toolName === ACP_PROVIDER_ID) continue
-    if (NATIVE_SHADOWED_TOOLS.has(toolName)) continue
-    if (excludeCodeModeOnly && CODE_MODE_ONLY_TOOLS.has(toolName)) continue
-    if (isExcludedByMcpPrefix(toolName, excludedMcpPrefixes)) continue
-    const safeName = sanitizeMcpToolName(toolName, used)
-    mcpSafeToOriginal.set(safeName, toolName)
-    mcpDescriptors.push({
-      name: safeName,
-      description: enrichMcpToolDescription(
-        toolName,
-        info.description || "",
-        codeModeFallbackSummary ? { codeModeFallbackSummary } : undefined,
-      ),
-      inputSchema: info.input,
-    })
-  }
-  return { mcpDescriptors, mcpSafeToOriginal }
-}
-
-function descriptorSignature(descriptors: readonly McpToolDescriptor[]): string {
-  return descriptors
-    .map((d) => {
-      let schema: string
-      try {
-        const s = JSON.stringify(d.inputSchema ?? null)
-        schema = typeof s === "string" ? s : String(typeof d.inputSchema)
-      } catch {
-        schema = String(typeof d.inputSchema)
-      }
-      return `${d.name}\0${d.description}\0${schema}`
-    })
-    .sort()
-    .join("\0")
-}
-
-/**
- * Signature of the MCP tool set that `agy acp` actually sees for a session
- * (`tools/list` is fetched once at session/new and cached per acpSessionId).
- * Standard Pure ACP (no host/OpenChamber custom tools) stays `"pure"`; Pure ACP
- * with host-injected non-MCP tools fingerprints only those relayed descriptors;
- * Code Mode fingerprints the live snapshot so a warmed empty-list session or a
- * mid-session tool change is detectable.
- */
-function acpToolsSignatureFor(s: BridgeSession): string {
-  const snap = s.contextSnapshot
-  if (!s.codeModeEnabled) {
-    if (!snap || snap.mcpDescriptors.length === 0) return "pure"
-    return `pure:host:${descriptorSignature(snap.mcpDescriptors)}`
-  }
-  if (!snap) return "code:__missing__"
-  // Only fingerprint the actual `oc` relay tool surface that `agy` sees.
-  // `snap.toolSignature` includes every host tool (built-ins, shadowed MCPs),
-  // so a newly connected OpenCode MCP server or dynamic catalog refresh used
-  // to force a full ACP session recreation and wipe native conversation state.
-  return `code:relay:${descriptorSignature(snap.mcpDescriptors)}`
-}
-
-function extractToolContentText(update: AcpSessionUpdate, displayName: string): unknown {
-  if (displayName === "edit" && update.status === "completed") {
-    const patches = acpEditDiffs(update.content).map(({ patch }) => patch)
-    if (patches.length > 0 && patches.every(Boolean)) {
-      const output = update.rawOutput
-      const hasOutput = output != null && (typeof output !== "object" || Object.keys(output).length > 0)
-      const result = patches.join("\n")
-      return hasOutput ? `${result}\n${typeof output === "string" ? output : JSON.stringify(output)}` : result
-    }
-  }
-  if (update.rawOutput !== undefined) return update.rawOutput
-  if (Array.isArray(update.content)) {
-    const texts: string[] = []
-    for (const block of update.content as any[]) {
-      if (block?.type === "text" && typeof block.text === "string") texts.push(block.text)
-      else if (block?.content?.type === "text" && typeof block.content.text === "string") {
-        texts.push(block.content.text)
-      } else {
-        texts.push(JSON.stringify(block))
-      }
-    }
-    if (texts.length > 0) return texts.join("\n")
-  }
-  return { status: update.status ?? "completed", title: update.title }
 }
 
 export class SessionBridgeManager {
@@ -1351,52 +329,18 @@ export class SessionBridgeManager {
   private passthroughMcpNames = new Set<string>()
   private passthroughLoadPromise?: Promise<void> | null
   private planTier: string | null = null
+  private readonly usageHost: BridgeUsageHost
+  private readonly finalizeTurnHost: FinalizeTurnStopHost
+  private readonly contextSyncHost: BridgeContextSyncHost
+  private readonly mcpPassthroughHost: BridgeMcpPassthroughHost
+  private readonly isolatedGenerateHost: BridgeIsolatedGenerateHost
+  private readonly compactionHost: BridgeCompactionHost
 
   constructor(
     private readonly ctx: Plugin.Context,
     private readonly defaultCwd: string,
     onStateChanged?: (sessionID: string) => void,
-    options?: {
-      readonly onCatalogChanged?: () => void
-      readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
-      /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
-      readonly createProc?: (options: AcpProcessOptions) => AcpProcess
-      readonly readPreamble?: typeof readAcpPreamble
-      readonly pluginConfig?: ResolvedPluginConfig
-      /** Injectable `agy` MCP discoverer for tests; defaults to `discoverAgyMcpServers`. */
-      readonly discoverAgyMcps?: (cwd: string) => readonly AgyMcpServerDescriptor[]
-      readonly relayedToolDrainTimeoutMs?: number
-      /** Idle delay before closing an open text block while native background tools are still running. */
-      readonly backgroundTextIdleFlushMs?: number
-      /** Injectable cross-process lease manager for tests; defaults to real `AcpSessionLeaseManager`. */
-      readonly sessionLease?: AcpSessionLeaseManager
-      /** Injectable `agy` SQLite `gen_metadata` baseline reader for tests. */
-      readonly readUsageDbBaseline?: (acpSessionId: string) => number | undefined
-      /** Injectable `agy` SQLite `gen_metadata` delta reader for tests. */
-      readonly readUsageDbDelta?: (
-        acpSessionId: string,
-        baselineMaxIdx: number | undefined,
-      ) => AcpPromptResult["usage"] | undefined
-      /** Injectable cursor-advancing `gen_metadata` reader for intermediate relay steps. */
-      readonly readUsageDbDeltaWithCursor?: (
-        acpSessionId: string,
-        baselineMaxIdx: number | undefined,
-      ) => AgyUsageDeltaWithCursor | undefined
-      /** Injectable latest-row `gen_metadata` reader for throttled live context telemetry fallback. */
-      readonly readLatestContextUsage?: (
-        acpSessionId: string,
-      ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
-      readonly readToolStep?: typeof readAgyToolStep
-      /** Injectable `agy` checkpoint step baseline reader for native `/compact` summary extraction. */
-      readonly readCheckpointStepBaseline?: (acpSessionId: string) => number | undefined
-      /** Injectable `agy` checkpoint summary reader for native `/compact` summary extraction. */
-      readonly readLatestCheckpointSummary?: (
-        acpSessionId: string,
-        baselineStepIdx?: number,
-      ) => string | undefined
-      /** Override failure retry cooldown (ms) for native `/compact` in tests. */
-      readonly nativeCompactRetryCooldownMs?: number
-    },
+    options?: SessionBridgeOptions,
   ) {
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
@@ -1447,7 +391,7 @@ export class SessionBridgeManager {
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
         const s = this.sessions.get(sessionID)
-        if (s) this.ensureFreshDescriptors(s)
+        if (s) ensureFreshDescriptors(this.mcpPassthroughHost, s)
         return s?.contextSnapshot?.mcpDescriptors ?? []
       },
       callTool: (sessionID, toolName, args, signal) =>
@@ -1455,13 +399,109 @@ export class SessionBridgeManager {
       onProxyAuthStateChanged: () => {
         if (this.disposed) return
         for (const s of this.sessions.values()) {
-          this.ensureFreshDescriptors(s)
+          ensureFreshDescriptors(this.mcpPassthroughHost, s)
         }
         for (const sid of this.sessions.keys()) {
           this.notifyChanged(sid)
         }
       },
     })
+    this.usageHost = {
+      getCatalog: () => this.catalog,
+      pluginConfig: this.pluginConfig,
+      readUsageDbDelta: this.readUsageDbDeltaFn,
+      readUsageDbDeltaWithCursor: this.readUsageDbDeltaWithCursorFn,
+      readLatestContextUsage: this.readLatestContextUsageFn,
+      readToolStep: this.readToolStepFn,
+      notifyChanged: (sessionID) => this.notifyChanged(sessionID),
+    }
+    this.finalizeTurnHost = {
+      ...this.usageHost,
+      drainTurnPendingResources: (turn, message) => this.drainTurnPendingResources(turn, message),
+      closeOpenBlocks: (turn) => this.closeOpenBlocks(turn),
+      finishUnconfirmedNativeTools: (turn) => this.finishUnconfirmedNativeTools(turn),
+      emitPart: (turn, part) => this.emitPart(turn, part),
+      detachController: (turn) => this.detachController(turn),
+      flushDeferredNativeCompact: (s) => flushDeferredNativeCompact(this.compactionHost, s),
+    }
+    this.contextSyncHost = {
+      ctx: this.ctx,
+      readCheckpointStepBaseline: this.readCheckpointStepBaselineFn,
+    }
+    this.mcpPassthroughHost = {
+      ctx: this.ctx,
+      defaultCwd: this.defaultCwd,
+      mcpRelay: this.mcpRelay,
+      sessions: this.sessions,
+      getAvailableMcpConfigs: () => this.availableMcpConfigs,
+      discoverAgyMcpsOverride: this.discoverAgyMcpsOverride,
+      getMcpPassthroughMode: () => this.mcpPassthroughMode,
+      setMcpPassthroughModeValue: (mode) => {
+        this.mcpPassthroughMode = mode
+      },
+      getPassthroughMcpNames: () => this.passthroughMcpNames,
+      replacePassthroughMcpNames: (names) => {
+        this.passthroughMcpNames = names
+      },
+      getPassthroughLoadPromise: () => this.passthroughLoadPromise,
+      setPassthroughLoadPromise: (p) => {
+        this.passthroughLoadPromise = p
+      },
+    }
+    this.isolatedGenerateHost = {
+      ctx: this.ctx,
+      defaultCwd: this.defaultCwd,
+      pluginConfig: this.pluginConfig,
+      getCatalog: () => this.catalog,
+      isDisposed: () => this.disposed,
+      isReloadDraining: () => this.reloadDraining,
+      loadPersistedCooldown: () => this.loadPersistedCooldown(),
+      cooldownForModel: (modelID) => this.cooldownForModel(modelID),
+      tripCircuitBreaker: (reason, bucket) => this.tripCircuitBreaker(reason, bucket),
+      getSessionCwd: (sessionID) => this.sessions.get(sessionID)?.cwd,
+      createProc: (opts) => this.createProcFn(opts),
+      trackActiveProc: (proc) => {
+        this.activeProcs.add(proc)
+      },
+      disposeSupersededProc: (proc) => this.disposeSupersededProc(proc),
+      authenticateProc: (proc) => this.authenticateProc(proc),
+      capturePlanTier: (res) => this.capturePlanTier(res),
+      applyAcpModelTarget: (proc, sid, target) => this.applyAcpModelTarget(proc, sid, target),
+      readUsageDbBaseline: this.readUsageDbBaselineFn,
+      readUsageDbDelta: this.readUsageDbDeltaFn,
+    }
+    this.compactionHost = {
+      isDisposed: () => this.disposed,
+      getSession: (sessionID) => this.sessions.get(sessionID),
+      getOrCreateSession: (sessionID) => this.getOrCreateSession(sessionID),
+      isSessionBusy: (s) => this.isSessionBusy(s),
+      procAvailableCommandsBySession: this.procAvailableCommandsBySession,
+      getPlanTier: () => this.getPlanTier(),
+      nativeCompactRetryCooldownMs: this.nativeCompactRetryCooldownMs,
+      getCatalog: () => this.catalog,
+      readLatestCheckpointSummary: this.readLatestCheckpointSummaryFn,
+      safeReadCheckpointStepBaseline: (acpSessionId) =>
+        safeReadCheckpointStepBaseline(this.readCheckpointStepBaselineFn, acpSessionId),
+      revertDeliveredContextToBaseline: (s, checkpointStepIdx) =>
+        revertDeliveredContextToBaseline(s, checkpointStepIdx),
+      persistContextSyncState: (s, acpSessionId) =>
+        persistContextSyncState(this.ctx, s, acpSessionId),
+      notifyChanged: (sessionID) => this.notifyChanged(sessionID),
+      markAcpSessionLost: (s, owner) => this.markAcpSessionLost(s, owner),
+      ensureAcpSession: (s) => this.ensureAcpSession(s),
+      loadPersistedCooldown: () => this.loadPersistedCooldown(),
+      cooldownForModel: (modelID) => this.cooldownForModel(modelID),
+      resolveAppliedModelId: (proc, target) => this.resolveAppliedModelId(proc, target),
+      applyAcpModelTarget: (proc, sid, target) => this.applyAcpModelTarget(proc, sid, target),
+      snapshotDispatchedToolResultsFromContext: (s, turn) =>
+        this.snapshotDispatchedToolResultsFromContext(s, turn),
+      runStorageGet: (sessionID) => this.runStorageGet(sessionID),
+      runStorageRemove: (sessionID) => this.runStorageRemove(sessionID),
+      hasUnseenNonAcpContextHistory: (sessionID) => this.hasUnseenNonAcpContextHistory(sessionID),
+      softResetForHandoff: async (sessionID, postReset) => {
+        await this.softResetForHandoff(sessionID, postReset)
+      },
+    }
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -1688,57 +728,8 @@ export class SessionBridgeManager {
     return s
   }
 
-  private computeEffectiveCodeModeCatalog(
-    codeModeEnabled: boolean,
-    rawCodeModeCatalog: string | undefined,
-    excludedNamespaces: ReadonlySet<string>,
-  ): string | undefined {
-    if (!codeModeEnabled || !rawCodeModeCatalog) return undefined
-    const filtered = filterCodeModeCatalog(rawCodeModeCatalog, {
-      excludedNamespaces,
-      stripSessionMove: true,
-    })
-    return filtered || undefined
-  }
-
-  private procSupportsSystemPromptAppend(proc: AcpProcess | undefined): boolean {
-    if (!proc) return false
-    if (typeof (proc as any).supportsSystemPromptAppend === "function") {
-      return Boolean((proc as any).supportsSystemPromptAppend())
-    }
-    return supportsAcpSystemPromptAppend((proc as any).agentCapabilities)
-  }
-
   private shouldUseProcessPerSession(): boolean {
     return this.pluginConfig.processPerSession || this.legacyHttpMcpFallback
-  }
-
-  private procNeedsProcessPerSessionFallback(proc: AcpProcess | undefined): boolean {
-    if (!proc) return false
-    return needsAcpProcessPerSessionFallback(
-      (proc as any).agentCapabilities,
-      (proc as any).agentVersion,
-    )
-  }
-
-  private procPromptMediaCapabilities(proc: AcpProcess | undefined): AcpPromptMediaCapabilities {
-    if (!proc) return {}
-    const audio =
-      typeof (proc as any).supportsAudioPrompt === "function"
-        ? Boolean((proc as any).supportsAudioPrompt())
-        : supportsAcpAudioPrompt((proc as any).agentCapabilities)
-    const multimodalResource =
-      typeof (proc as any).supportsMultimodalResourcePrompt === "function"
-        ? Boolean((proc as any).supportsMultimodalResourcePrompt())
-        : supportsAcpMultimodalResourcePrompt(
-            (proc as any).agentCapabilities,
-            (proc as any).agentVersion,
-          )
-    return {
-      audio,
-      video: multimodalResource,
-      pdf: multimodalResource,
-    }
   }
 
   private eagerMcpServersForLaunch(
@@ -1762,85 +753,6 @@ export class SessionBridgeManager {
     s.apiInstructionsVersion++
   }
 
-  private isApiInstructionsDirty(s: BridgeSession): boolean {
-    return s.apiInstructionsVersion > s.deliveredApiInstructionsVersion
-  }
-
-  private hasLiveApiInstructionsEndpoint(): boolean {
-    return typeof (this.ctx.session as any)?.instructions?.entry?.list === "function"
-  }
-
-  private async fetchLiveApiInstructions(
-    s: BridgeSession,
-  ): Promise<ReadonlyMap<string, string> | undefined> {
-    const listFn = (this.ctx.session as any)?.instructions?.entry?.list
-    if (typeof listFn !== "function") return undefined
-    try {
-      const res = await Effect.runPromise(listFn({ sessionID: s.sessionID as any }))
-      const rawEntries = Array.isArray(res)
-        ? res
-        : Array.isArray((res as any)?.data)
-          ? (res as any).data
-          : undefined
-      if (!rawEntries) return undefined
-      return normalizeApiInstructionEntries(rawEntries)
-    } catch {
-      return undefined
-    }
-  }
-
-  private async resolveCurrentApiInstructions(
-    s: BridgeSession,
-  ): Promise<{ readonly entries: ReadonlyMap<string, string>; readonly fromLiveList: boolean }> {
-    if (!s.codeModeEnabled) return { entries: new Map(), fromLiveList: false }
-    const live = await this.fetchLiveApiInstructions(s)
-    if (live !== undefined) return { entries: live, fromLiveList: true }
-    return {
-      entries: s.contextSnapshot?.initialApiInstructions ?? new Map(),
-      fromLiveList: false,
-    }
-  }
-
-  /**
-   * Pre-warmed 0-turn ACP sessions are created before Turn 1's `context` hook
-   * delivers `api/*` entries (or before an `entry.put` lands prior to Turn 1).
-   * Refreshing a 0-turn session in-place ensures Turn 1 receives the full
-   * `api/*` block via `_meta.antigravity.systemPrompt.append` without ever
-   * tearing down an active multi-turn session.
-   */
-  private needsWarmZeroTurnApiRefresh(s: BridgeSession): boolean {
-    if (!s.codeModeEnabled) return false
-    if (s.acpSessionHasDispatchedPrompt) return false
-    if (!this.procSupportsSystemPromptAppend(s.proc)) return false
-    if (this.isApiInstructionsDirty(s)) return true
-    if (s.deliveredApiFromLiveList) return false
-    const snapApi = s.contextSnapshot?.initialApiInstructions
-    if (!snapApi || snapApi.size === 0) return false
-    return !apiInstructionHashesEqual(hashApiInstructionEntries(snapApi), s.deliveredApiHashes)
-  }
-
-  private systemPromptAppendForSession(
-    s: BridgeSession,
-    proc: AcpProcess,
-    apiInstructions?: ReadonlyMap<string, string>,
-  ): string | undefined {
-    if (!s.codeModeEnabled) return undefined
-    if (!this.procSupportsSystemPromptAppend(proc)) return undefined
-    const parts: string[] = []
-    // Place host `api/*` context instructions before the Code Mode catalog so
-    // high-priority host guidance is not buried behind a large tool catalog.
-    const apiText = renderApiInstructionsAppend(
-      apiInstructions ?? s.contextSnapshot?.initialApiInstructions,
-    )
-    if (apiText) parts.push(apiText)
-    const catalog = s.contextSnapshot?.effectiveCodeModeCatalog
-    if (catalog) parts.push(catalog)
-    if (s.contextSnapshot?.mcpDescriptors.some((d) => d.name === "subagent")) {
-      parts.push(CODE_MODE_SUBAGENT_GUIDANCE)
-    }
-    return parts.length > 0 ? parts.join("\n\n") : undefined
-  }
-
   updateContextSnapshot(
     sessionID: string,
     input: {
@@ -1854,96 +766,14 @@ export class SessionBridgeManager {
   ): void {
     const s = this.getOrCreateSession(sessionID)
     s.runInLocation = input.runInLocation
-    // Fingerprint keys AND descriptions AND schemas: a same-keyed tool whose
-    // description or input schema changed must rebuild the descriptors.
-    const toolSignature = Object.entries(input.tools)
-      .map(([name, info]) => {
-        let schema: string
-        try {
-          const stringified = JSON.stringify(info.input ?? null)
-          schema = typeof stringified === "string" ? stringified : String(typeof info.input)
-        } catch {
-          schema = String(typeof info.input)
-        }
-        return `${name}\0${info.description ?? ""}\0${schema}`
-      })
-      .sort()
-      .join("\0")
-    const resolved = this.resolveEffectivePassthroughMcps(s.cwd)
-    const { serverNames, prefixes: excludedMcpPrefixes, signature } = this.buildExcludedMcpPrefixes(
-      s.codeModeEnabled,
-      resolved,
-    )
-    const rawCodeModeCatalog =
-      s.codeModeEnabled && input.codeModeCatalog?.trim() ? input.codeModeCatalog.trim() : undefined
-    const initialApiInstructions =
-      s.codeModeEnabled && input.apiInstructions && input.apiInstructions.size > 0
-        ? new Map(input.apiInstructions)
-        : undefined
-    const apiSig = apiInstructionsSignature(initialApiInstructions)
-    const useFallbackSummary = s.systemPromptAppendSupported === false
-    const dedupFilterSignature = `${s.codeModeEnabled ? "code" : "pure"}:${signature}:${useFallbackSummary ? "fb" : "sp"}`
-    const prev = s.contextSnapshot
-    if (
-      prev &&
-      prev.systemText === input.systemText &&
-      prev.agent === input.agent &&
-      prev.toolSignature === toolSignature &&
-      prev.dedupFilterSignature === dedupFilterSignature &&
-      prev.rawCodeModeCatalog === rawCodeModeCatalog &&
-      prev.apiInstructionsSignature === apiSig
-    ) {
-      return
-    }
-    const effectiveCodeModeCatalog = this.computeEffectiveCodeModeCatalog(
-      s.codeModeEnabled,
-      rawCodeModeCatalog,
-      serverNames,
-    )
-    const codeModeFallbackSummary =
-      useFallbackSummary && effectiveCodeModeCatalog
-        ? summarizeCodeModeNamespaces(effectiveCodeModeCatalog)
-        : undefined
-    const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(
-      input.tools,
-      excludedMcpPrefixes,
-      !s.codeModeEnabled,
-      codeModeFallbackSummary,
-    )
-    s.contextSnapshot = {
-      systemText: input.systemText,
-      agent: input.agent,
-      toolSignature,
-      dedupFilterSignature,
-      ...(rawCodeModeCatalog ? { rawCodeModeCatalog } : {}),
-      ...(effectiveCodeModeCatalog ? { effectiveCodeModeCatalog } : {}),
-      ...(codeModeFallbackSummary ? { codeModeFallbackSummary } : {}),
-      ...(initialApiInstructions ? { initialApiInstructions } : {}),
-      apiInstructionsSignature: apiSig,
-      tools: input.tools,
-      mcpDescriptors,
-      mcpSafeToOriginal,
-    }
-    // Self-heal if OpenCode's `input.system` `api/*` snapshot changed on an
-    // already-dispatched ACP session (e.g. OpenCode advanced its instruction
-    // epoch after compaction, or a `session.instructions.updated` event was
-    // missed). Bumping the dirty counter triggers a live `entry.list` check on
-    // the next turn without letting stale same-epoch `initial_values` regress
-    // mid-epoch deltas.
-    if (
-      s.codeModeEnabled &&
-      s.acpSessionHasDispatchedPrompt &&
-      (prev ? prev.apiInstructionsSignature !== apiSig : apiSig.length > 0)
-    ) {
-      s.apiInstructionsVersion++
-    }
+    applyContextSnapshotUpdate(this.mcpPassthroughHost, s, input)
   }
 
   /** Returns original OpenCode tool names currently relayed through the `oc` MCP bridge. */
   getRelayedToolNames(sessionID: string): string[] {
     const s = this.sessions.get(sessionID)
     if (!s) return []
-    this.ensureFreshDescriptors(s)
+    ensureFreshDescriptors(this.mcpPassthroughHost, s)
     const snap = s.contextSnapshot
     if (!snap) return []
     return [...snap.mcpSafeToOriginal.values()]
@@ -2225,55 +1055,15 @@ export class SessionBridgeManager {
    * Also clears persisted storage when the session is not yet loaded in memory
    * so a post-restart revert cannot resume the pre-revert ACP session.
    */
-  private async snapshotRevertForkBaseline(
-    sessionID: string,
-    existing?: BridgeSession,
-  ): Promise<{ readonly storedId?: string; readonly baseline?: RevertForkBaseline }> {
-    if (existing?.acpSessionId) {
-      const hasBaseline =
-        existing.baselineApiHashes !== undefined || existing.baselineCodeModeCatalog !== undefined
-      return {
-        storedId: existing.acpSessionId,
-        baseline: hasBaseline
-          ? {
-              acpSessionId: existing.acpSessionId,
-              ...(existing.baselineApiHashes !== undefined
-                ? { baselineApiHashes: { ...existing.baselineApiHashes } }
-                : {}),
-              ...(existing.baselineCodeModeCatalog !== undefined
-                ? { baselineCodeModeCatalog: existing.baselineCodeModeCatalog }
-                : {}),
-            }
-          : undefined,
-      }
-    }
-    const storedId = await this.runStorageGet(sessionID)
-    if (!storedId) return {}
-    const persistedSync = await this.readPersistedContextSyncState(sessionID)
-    const hasBaseline =
-      persistedSync?.acpSessionId === storedId &&
-      (persistedSync.baselineApiHashes !== undefined ||
-        persistedSync.baselineCodeModeCatalog !== undefined)
-    return {
-      storedId,
-      baseline: hasBaseline
-        ? {
-            acpSessionId: storedId,
-            ...(persistedSync!.baselineApiHashes !== undefined
-              ? { baselineApiHashes: persistedSync!.baselineApiHashes }
-              : {}),
-            ...(persistedSync!.baselineCodeModeCatalog !== undefined
-              ? { baselineCodeModeCatalog: persistedSync!.baselineCodeModeCatalog }
-              : {}),
-          }
-        : undefined,
-    }
-  }
-
   async handleSessionRevert(sessionID: string): Promise<void> {
     if (!sessionID || this.disposed) return
     const existing = this.sessions.get(sessionID)
-    const snap = await this.snapshotRevertForkBaseline(sessionID, existing)
+    const snap = await snapshotRevertForkBaseline(
+      this.ctx,
+      (sid) => this.runStorageGet(sid),
+      sessionID,
+      existing,
+    )
     if (!existing) {
       await this.runStorageRemove(sessionID)
       if (snap.storedId && !this.disposed) {
@@ -2329,7 +1119,7 @@ export class SessionBridgeManager {
     if (cur) {
       cur.cwd = dir
       cur.pendingFreshHandoff = true
-      this.ensureFreshDescriptors(cur)
+      ensureFreshDescriptors(this.mcpPassthroughHost, cur)
       this.notifyChanged(sessionID)
     }
   }
@@ -2366,7 +1156,7 @@ export class SessionBridgeManager {
     s.acpToolsSignature = undefined
     s.systemPromptAppendSupported = undefined
     s.acpAttachedServerNames = undefined
-    this.clearContextSyncState(s, { preservePendingLegacy: opts?.preservePendingLegacy })
+    clearContextSyncState(s, { preservePendingLegacy: opts?.preservePendingLegacy })
     s.acpSessionHasDispatchedPrompt = undefined
     s.nativeCompactSupported = undefined
     s.nativeUsageSupported = undefined
@@ -2470,363 +1260,24 @@ export class SessionBridgeManager {
     }
     this.availableMcpConfigs = next
     for (const s of this.sessions.values()) {
-      this.ensureFreshDescriptors(s)
+      ensureFreshDescriptors(this.mcpPassthroughHost, s)
     }
-    this.syncHttpProxyTargets()
+    syncHttpProxyTargets(this.mcpPassthroughHost)
     for (const sid of this.sessions.keys()) {
       this.notifyChanged(sid)
     }
   }
 
-  private safeDiscoverAgyMcps(cwd: string): DiscoveredAgyMcpServers {
-    try {
-      if (this.discoverAgyMcpsOverride) {
-        const discovered = this.discoverAgyMcpsOverride(cwd)
-        if (!Array.isArray(discovered)) return { active: [], disabled: [] }
-        const active: AgyMcpServerDescriptor[] = []
-        const disabled: AgyMcpServerDescriptor[] = []
-        for (const srv of discovered) {
-          if (srv.disabled === true) disabled.push(srv)
-          else active.push(srv)
-        }
-        return { active, disabled }
-      }
-      return discoverAgyMcpServers({ cwd })
-    } catch {
-      return { active: [], disabled: [] }
-    }
-  }
-
-  private buildExcludedMcpPrefixes(
-    codeModeEnabled: boolean,
-    resolved: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
-  ): {
-    readonly serverNames: ReadonlySet<string>
-    readonly prefixes: Set<string>
-    readonly signature: string
-  } {
-    const serverNames = new Set<string>()
-    if (!codeModeEnabled) {
-      // Pure ACP: never relay OpenCode MCP tools through `oc`; direct MCP
-      // passthrough stays strictly governed by `mcpPassthroughMode` -> `mcpServers`.
-      for (const name of this.availableMcpConfigs.keys()) {
-        serverNames.add(name)
-      }
-    } else {
-      // Code Mode: exclude any MCP server directly passed through in `mcpServers`
-      // (prevents double-injection across manual/dedup/all modes), and in `dedup`
-      // mode also exclude servers already active in `agy`.
-      // Servers whose HTTP proxy reported `401 auth required` are NOT excluded so
-      // OpenCode's authenticated `oc` relay still exposes them instead of dropping
-      // them from both sides.
-      for (const name of resolved.effectiveNames) {
-        if (!this.mcpRelay.isHttpProxyAuthRequired(name)) {
-          serverNames.add(name)
-        }
-      }
-      if (resolved.mode === "dedup") {
-        for (const name of resolved.duplicateServerNames) {
-          serverNames.add(name)
-        }
-      }
-    }
-
-    const prefixes = new Set<string>()
-    for (const name of [...serverNames].sort()) {
-      prefixes.add(`${name}_`)
-      const sanitizedHyphen = name.replace(/[^a-zA-Z0-9_-]/g, "_")
-      if (sanitizedHyphen && sanitizedHyphen !== name) {
-        prefixes.add(`${sanitizedHyphen}_`)
-      }
-      const sanitizedUnderscore = name.replace(/[^a-zA-Z0-9_]/g, "_")
-      if (sanitizedUnderscore && sanitizedUnderscore !== name) {
-        prefixes.add(`${sanitizedUnderscore}_`)
-      }
-    }
-    return { serverNames, prefixes, signature: [...prefixes].sort().join("\0") }
-  }
-
-  private shouldMountOcRelay(s: BridgeSession): boolean {
-    if (s.codeModeEnabled) return true
-    return (s.contextSnapshot?.mcpDescriptors.length ?? 0) > 0
-  }
-
-  private isOcRelayToolName(s: BridgeSession, toolName: string): boolean {
-    const prefix = "mcp_oc_"
-    return toolName.startsWith(prefix) &&
-      this.shouldMountOcRelay(s) &&
-      s.contextSnapshot?.mcpSafeToOriginal.has(toolName.slice(prefix.length)) === true
-  }
-
-  /**
-   * Returns true when an ACP tool call targets our loopback `oc` MCP relay —
-   * either directly via an eager `mcp_oc_<tool>` declaration or via `agy`'s
-   * lazy MCP meta-tool `call_mcp_tool(ServerName: "oc", ToolName: "<tool>")`.
-   *
-   * Recognizing the lazy `call_mcp_tool` form is essential to avoid a circular
-   * deadlock where `acp_call_mcp_tool` sits in `turn.activeNativeTools` while
-   * `tryFlushToolCalls` waits for blocking native tools to settle before
-   * dispatching the relayed tool call (`openchamber_render`, `openchamber_secret`,
-   * `openchamber_workflow`, `skill`, etc.) to OpenCode.
-   */
-  private isOcRelayToolCall(
-    s: BridgeSession,
-    toolName: string,
-    rawInput?: unknown,
-  ): boolean {
-    if (this.isOcRelayToolName(s, toolName)) return true
-    if (toolName.trim().toLowerCase() !== "call_mcp_tool" || !this.shouldMountOcRelay(s)) {
-      return false
-    }
-    if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
-      return false
-    }
-    const input = rawInput as Record<string, unknown>
-    const serverName = input.ServerName ?? input.serverName ?? input.server_name
-    const targetTool = input.ToolName ?? input.toolName ?? input.tool_name
-    return (
-      typeof serverName === "string" &&
-      serverName.trim() === "oc" &&
-      typeof targetTool === "string" &&
-      s.contextSnapshot?.mcpSafeToOriginal.has(targetTool.trim()) === true
-    )
-  }
-
-  private hasActiveHttpPassthrough(
-    resolved: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
-  ): boolean {
-    return resolved.activeAcpServers.some((srv) => "type" in srv && srv.type === "http")
-  }
-
-  private syncHttpProxyTargets(
-    preResolvedCwd?: string,
-    preResolved?: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
-  ): void {
-    const activeNames = new Set<string>()
-    const cwds = new Set<string>()
-    if (preResolvedCwd) cwds.add(preResolvedCwd)
-    for (const s of this.sessions.values()) {
-      cwds.add(s.cwd)
-    }
-    if (cwds.size === 0) {
-      cwds.add(this.defaultCwd)
-    }
-
-    const relayStarted = this.mcpRelay.isStarted()
-    for (const cwd of cwds) {
-      const resolved =
-        preResolved && preResolvedCwd === cwd
-          ? preResolved
-          : this.resolveEffectivePassthroughMcps(cwd)
-      for (const srv of resolved.activeAcpServers) {
-        if ("type" in srv && srv.type === "http") {
-          activeNames.add(srv.name)
-          if (relayStarted) {
-            this.mcpRelay.registerHttpProxy(srv.name, {
-              url: srv.url,
-              headers: srv.headers,
-            })
-          }
-        }
-      }
-    }
-    this.mcpRelay.syncHttpProxies(activeNames)
-  }
-
-  private resolveEffectivePassthroughMcps(cwd: string): {
-    readonly mode: AcpMcpPassthroughMode
-    readonly agyServers: readonly AgyMcpServerDescriptor[]
-    readonly entries: ReadonlyArray<{
-      readonly name: string
-      readonly config: OpenCodeMcpServerConfig
-      readonly disabled: boolean
-      readonly duplicateOf?: AgyMcpDuplicateMatch
-      readonly skippedByDedup: boolean
-      readonly effectiveEnabled: boolean
-      readonly manualSelected: boolean
-      readonly acpServer?: AcpMcpServer
-    }>
-    readonly activeAcpServers: readonly AcpMcpServer[]
-    readonly effectiveNames: readonly string[]
-    readonly duplicateServerNames: ReadonlySet<string>
-  } {
-    const mode = this.mcpPassthroughMode
-    const discoveredAgy = this.safeDiscoverAgyMcps(cwd)
-    const agyServers = discoveredAgy.active
-    const agyDisabledServers = discoveredAgy.disabled
-    const entries: Array<{
-      readonly name: string
-      readonly config: OpenCodeMcpServerConfig
-      readonly disabled: boolean
-      readonly duplicateOf?: AgyMcpDuplicateMatch
-      readonly skippedByDedup: boolean
-      readonly effectiveEnabled: boolean
-      readonly manualSelected: boolean
-      readonly acpServer?: AcpMcpServer
-    }> = []
-    const activeAcpServers: AcpMcpServer[] = []
-    const effectiveNames: string[] = []
-    const duplicateServerNames = new Set<string>()
-
-    for (const [name, config] of [...this.availableMcpConfigs.entries()].sort(([a], [b]) =>
-      a.localeCompare(b),
-    )) {
-      const disabled = config.disabled === true
-      const duplicateOf =
-        findDuplicateAgyMcp(name, config, agyServers) ??
-        findDuplicateAgyMcp(name, config, agyDisabledServers)
-      // Only exclude servers actively running in `agy` from Code Mode / `oc`
-      // relay; servers explicitly disabled in `agy` are skipped from direct
-      // passthrough in `dedup` mode (preventing backflow/budget blowup) while
-      // staying reachable on demand inside Code Mode `execute`.
-      if (!disabled && duplicateOf && !duplicateOf.disabledInAgy) {
-        duplicateServerNames.add(name)
-      }
-      const manualSelected = this.passthroughMcpNames.has(name)
-      const skippedByDedup = !disabled && mode === "dedup" && duplicateOf !== undefined
-      const effectiveEnabled =
-        !disabled &&
-        (mode === "all"
-          ? true
-          : mode === "dedup"
-            ? duplicateOf === undefined
-            : mode === "manual"
-              ? manualSelected
-              : false)
-      const acpServer = effectiveEnabled ? toAcpMcpServer(name, config) : undefined
-      if (acpServer) {
-        activeAcpServers.push(acpServer)
-        effectiveNames.push(name)
-      }
-      entries.push({
-        name,
-        config,
-        disabled,
-        ...(duplicateOf ? { duplicateOf } : {}),
-        skippedByDedup,
-        effectiveEnabled,
-        manualSelected,
-        ...(acpServer ? { acpServer } : {}),
-      })
-    }
-
-    return {
-      mode,
-      agyServers,
-      entries,
-      activeAcpServers,
-      effectiveNames,
-      duplicateServerNames,
-    }
-  }
-
-  private ensureFreshDescriptors(
-    s: BridgeSession,
-    preResolved?: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
-  ): void {
-    const snap = s.contextSnapshot
-    if (!snap) return
-    const resolved = preResolved ?? this.resolveEffectivePassthroughMcps(s.cwd)
-    const { serverNames, prefixes, signature } = this.buildExcludedMcpPrefixes(
-      s.codeModeEnabled,
-      resolved,
-    )
-    const useFallbackSummary = s.systemPromptAppendSupported === false
-    const filterKey = `${s.codeModeEnabled ? "code" : "pure"}:${signature}:${useFallbackSummary ? "fb" : "sp"}`
-    if (snap.dedupFilterSignature === filterKey) return
-    const effectiveCodeModeCatalog = this.computeEffectiveCodeModeCatalog(
-      s.codeModeEnabled,
-      snap.rawCodeModeCatalog,
-      serverNames,
-    )
-    const codeModeFallbackSummary =
-      useFallbackSummary && effectiveCodeModeCatalog
-        ? summarizeCodeModeNamespaces(effectiveCodeModeCatalog)
-        : undefined
-    const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(
-      snap.tools,
-      prefixes,
-      !s.codeModeEnabled,
-      codeModeFallbackSummary,
-    )
-    const initialApiInstructions =
-      s.codeModeEnabled && snap.initialApiInstructions && snap.initialApiInstructions.size > 0
-        ? snap.initialApiInstructions
-        : undefined
-    const nextSnap: SessionContextSnapshot = {
-      systemText: snap.systemText,
-      agent: snap.agent,
-      toolSignature: snap.toolSignature,
-      dedupFilterSignature: filterKey,
-      ...(snap.rawCodeModeCatalog ? { rawCodeModeCatalog: snap.rawCodeModeCatalog } : {}),
-      ...(effectiveCodeModeCatalog ? { effectiveCodeModeCatalog } : {}),
-      ...(codeModeFallbackSummary ? { codeModeFallbackSummary } : {}),
-      ...(initialApiInstructions ? { initialApiInstructions } : {}),
-      apiInstructionsSignature: apiInstructionsSignature(initialApiInstructions),
-      tools: snap.tools,
-      mcpDescriptors,
-      mcpSafeToOriginal,
-    }
-    s.contextSnapshot = nextSnap
-  }
-
   async loadPersistedPassthroughMcps(): Promise<void> {
-    if (this.passthroughLoadPromise === null) return
-    if (!this.passthroughLoadPromise) {
-      const p = (async () => {
-        try {
-          const rawV2 = await Effect.runPromise(this.ctx.storage.get(PASSTHROUGH_MCP_STORAGE_KEY))
-          if (rawV2 && typeof rawV2 === "object" && !Array.isArray(rawV2)) {
-            const rec = rawV2 as { readonly mode?: unknown; readonly servers?: unknown }
-            const parsedMode = parseMcpPassthroughMode(rec.mode)
-            if (parsedMode) {
-              this.mcpPassthroughMode = parsedMode
-            }
-            if (Array.isArray(rec.servers)) {
-              this.passthroughMcpNames = new Set(
-                rec.servers.filter(
-                  (item): item is string => typeof item === "string" && item.trim().length > 0,
-                ),
-              )
-            }
-          } else {
-            // Seamless read migration from legacy v1 `string[]` storage.
-            const rawV1 = await Effect.runPromise(
-              this.ctx.storage.get(PASSTHROUGH_MCP_STORAGE_KEY_V1),
-            )
-            if (Array.isArray(rawV1)) {
-              this.passthroughMcpNames = new Set(
-                rawV1.filter(
-                  (item): item is string => typeof item === "string" && item.trim().length > 0,
-                ),
-              )
-            }
-          }
-        } catch {}
-        this.passthroughLoadPromise = null
-      })()
-      this.passthroughLoadPromise = p
-    }
-    await this.passthroughLoadPromise
-  }
-
-  private async persistPassthroughMcps(): Promise<void> {
-    try {
-      await Effect.runPromise(
-        this.ctx.storage.set(PASSTHROUGH_MCP_STORAGE_KEY, {
-          mode: this.mcpPassthroughMode,
-          servers: [...this.passthroughMcpNames].sort(),
-        }),
-      )
-    } catch {}
+    await runLoadPersistedPassthroughMcps(this.mcpPassthroughHost)
   }
 
   private async applyPassthroughMutation(sessionID: string): Promise<void> {
-    await this.persistPassthroughMcps()
+    await persistPassthroughMcps(this.mcpPassthroughHost)
     for (const s of this.sessions.values()) {
-      this.ensureFreshDescriptors(s)
+      ensureFreshDescriptors(this.mcpPassthroughHost, s)
     }
-    this.syncHttpProxyTargets()
+    syncHttpProxyTargets(this.mcpPassthroughHost)
     const s = this.sessions.get(sessionID)
     if (s && (s.proc || s.startLock || s.acpSessionId)) {
       await this.softResetForHandoff(sessionID)
@@ -2881,92 +1332,6 @@ export class SessionBridgeManager {
       await this.applyPassthroughMutation(sessionID)
     }
     return this.getState(sessionID)
-  }
-
-  private buildMcpServersForSession(
-    cwd: string,
-    mountOcRelay: boolean,
-    relayUrl: string,
-    preResolved?: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
-  ): AcpMcpServer[] {
-    const servers: AcpMcpServer[] = []
-    const seen = new Set<string>()
-    if (mountOcRelay && relayUrl) {
-      seen.add("oc")
-      servers.push({
-        type: "http",
-        name: "oc",
-        url: relayUrl,
-        headers: this.mcpRelay.authHeaders(),
-      })
-    }
-    const resolved = preResolved ?? this.resolveEffectivePassthroughMcps(cwd)
-    const relayStarted = this.mcpRelay.isStarted()
-    for (const srv of resolved.activeAcpServers) {
-      if (seen.has(srv.name)) continue
-      seen.add(srv.name)
-      if ("type" in srv && srv.type === "http" && relayStarted) {
-        const proxyUrl = this.mcpRelay.registerHttpProxy(srv.name, {
-          url: srv.url,
-          headers: srv.headers,
-        })
-        servers.push({
-          type: "http",
-          name: srv.name,
-          url: proxyUrl,
-          headers: this.mcpRelay.authHeaders(),
-        })
-      } else {
-        servers.push(srv)
-      }
-    }
-    this.syncHttpProxyTargets(cwd, resolved)
-    return servers
-  }
-
-  private acpToolsSignatureForSession(s: BridgeSession): string {
-    const resolved = this.resolveEffectivePassthroughMcps(s.cwd)
-    this.ensureFreshDescriptors(s, resolved)
-    const base = acpToolsSignatureFor(s)
-    const excludedSig = s.codeModeEnabled
-      ? this.buildExcludedMcpPrefixes(true, resolved).signature
-      : ""
-    const passthrough = resolved.activeAcpServers.map((srv) => JSON.stringify(srv)).join("\0")
-    const parts = [base, `mcpMode:${resolved.mode}`]
-    if (excludedSig) parts.push(`excl:${excludedSig}`)
-    if (passthrough) parts.push(`mcp:${passthrough}`)
-    return parts.join("\0")
-  }
-
-  /**
-   * Computes the Code Mode catalog that reflects what the *live* ACP session
-   * can actually call right now. Servers merely desired for a future launch are
-   * not excluded yet, so their namespaces stay reachable inside `execute` and
-   * can be advertised via an in-band catalog delta without destroying history.
-   */
-  private liveCodeModeCatalogForSession(
-    s: BridgeSession,
-    preResolved?: ReturnType<SessionBridgeManager["resolveEffectivePassthroughMcps"]>,
-  ): string | undefined {
-    if (!s.codeModeEnabled) return undefined
-    const raw = s.contextSnapshot?.rawCodeModeCatalog
-    if (!raw) return undefined
-    const resolved = preResolved ?? this.resolveEffectivePassthroughMcps(s.cwd)
-    const excluded = new Set<string>(resolved.duplicateServerNames)
-    for (const name of s.acpAttachedServerNames ?? []) {
-      if (!this.mcpRelay.isHttpProxyAuthRequired(name)) excluded.add(name)
-    }
-    return this.computeEffectiveCodeModeCatalog(true, raw, excluded)
-  }
-
-  private canSoftAcceptAcpToolDrift(s: BridgeSession): boolean {
-    return (
-      s.codeModeEnabled === true &&
-      s.acpSessionHasDispatchedPrompt === true &&
-      Boolean(s.acpSessionId) &&
-      Boolean(s.proc) &&
-      !s.proc!.isClosed
-    )
   }
 
   private async resolveSessionExtraDirs(cwd: string): Promise<string[]> {
@@ -3055,7 +1420,7 @@ export class SessionBridgeManager {
           ...(processPerSession ? { processPerSession: true } : {}),
           ...(extraDirs.length > 0 ? { extraDirs } : {}),
           onUpdate: (sid, update) => {
-            this.recordProcAvailableCompact(proc, sid, update)
+            recordProcAvailableCompact(this.procAvailableCommandsBySession, proc, sid, update)
             const owner = holder.owner
             if (owner?.proc === proc && owner.acpSessionId === sid) this.handleAcpUpdate(owner, update)
           },
@@ -3084,7 +1449,7 @@ export class SessionBridgeManager {
         try {
           await proc.initialize()
           if (this.disposed) throw new PluginDisposedError()
-          if (!processPerSession && this.procNeedsProcessPerSessionFallback(proc)) {
+          if (!processPerSession && procNeedsProcessPerSessionFallback(proc)) {
             this.legacyHttpMcpFallback = true
             await this.disposeSupersededProc(proc)
             return spawnWarmProc(true)
@@ -3236,9 +1601,9 @@ export class SessionBridgeManager {
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
     const cwd = s?.cwd ?? this.defaultCwd
-    const resolved = this.resolveEffectivePassthroughMcps(cwd)
+    const resolved = resolveEffectivePassthroughMcps(this.mcpPassthroughHost, cwd)
     if (s) {
-      this.ensureFreshDescriptors(s, resolved)
+      ensureFreshDescriptors(this.mcpPassthroughHost, s, resolved)
     }
     const availableMcpServers: AcpMcpServerSummary[] = resolved.entries.map((entry) => ({
       name: entry.name,
@@ -3313,7 +1678,7 @@ export class SessionBridgeManager {
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
-    this.ensureFreshDescriptors(s)
+    ensureFreshDescriptors(this.mcpPassthroughHost, s)
     // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
     await this.resetSession(sessionID)
     s.pendingFreshHandoff = true
@@ -3421,7 +1786,7 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
         s.contextUsage = undefined
-        this.clearNativeCompactState(s)
+        clearNativeCompactState(s)
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -3472,76 +1837,6 @@ export class SessionBridgeManager {
     })
   }
 
-  private clearNativeCompactState(s: BridgeSession): void {
-    s.nativeCompactSupported = undefined
-    s.nativeUsageSupported = undefined
-    s.pendingNativeCompact = undefined
-    s.pendingCompactHandoff = undefined
-    s.hasPromptSinceLastCompact = undefined
-    s.unobservedCompactionSummaryFp = undefined
-    s.unobservedCompactionDeferred = undefined
-    s.lastNativeCompactFailedAt = undefined
-  }
-
-  private extractAvailableCommandNames(update: AcpSessionUpdate): ReadonlySet<string> | undefined {
-    if (update.sessionUpdate !== "available_commands_update") return undefined
-    const rawCommands = update.availableCommands ?? update.available_commands
-    if (!Array.isArray(rawCommands)) return undefined
-    const names = new Set<string>()
-    for (const cmd of rawCommands) {
-      if (cmd && typeof cmd === "object" && typeof cmd.name === "string") {
-        const normalized = cmd.name.trim().replace(/^\//, "").toLowerCase()
-        if (normalized) names.add(normalized)
-      }
-    }
-    return names
-  }
-
-  private recordProcAvailableCompact(
-    proc: AcpProcess,
-    acpSessionId: string,
-    update: AcpSessionUpdate,
-  ): void {
-    const names = this.extractAvailableCommandNames(update)
-    if (!names) return
-    let bySession = this.procAvailableCommandsBySession.get(proc)
-    if (!bySession) {
-      bySession = new Map<string, ReadonlySet<string>>()
-      this.procAvailableCommandsBySession.set(proc, bySession)
-    }
-    bySession.set(acpSessionId, names)
-  }
-
-  private canRunNativeCompact(s: BridgeSession, proc: AcpProcess | undefined): boolean {
-    if (s.nativeCompactSupported === true) return true
-    if (s.nativeCompactSupported === false) return false
-    if (proc && s.acpSessionId) {
-      const observed = this.procAvailableCommandsBySession.get(proc)?.get(s.acpSessionId)
-      if (observed) return observed.has("compact")
-    }
-    if (!proc) return false
-    if (typeof (proc as any).supportsNativeCompactVersion === "function") {
-      return Boolean((proc as any).supportsNativeCompactVersion())
-    }
-    const ver = (proc as any).agentVersion
-    return typeof ver === "string" && isAgyVersionAtLeast(ver, MIN_AGY_NATIVE_COMPACT_VERSION)
-  }
-
-  private canRunNativeUsage(s: BridgeSession, proc: AcpProcess | undefined): boolean {
-    if (s.nativeUsageSupported === true) return true
-    if (s.nativeUsageSupported === false) return false
-    if (proc && s.acpSessionId) {
-      const observed = this.procAvailableCommandsBySession.get(proc)?.get(s.acpSessionId)
-      if (observed) return observed.has("usage")
-    }
-    if (!proc) return false
-    if (typeof (proc as any).supportsNativeUsageVersion === "function") {
-      return Boolean((proc as any).supportsNativeUsageVersion())
-    }
-    const ver = (proc as any).agentVersion
-    return typeof ver === "string" && isAgyVersionAtLeast(ver, MIN_AGY_NATIVE_USAGE_VERSION)
-  }
-
   /**
    * Runs `agy acp`'s built-in `/usage` command (`agy >= 1.5.31`) against an
    * already-live, idle ACP session without making a model call. Returns live
@@ -3553,302 +1848,7 @@ export class SessionBridgeManager {
     sessionID: string,
     options?: { readonly timeoutMs?: number },
   ): Promise<{ readonly markdown: string; readonly summary: string } | null> {
-    if (this.disposed) return null
-    const s = this.sessions.get(sessionID)
-    if (!s || this.isSessionBusy(s)) {
-      return null
-    }
-    const proc = s.proc
-    const acpSessionId = s.acpSessionId
-    if (!proc || proc.isClosed || !acpSessionId) return null
-    if (!this.canRunNativeUsage(s, proc)) return null
-
-    const generation = s.startGeneration
-    let releaseUsage!: () => void
-    const gate = new Promise<void>((resolve) => {
-      releaseUsage = resolve
-    })
-    const capture: string[] = []
-    s.nativeUsagePromise = gate
-    s.nativeUsageCapture = capture
-    s.foregroundCount = (s.foregroundCount ?? 0) + 1
-    try {
-      await proc.prompt(acpSessionId, [{ type: "text", text: "/usage" }], {
-        timeoutMs: options?.timeoutMs ?? 15_000,
-      })
-      if (this.disposed || s.startGeneration !== generation || s.acpSessionId !== acpSessionId) {
-        return null
-      }
-      const rawText = capture.join("").trim()
-      if (!rawText) return null
-      const planTier = this.getPlanTier()
-      return {
-        markdown: formatNativeUsageMarkdown(rawText, planTier),
-        summary: formatNativeUsageSummary(rawText, planTier),
-      }
-    } catch (err) {
-      if ((err as any)?.acpTimeout && !proc.isClosed) {
-        try {
-          proc.notifyCancel(acpSessionId)
-        } catch {}
-      }
-      if (isAcpSessionNotFound(err)) {
-        this.markAcpSessionLost(s, { proc, acpSessionId, generation })
-      }
-      return null
-    } finally {
-      if (s.nativeUsageCapture === capture) s.nativeUsageCapture = undefined
-      s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
-      if (s.nativeUsagePromise === gate) s.nativeUsagePromise = undefined
-      releaseUsage()
-    }
-  }
-
-  private isNativeCompactInFailureBackoff(s: BridgeSession): boolean {
-    if (s.lastNativeCompactFailedAt === undefined) return false
-    return Date.now() - s.lastNativeCompactFailedAt < this.nativeCompactRetryCooldownMs
-  }
-
-  private suppressInputOccupancy(usage: LanguageModelV3Usage): LanguageModelV3Usage {
-    return {
-      inputTokens: {
-        total: 0,
-        noCache: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-      },
-      outputTokens: usage.outputTokens,
-    }
-  }
-
-  private async waitForCompactingBarrier(
-    s: BridgeSession,
-    abortSignal?: AbortSignal,
-  ): Promise<void> {
-    for (const inFlight of [s.compactingPromise, s.nativeUsagePromise]) {
-      if (!inFlight) continue
-      let timer: ReturnType<typeof setTimeout> | undefined
-      let onAbort: (() => void) | undefined
-      try {
-        await Promise.race([
-          inFlight.catch(() => {}),
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, NATIVE_COMPACT_TIMEOUT_MS + 1_000)
-            timer.unref?.()
-          }),
-          ...(abortSignal
-            ? [
-                new Promise<void>((_, reject) => {
-                  if (abortSignal.aborted) {
-                    reject(abortSignal.reason ?? new Error("Aborted"))
-                    return
-                  }
-                  onAbort = () => reject(abortSignal.reason ?? new Error("Aborted"))
-                  abortSignal.addEventListener("abort", onAbort, { once: true })
-                }),
-              ]
-            : []),
-        ])
-      } finally {
-        if (timer) clearTimeout(timer)
-        if (abortSignal && onAbort) {
-          try {
-            abortSignal.removeEventListener("abort", onAbort)
-          } catch {}
-        }
-      }
-    }
-  }
-
-  /**
-   * Runs `agy acp`'s built-in `/compact` slash command against the live ACP
-   * session (when supported by `agy >= 1.3.5` / advertised via
-   * `available_commands_update`). Must only be called when `!s.activeTurn`.
-   */
-  private async runNativeCompact(
-    s: BridgeSession,
-    options?: { readonly modelID?: string; readonly variant?: string },
-  ): Promise<{
-    readonly compactedNative: boolean
-    readonly summary?: string
-    readonly unsupported?: boolean
-    readonly resetFresh?: boolean
-  }> {
-    if (this.disposed || s.resetLock || s.activeTurn) {
-      return { compactedNative: false }
-    }
-    if (s.compactingPromise) {
-      await s.compactingPromise.catch(() => {})
-      if (s.hasPromptSinceLastCompact === false) {
-        const sid = s.acpSessionId
-        const latestSummary = sid ? this.readLatestCheckpointSummaryFn?.(sid) : undefined
-        return { compactedNative: true, summary: latestSummary }
-      }
-      return { compactedNative: false }
-    }
-
-    let releaseCompact!: () => void
-    const gate = new Promise<void>((r) => {
-      releaseCompact = r
-    })
-    s.compactingPromise = gate
-    s.foregroundCount = (s.foregroundCount ?? 0) + 1
-    try {
-      for (const pendingOp of [s.nativeUsagePromise, s.settlingPrompt]) {
-        if (pendingOp) await awaitWithTimeout(pendingOp, SETTLING_PROMPT_TIMEOUT_MS)
-      }
-      if (this.disposed || s.resetLock || s.activeTurn) {
-        return { compactedNative: false }
-      }
-
-      let proc = s.proc
-      let acpSessionId = s.acpSessionId
-      if (!proc || proc.isClosed || !acpSessionId) {
-        let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
-        try {
-          ensured = await this.ensureAcpSession(s)
-        } catch {
-          return { compactedNative: false }
-        }
-        proc = ensured.proc
-        acpSessionId = ensured.acpSessionId
-        if (ensured.freshSession) {
-          // Resuming the old ACP session failed and created a fresh empty one;
-          // context is already clean and will receive a handoff on the next turn.
-          s.pendingFreshHandoff = true
-          s.pendingNativeCompact = false
-          s.pendingCompactHandoff = false
-          s.hasPromptSinceLastCompact = false
-          return { compactedNative: false, resetFresh: true }
-        }
-      }
-
-      if (!this.canRunNativeCompact(s, proc)) {
-        s.pendingNativeCompact = false
-        return { compactedNative: false, unsupported: true }
-      }
-
-      if (this.isNativeCompactInFailureBackoff(s)) {
-        s.pendingNativeCompact = false
-        return { compactedNative: false }
-      }
-
-      const cooldownModel = options?.modelID ?? s.lastOpenCodeModelId
-      if (cooldownModel) {
-        await this.loadPersistedCooldown()
-        if (this.cooldownForModel(cooldownModel)) {
-          s.pendingNativeCompact = false
-          return { compactedNative: false }
-        }
-      }
-
-      const compactGeneration = s.startGeneration
-      if (options?.modelID) {
-        const target = resolveAcpModelTarget(this.catalog, options.modelID, options.variant)
-        const desiredModelId = this.resolveAppliedModelId(proc, target)
-        if (s.lastModelId !== desiredModelId) {
-          try {
-            const appliedModelId = await this.applyAcpModelTarget(proc, acpSessionId, target)
-            if (s.startGeneration === compactGeneration && s.lostAcpSessionId !== acpSessionId) {
-              s.lastModelId = appliedModelId
-            }
-          } catch (err) {
-            if (isAcpSessionNotFound(err)) {
-              this.markAcpSessionLost(s, { proc, acpSessionId, generation: compactGeneration })
-            }
-            s.pendingNativeCompact = false
-            return { compactedNative: false }
-          }
-        }
-      }
-
-      const stepBaseline = this.safeReadCheckpointStepBaseline(acpSessionId)
-
-      s.compactingNative = true
-      try {
-        await proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }], {
-          timeoutMs: NATIVE_COMPACT_TIMEOUT_MS,
-        })
-      } catch (err) {
-        if ((err as any)?.acpTimeout && !proc.isClosed) {
-          try {
-            proc.notifyCancel(acpSessionId)
-          } catch {}
-        }
-        if (isAcpSessionNotFound(err)) {
-          this.markAcpSessionLost(s, { proc, acpSessionId, generation: compactGeneration })
-        } else if (s.startGeneration === compactGeneration) {
-          s.lastNativeCompactFailedAt = Date.now()
-        }
-        if (s.startGeneration === compactGeneration) {
-          s.pendingNativeCompact = false
-        }
-        return { compactedNative: false }
-      } finally {
-        s.compactingNative = false
-      }
-
-      if (this.disposed || s.startGeneration !== compactGeneration || s.acpSessionId !== acpSessionId) {
-        return { compactedNative: false }
-      }
-
-      s.pendingNativeCompact = false
-      s.pendingCompactHandoff = false
-      s.hasPromptSinceLastCompact = false
-      s.lastNativeCompactFailedAt = undefined
-      s.completedAcpTurn = undefined
-      s.contextUsage = undefined
-      // agy's native `/compact` keeps `S0` (`systemPrompt.append`) in its
-      // trajectory metadata, but summarizes/drops pre-compact `<USER_REQUEST>`
-      // deltas. Revert `D_cur` back to `S0` so the next prompt re-delivers ONLY
-      // `diff(S0, Live)` (restoring updates and invalidating removed keys without
-      // duplicating unchanged system-prompt context).
-      const latestCheckpointIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
-      this.revertDeliveredContextToBaseline(s, latestCheckpointIdx)
-      await this.persistContextSyncState(s, acpSessionId)
-      this.notifyChanged(s.sessionID)
-
-      let nativeSummary: string | undefined
-      try {
-        nativeSummary = this.readLatestCheckpointSummaryFn?.(acpSessionId, stepBaseline)
-      } catch {
-        nativeSummary = undefined
-      }
-      return { compactedNative: true, summary: nativeSummary }
-    } finally {
-      s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
-      if (s.compactingPromise === gate) {
-        s.compactingPromise = undefined
-      }
-      releaseCompact()
-    }
-  }
-
-  private flushDeferredNativeCompact(
-    s: BridgeSession,
-    options?: { readonly modelID?: string; readonly variant?: string },
-  ): void {
-    if (
-      this.disposed ||
-      !s.pendingNativeCompact ||
-      s.activeTurn ||
-      s.resetLock ||
-      s.pendingDesyncReset ||
-      s.compactingPromise ||
-      s.nativeUsagePromise ||
-      !s.proc ||
-      s.proc.isClosed ||
-      !s.acpSessionId
-    ) {
-      return
-    }
-    void this.runNativeCompact(s, options)
-      .then((res) => {
-        if (res.unsupported && !this.disposed && !s.resetLock) {
-          s.pendingCompactHandoff = true
-        }
-      })
-      .catch(() => {})
+    return runQueryNativeUsage(this.compactionHost, sessionID, options)
   }
 
   /** Background preparation does not publish this event; adoption does. */
@@ -3857,81 +1857,7 @@ export class SessionBridgeManager {
     summary: string,
     model?: { readonly providerID?: string; readonly id?: string; readonly variant?: string },
   ): void {
-    const s = this.sessions.get(sessionID)
-    if (!s) return
-    // A non-ACP model just compacted the OpenCode thread: any existing ACP
-    // trajectory has diverged and must rotate cleanly via handoff on return
-    // instead of resuming or running native `/compact` against stale history.
-    if (model?.providerID && model.providerID !== ACP_PROVIDER_ID) {
-      s.completedAcpTurn = undefined
-      s.pendingNativeCompact = false
-      s.unobservedCompactionSummaryFp = undefined
-      s.unobservedCompactionDeferred = undefined
-      if (!s.activeTurn) {
-        s.pendingCompactHandoff = true
-      }
-      return
-    }
-    // OpenCode advances its instruction epoch when compaction ends (and
-    // another compaction hook such as Lead compaction may have refreshed
-    // `api/*` entries). Re-check live `entry.list` on the next prompt for
-    // dispatched ACP sessions; ACP trajectory checkpoints themselves are
-    // tracked via `runNativeCompact` and `steps` (`step_type = 23`).
-    if (s.acpSessionHasDispatchedPrompt) {
-      s.apiInstructionsVersion++
-    }
-    if (!s.unobservedCompactionSummaryFp || typeof summary !== "string") return
-    if (hashCompactionSummary(summary) !== s.unobservedCompactionSummaryFp) return
-
-    const wasDeferred = s.unobservedCompactionDeferred === true
-    const turn = s.activeTurn
-    if (turn) {
-      if (wasDeferred || turn.dispatchedCallIds.size > 0 || s.hasPromptSinceLastCompact !== false) {
-        this.deferNativeCompact(s, turn)
-      } else {
-        s.unobservedCompactionSummaryFp = undefined
-        s.unobservedCompactionDeferred = undefined
-      }
-      return
-    }
-
-    // Idle adoption of a deferred or stale background compaction (e.g. OpenCode
-    // adopted a pre-computed summary while idle without re-invoking the
-    // `compaction` hook): sync `agy` immediately so the native trajectory does
-    // not stay bloated at pre-compaction occupancy.
-    s.unobservedCompactionSummaryFp = undefined
-    s.unobservedCompactionDeferred = undefined
-    if (s.resetLock || (!wasDeferred && s.hasPromptSinceLastCompact === false)) return
-    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-      if (!this.canRunNativeCompact(s, s.proc)) {
-        s.pendingCompactHandoff = true
-      } else if (!this.isNativeCompactInFailureBackoff(s)) {
-        s.pendingNativeCompact = true
-        this.flushDeferredNativeCompact(
-          s,
-          model?.id
-            ? {
-                modelID: String(model.id),
-                ...(model.variant ? { variant: String(model.variant) } : {}),
-              }
-            : undefined,
-        )
-      }
-    } else if (!this.isNativeCompactInFailureBackoff(s)) {
-      s.pendingNativeCompact = true
-    }
-  }
-
-  private deferNativeCompact(s: BridgeSession, turn: ActiveTurn): void {
-    s.unobservedCompactionSummaryFp = undefined
-    s.unobservedCompactionDeferred = undefined
-    turn.suppressContextOverflowUsage = true
-    if (!s.proc || s.proc.isClosed || !s.acpSessionId) return
-    if (!this.canRunNativeCompact(s, s.proc)) {
-      s.pendingCompactHandoff = true
-    } else if (!this.isNativeCompactInFailureBackoff(s)) {
-      s.pendingNativeCompact = true
-    }
+    runHandleCompactionEnded(this.compactionHost, sessionID, summary, model)
   }
 
   /**
@@ -3948,105 +1874,7 @@ export class SessionBridgeManager {
     sessionID: string,
     options: CompactSessionOptions,
   ): Promise<CompactSessionResult> {
-    const fallback = options.fallbackSummary
-    if (!sessionID || this.disposed) {
-      return { summary: fallback, compactedNative: false }
-    }
-
-    const existing = this.sessions.get(sessionID)
-
-    // OpenCode invokes the same hook for speculative and committed compaction.
-    // Snapshot relays before a checkpoint can flatten them, but keep reporting
-    // occupancy until the summary actually lands (possibly many steps later).
-    if (existing?.activeTurn) {
-      // OpenCode commits the summary supplied by other hooks unchanged, so the
-      // deferred native `/compact` must match that exact summary later.
-      existing.unobservedCompactionSummaryFp = hashCompactionSummary(
-        options.adoptedSummary ?? fallback,
-      )
-      existing.unobservedCompactionDeferred = true
-      await this.snapshotDispatchedToolResultsFromContext(existing, existing.activeTurn)
-      return { summary: fallback, compactedNative: false, deferred: true }
-    }
-
-    if (existing?.resetLock) {
-      return { summary: fallback, compactedNative: false }
-    }
-
-    // Only touch `agy acp` when this OpenCode session actually owns prior ACP
-    // conversation history (active dispatched session or persisted acpSessionId).
-    let hasBackingHistory = false
-    if (existing?.acpSessionId) {
-      hasBackingHistory = existing.acpSessionHasDispatchedPrompt === true
-    } else {
-      const storedId = await this.runStorageGet(sessionID)
-      hasBackingHistory = Boolean(storedId)
-    }
-    if (!hasBackingHistory) {
-      return { summary: fallback, compactedNative: false }
-    }
-
-    // If a non-ACP model ran after the last ACP turn (e.g. user switched back
-    // to ACP and triggered `/compact` before prompting), never run `/compact`
-    // against the diverged stale ACP trajectory; rotate cleanly so the next
-    // ACP turn starts fresh with the compacted summary as handoff.
-    const ctxDiverged = await this.hasUnseenNonAcpContextHistory(sessionID)
-    const divergedByNonAcp =
-      ctxDiverged !== undefined ? ctxDiverged : options.hasUnseenNonAcpHistory === true
-    if (divergedByNonAcp) {
-      if (!this.disposed && !existing?.activeTurn && !existing?.resetLock) {
-        if (existing) {
-          await this.softResetForHandoff(sessionID, { pendingFreshHandoff: true })
-        } else {
-          await this.runStorageRemove(sessionID)
-        }
-        const cur = this.getOrCreateSession(sessionID)
-        cur.pendingFreshHandoff = true
-        cur.hasPromptSinceLastCompact = false
-      }
-      return { summary: fallback, compactedNative: false }
-    }
-
-    const s = existing ?? this.getOrCreateSession(sessionID)
-    if (
-      s.hasPromptSinceLastCompact === false &&
-      !s.pendingNativeCompact &&
-      !s.pendingCompactHandoff
-    ) {
-      return { summary: fallback, compactedNative: false }
-    }
-
-    if (options.modelID) {
-      await this.loadPersistedCooldown()
-      if (this.cooldownForModel(options.modelID)) {
-        return { summary: fallback, compactedNative: false }
-      }
-    }
-
-    const outcome = await this.runNativeCompact(s, {
-      modelID: options.modelID,
-      variant: options.variant,
-    })
-    if (outcome.compactedNative) {
-      const summary = outcome.summary ?? fallback
-      s.unobservedCompactionSummaryFp = hashCompactionSummary(options.adoptedSummary ?? summary)
-      s.unobservedCompactionDeferred = false
-      return {
-        summary,
-        compactedNative: true,
-      }
-    }
-    if (outcome.unsupported && !this.disposed && !s.activeTurn && !s.resetLock) {
-      // Older `agy` (< 1.3.5) without `/compact`: rotate to a fresh ACP session
-      // on the same live proc so the next turn hands off the compacted summary
-      // and resets context occupancy instead of looping auto-compaction.
-      await this.softResetForHandoff(sessionID)
-      s.pendingFreshHandoff = true
-      s.hasPromptSinceLastCompact = false
-      s.unobservedCompactionSummaryFp = hashCompactionSummary(options.adoptedSummary ?? fallback)
-      s.unobservedCompactionDeferred = false
-    }
-    return { summary: fallback, compactedNative: false }
+    return runCompactSession(this.compactionHost, sessionID, options)
   }
 
   private cancelPendingPermissions(turn: ActiveTurn): void {
@@ -4240,7 +2068,7 @@ export class SessionBridgeManager {
         this.emitPart(turn, {
           type: "finish",
           finishReason: { unified: "stop", raw: "steered" },
-          usage: this.resolveTurnUsage(s, turn),
+          usage: resolveTurnUsage(this.usageHost, s, turn),
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
         const ctrl = this.detachController(turn)
@@ -4320,7 +2148,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
-      usage: this.resolveTurnUsage(s, turn),
+      usage: resolveTurnUsage(this.usageHost, s, turn),
       ...meta,
     })
     const ctrl = this.detachController(turn)
@@ -4479,392 +2307,6 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private safeReadCheckpointStepBaseline(acpSessionId: string | undefined): number | undefined {
-    if (!acpSessionId || !this.readCheckpointStepBaselineFn) return undefined
-    try {
-      const idx = this.readCheckpointStepBaselineFn(acpSessionId)
-      return typeof idx === "number" && Number.isInteger(idx) && idx >= -1 ? idx : undefined
-    } catch {
-      return undefined
-    }
-  }
-
-  private parseApiInstructionHashes(raw: unknown): ApiInstructionHashes | undefined {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
-    const out: Record<string, string> = {}
-    for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-      if (typeof key === "string" && key.length > 0 && typeof value === "string" && value.length > 0) {
-        out[key] = value
-      }
-    }
-    return out
-  }
-
-  private parseCodeModeCatalogFingerprint(raw: unknown): CodeModeCatalogFingerprint | undefined {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
-    const rec = raw as {
-      readonly hash?: unknown
-      readonly preambleHash?: unknown
-      readonly namespaces?: unknown
-    }
-    if (typeof rec.hash !== "string" || !rec.hash) return undefined
-    const preambleHash =
-      typeof rec.preambleHash === "string" && rec.preambleHash.length > 0
-        ? rec.preambleHash
-        : undefined
-    const namespaces: Record<string, { readonly name: string; readonly hash: string }> = {}
-    if (rec.namespaces && typeof rec.namespaces === "object" && !Array.isArray(rec.namespaces)) {
-      for (const [key, entry] of Object.entries(rec.namespaces as Record<string, unknown>)) {
-        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue
-        const ns = entry as { readonly name?: unknown; readonly hash?: unknown }
-        if (typeof ns.name === "string" && ns.name && typeof ns.hash === "string" && ns.hash) {
-          namespaces[key] = { name: ns.name, hash: ns.hash }
-        }
-      }
-    }
-    return {
-      hash: rec.hash,
-      ...(preambleHash !== undefined ? { preambleHash } : {}),
-      namespaces,
-    }
-  }
-
-  private hasPersistableContextSyncState(s: BridgeSession): boolean {
-    return (
-      s.baselineApiHashes !== undefined ||
-      s.baselineCodeModeCatalog !== undefined ||
-      s.deliveredApiHashes !== undefined ||
-      s.deliveredCodeModeCatalog !== undefined ||
-      s.pendingLegacyContextRebaseline === true ||
-      s.pendingPostCompactionApiReminder === true ||
-      s.lastCheckpointStepIdx !== undefined
-    )
-  }
-
-  private contextSyncState(s: BridgeSession, acpSessionId: string): PersistedContextSyncState {
-    return {
-      version: 2,
-      acpSessionId,
-      ...(s.baselineApiHashes !== undefined ? { baselineApiHashes: s.baselineApiHashes } : {}),
-      ...(s.baselineCodeModeCatalog !== undefined
-        ? { baselineCodeModeCatalog: s.baselineCodeModeCatalog }
-        : {}),
-      ...(s.deliveredApiHashes !== undefined ? { deliveredApiHashes: s.deliveredApiHashes } : {}),
-      ...(s.deliveredCodeModeCatalog !== undefined
-        ? { deliveredCodeModeCatalog: s.deliveredCodeModeCatalog }
-        : {}),
-      ...(s.pendingLegacyContextRebaseline === true
-        ? { pendingLegacyContextRebaseline: true }
-        : {}),
-      ...(s.pendingPostCompactionApiReminder === true
-        ? { pendingPostCompactionApiReminder: true }
-        : {}),
-      ...(s.lastCheckpointStepIdx !== undefined
-        ? { lastCheckpointStepIdx: s.lastCheckpointStepIdx }
-        : {}),
-    }
-  }
-
-  private async readPersistedContextSyncState(
-    sessionID: string,
-  ): Promise<PersistedContextSyncState | undefined> {
-    try {
-      const raw = await Effect.runPromise(
-        this.ctx.storage.get(`${CONTEXT_SYNC_STORAGE_KEY_PREFIX}${sessionID}`),
-      )
-      if (typeof raw !== "string" || !raw) return undefined
-      const parsed = JSON.parse(raw) as Partial<PersistedContextSyncState> | null
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        parsed.version !== 2 ||
-        typeof parsed.acpSessionId !== "string" ||
-        !parsed.acpSessionId
-      ) {
-        return undefined
-      }
-      const baselineApiHashes = this.parseApiInstructionHashes(parsed.baselineApiHashes)
-      const baselineCodeModeCatalog = this.parseCodeModeCatalogFingerprint(
-        parsed.baselineCodeModeCatalog,
-      )
-      const deliveredApiHashes = this.parseApiInstructionHashes(parsed.deliveredApiHashes)
-      const deliveredCodeModeCatalog = this.parseCodeModeCatalogFingerprint(
-        parsed.deliveredCodeModeCatalog,
-      )
-      const lastCheckpointStepIdx =
-        typeof parsed.lastCheckpointStepIdx === "number" &&
-        Number.isInteger(parsed.lastCheckpointStepIdx) &&
-        parsed.lastCheckpointStepIdx >= -1
-          ? parsed.lastCheckpointStepIdx
-          : undefined
-      return {
-        version: 2,
-        acpSessionId: parsed.acpSessionId,
-        ...(baselineApiHashes !== undefined ? { baselineApiHashes } : {}),
-        ...(baselineCodeModeCatalog !== undefined ? { baselineCodeModeCatalog } : {}),
-        ...(deliveredApiHashes !== undefined ? { deliveredApiHashes } : {}),
-        ...(deliveredCodeModeCatalog !== undefined ? { deliveredCodeModeCatalog } : {}),
-        ...(parsed.pendingLegacyContextRebaseline === true
-          ? { pendingLegacyContextRebaseline: true }
-          : {}),
-        ...(parsed.pendingPostCompactionApiReminder === true
-          ? { pendingPostCompactionApiReminder: true }
-          : {}),
-        ...(lastCheckpointStepIdx !== undefined ? { lastCheckpointStepIdx } : {}),
-      }
-    } catch {
-      return undefined
-    }
-  }
-
-  private persistContextSyncState(
-    s: BridgeSession,
-    acpSessionId = s.acpSessionId,
-    opts?: { readonly allowClear?: boolean },
-  ): Promise<void> {
-    if (!acpSessionId) return Promise.resolve()
-    const persistable = this.hasPersistableContextSyncState(s)
-    if (!persistable && !opts?.allowClear) return Promise.resolve()
-    const writeGeneration = s.startGeneration
-    const payload = persistable ? JSON.stringify(this.contextSyncState(s, acpSessionId)) : undefined
-    const write = (s.contextSyncWrite ?? Promise.resolve())
-      .catch(() => {})
-      .then(async () => {
-        if (
-          s.resetLock ||
-          s.startGeneration !== writeGeneration ||
-          (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
-        ) {
-          return
-        }
-        try {
-          if (payload !== undefined) {
-            await Effect.runPromise(
-              this.ctx.storage.set(`${CONTEXT_SYNC_STORAGE_KEY_PREFIX}${s.sessionID}`, payload),
-            )
-          } else {
-            await Effect.runPromise(
-              this.ctx.storage.remove(`${CONTEXT_SYNC_STORAGE_KEY_PREFIX}${s.sessionID}`),
-            )
-          }
-        } catch {}
-      })
-    s.contextSyncWrite = write
-    void write.then(() => {
-      if (s.contextSyncWrite === write) s.contextSyncWrite = undefined
-    })
-    return write
-  }
-
-  private clearContextSyncState(
-    s: BridgeSession,
-    opts?: { readonly preservePendingLegacy?: boolean },
-  ): void {
-    s.baselineApiHashes = undefined
-    s.baselineCodeModeCatalog = undefined
-    s.deliveredApiHashes = undefined
-    s.deliveredCodeModeCatalog = undefined
-    s.deliveredApiFromLiveList = undefined
-    s.deliveredApiInstructionsVersion = 0
-    s.adoptUnrecordedCatalogBaseline = undefined
-    s.adoptUnrecordedApiBaseline = undefined
-    s.lastCheckpointStepIdx = undefined
-    if (!opts?.preservePendingLegacy) {
-      s.pendingLegacyContextRebaseline = undefined
-      s.pendingPostCompactionApiReminder = undefined
-    }
-  }
-
-  private installFreshContextBaseline(
-    s: BridgeSession,
-    launch: {
-      readonly appliedApiInstructions: ReadonlyMap<string, string> | undefined
-      readonly appliedApiFromLiveList: boolean
-      readonly observedApiVersion: number
-      readonly effectiveCodeModeCatalog: string | undefined
-    },
-    acpSessionId: string,
-    opts?: { readonly freshSession?: boolean },
-  ): void {
-    const apiHashes =
-      s.codeModeEnabled && s.systemPromptAppendSupported
-        ? hashApiInstructionEntries(launch.appliedApiInstructions)
-        : undefined
-    const catalogFp = s.codeModeEnabled
-      ? fingerprintCodeModeCatalog(launch.effectiveCodeModeCatalog)
-      : undefined
-    s.baselineApiHashes = apiHashes
-    s.baselineCodeModeCatalog = catalogFp
-    s.deliveredApiHashes = apiHashes ? { ...apiHashes } : undefined
-    s.deliveredCodeModeCatalog = catalogFp
-    s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
-    s.deliveredApiInstructionsVersion = launch.observedApiVersion
-    s.pendingLegacyContextRebaseline = false
-    s.pendingPostCompactionApiReminder = false
-    s.adoptUnrecordedCatalogBaseline = undefined
-    s.adoptUnrecordedApiBaseline = undefined
-    const checkpointIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
-    // Brand-new `session/new` trajectories have no SQLite DB file yet, so `-1`
-    // is the exact initial checkpoint watermark (avoiding missed first-turn
-    // internal auto-compactions). Forked sessions keep `undefined` until the
-    // copied DB is readable so they never falsely treat inherited checkpoints
-    // as newly triggered.
-    s.lastCheckpointStepIdx = checkpointIdx ?? (opts?.freshSession ? -1 : undefined)
-  }
-
-  /**
-   * Initializes context-sync state for a native `session/fork` trajectory.
-   * `agy` copies the source trajectory's immutable `S0` (`trajectory_metadata_blob`)
-   * rather than replacing it with the fork request's `systemPrompt.append`, so
-   * `baseline*` must track the source's true `S0` (or remain `undefined` when
-   * unknown so future compactions conservatively re-baseline).
-   */
-  private installForkedContextBaseline(
-    s: BridgeSession,
-    launch: {
-      readonly appliedApiInstructions: ReadonlyMap<string, string> | undefined
-      readonly appliedApiFromLiveList: boolean
-      readonly observedApiVersion: number
-      readonly effectiveCodeModeCatalog: string | undefined
-    },
-    acpSessionId: string,
-    forkSource?: NativeForkSource,
-  ): void {
-    s.lastCheckpointStepIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
-    if (!s.codeModeEnabled) {
-      s.baselineApiHashes = undefined
-      s.baselineCodeModeCatalog = undefined
-      s.deliveredApiHashes = undefined
-      s.deliveredCodeModeCatalog = undefined
-      s.deliveredApiFromLiveList = false
-      s.deliveredApiInstructionsVersion = 0
-      s.pendingLegacyContextRebaseline = false
-      s.pendingPostCompactionApiReminder = false
-      s.adoptUnrecordedCatalogBaseline = undefined
-      s.adoptUnrecordedApiBaseline = undefined
-      return
-    }
-
-    const baselineApi =
-      s.systemPromptAppendSupported && forkSource?.baselineApiHashes !== undefined
-        ? { ...forkSource.baselineApiHashes }
-        : undefined
-    const baselineCatalog = forkSource?.baselineCodeModeCatalog
-    s.baselineApiHashes = baselineApi
-    s.baselineCodeModeCatalog = baselineCatalog
-    s.pendingLegacyContextRebaseline = false
-    s.pendingPostCompactionApiReminder = false
-    s.adoptUnrecordedCatalogBaseline = undefined
-    s.adoptUnrecordedApiBaseline = undefined
-
-    if (baselineApi !== undefined || baselineCatalog !== undefined) {
-      if (forkSource?.isHeadFork) {
-        s.deliveredApiHashes =
-          s.systemPromptAppendSupported && forkSource.deliveredApiHashes !== undefined
-            ? { ...forkSource.deliveredApiHashes }
-            : baselineApi
-              ? { ...baselineApi }
-              : undefined
-        s.deliveredCodeModeCatalog = forkSource.deliveredCodeModeCatalog ?? baselineCatalog
-      } else {
-        s.deliveredApiHashes = baselineApi ? { ...baselineApi } : undefined
-        s.deliveredCodeModeCatalog = baselineCatalog
-      }
-      s.deliveredApiFromLiveList = false
-      s.deliveredApiInstructionsVersion = 0
-      s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
-      return
-    }
-
-    const catalogFp = fingerprintCodeModeCatalog(launch.effectiveCodeModeCatalog)
-    s.deliveredCodeModeCatalog = catalogFp
-    s.adoptUnrecordedCatalogBaseline = catalogFp === undefined ? true : undefined
-    const liveListEndpoint = this.hasLiveApiInstructionsEndpoint()
-    const hasApiBaseline =
-      s.systemPromptAppendSupported &&
-      (launch.appliedApiFromLiveList || (!liveListEndpoint && s.contextSnapshot !== undefined))
-    s.deliveredApiHashes = hasApiBaseline
-      ? hashApiInstructionEntries(launch.appliedApiInstructions)
-      : undefined
-    s.adoptUnrecordedApiBaseline =
-      s.systemPromptAppendSupported && !hasApiBaseline ? true : undefined
-    s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
-    s.deliveredApiInstructionsVersion = launch.observedApiVersion
-    if (s.systemPromptAppendSupported && liveListEndpoint && !launch.appliedApiFromLiveList) {
-      s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
-    }
-  }
-
-  /**
-   * Mirrors what `agy` actually keeps vs drops across a compaction checkpoint
-   * (`runNativeCompact` or `agy`'s internal auto-compaction):
-   * - `agy` retains the immutable `S0` `systemPrompt.append` in
-   *   `trajectory_metadata_blob`, but drops/summarizes pre-checkpoint
-   *   `<USER_REQUEST>` delta messages.
-   * - When `S0` (`baseline*`) is known, revert `D_cur` (`delivered*`) back to
-   *   `S0` so the next prompt sends ONLY `diff(S0, Live)` (zero duplication of
-   *   unchanged entries, exact restoration of modified/added entries, and
-   *   explicit invalidation of removed entries).
-   * - Only when a legacy session has no recorded `S0` baseline do we fall back
-   *   to a one-time conservative refresh (`pendingLegacyContextRebaseline`).
-   */
-  private revertDeliveredContextToBaseline(
-    s: BridgeSession,
-    checkpointStepIdx?: number,
-  ): void {
-    if (checkpointStepIdx !== undefined) {
-      s.lastCheckpointStepIdx = checkpointStepIdx
-    }
-    if (!s.codeModeEnabled) return
-    if (s.baselineApiHashes !== undefined || s.baselineCodeModeCatalog !== undefined) {
-      s.deliveredApiHashes = s.baselineApiHashes ? { ...s.baselineApiHashes } : undefined
-      s.deliveredCodeModeCatalog = s.baselineCodeModeCatalog
-      s.deliveredApiFromLiveList = false
-      s.deliveredApiInstructionsVersion = 0
-      s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
-      s.pendingLegacyContextRebaseline = false
-      s.pendingPostCompactionApiReminder =
-        s.baselineApiHashes !== undefined && Object.keys(s.baselineApiHashes).length > 0
-      s.adoptUnrecordedCatalogBaseline = undefined
-      s.adoptUnrecordedApiBaseline = undefined
-      return
-    }
-    if (s.acpSessionHasDispatchedPrompt) {
-      const alreadyPending =
-        s.pendingLegacyContextRebaseline === true &&
-        s.deliveredApiHashes === undefined &&
-        s.deliveredCodeModeCatalog === undefined
-      s.deliveredApiHashes = undefined
-      s.deliveredCodeModeCatalog = undefined
-      s.deliveredApiFromLiveList = false
-      s.deliveredApiInstructionsVersion = 0
-      s.pendingLegacyContextRebaseline = true
-      s.pendingPostCompactionApiReminder = false
-      s.adoptUnrecordedCatalogBaseline = undefined
-      s.adoptUnrecordedApiBaseline = undefined
-      if (!alreadyPending) s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
-    }
-  }
-
-  /**
-   * Reconciles `s.lastCheckpointStepIdx` against `agy`'s live `step_type = 23`
-   * checkpoint watermark. Returns `true` when context-sync state changed and
-   * should be persisted.
-   */
-  private syncCheckpointAdvancement(s: BridgeSession, acpSessionId: string): boolean {
-    const liveCheckpointIdx = this.safeReadCheckpointStepBaseline(acpSessionId)
-    if (liveCheckpointIdx === undefined) return false
-    if (s.lastCheckpointStepIdx !== undefined && liveCheckpointIdx > s.lastCheckpointStepIdx) {
-      this.revertDeliveredContextToBaseline(s, liveCheckpointIdx)
-      return true
-    }
-    if (s.lastCheckpointStepIdx === undefined) {
-      s.lastCheckpointStepIdx = liveCheckpointIdx
-      return true
-    }
-    return false
-  }
-
   private async runStorageRemove(sessionID: string): Promise<void> {
     const session = this.sessions.get(sessionID)
     // Snapshot pending writes before the first await: lostStorageCleanup may
@@ -4927,11 +2369,11 @@ export class SessionBridgeManager {
     readonly effectiveCodeModeCatalog: string | undefined
     readonly attachedServerNames: readonly string[]
   }> {
-    s.systemPromptAppendSupported = this.procSupportsSystemPromptAppend(proc)
-    const resolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
-    this.ensureFreshDescriptors(s, resolvedMcps)
-    const mountOc = this.shouldMountOcRelay(s)
-    const needHttpProxy = this.hasActiveHttpPassthrough(resolvedMcps)
+    s.systemPromptAppendSupported = procSupportsSystemPromptAppend(proc)
+    const resolvedMcps = resolveEffectivePassthroughMcps(this.mcpPassthroughHost, s.cwd)
+    ensureFreshDescriptors(this.mcpPassthroughHost, s, resolvedMcps)
+    const mountOc = shouldMountOcRelay(s)
+    const needHttpProxy = hasActiveHttpPassthrough(resolvedMcps)
     if ((mountOc || needHttpProxy) && !this.mcpRelay.isStarted()) {
       if (opts?.swallowRelayStartError) {
         try {
@@ -4947,7 +2389,8 @@ export class SessionBridgeManager {
         relayUrl = this.mcpRelay.urlForSession(s.sessionID)
       } catch {}
     }
-    const mcpServers = this.buildMcpServersForSession(
+    const mcpServers = buildMcpServersForSession(
+      this.mcpPassthroughHost,
       s.cwd,
       mountOc,
       relayUrl,
@@ -4958,12 +2401,12 @@ export class SessionBridgeManager {
     const observedApiVersion = s.apiInstructionsVersion
     const resolvedApi =
       s.codeModeEnabled && s.systemPromptAppendSupported
-        ? await this.resolveCurrentApiInstructions(s)
+        ? await resolveCurrentApiInstructions(this.ctx, s)
         : undefined
     const appliedApiInstructions = resolvedApi?.entries
     const appliedApiFromLiveList = resolvedApi?.fromLiveList ?? false
-    const systemPromptAppend = this.systemPromptAppendForSession(s, proc, appliedApiInstructions)
-    const appliedSignature = this.acpToolsSignatureForSession(s)
+    const systemPromptAppend = systemPromptAppendForSession(s, proc, appliedApiInstructions)
+    const appliedSignature = acpToolsSignatureForSession(this.mcpPassthroughHost, s)
     return {
       mcpServers,
       systemPromptAppend,
@@ -5087,7 +2530,7 @@ export class SessionBridgeManager {
           rawId &&
           !proc.isClosed &&
           s.contextSnapshot &&
-          this.acpToolsSignatureForSession(s) !== launch.appliedSignature
+          acpToolsSignatureForSession(this.mcpPassthroughHost, s) !== launch.appliedSignature
         ) {
           retriedLaunch = true
           await discardCandidate()
@@ -5169,12 +2612,12 @@ export class SessionBridgeManager {
       s.pendingFreshHandoff = true
       s.acpToolsSignature = launch.appliedSignature
       s.acpAttachedServerNames = [...launch.attachedServerNames]
-      this.installFreshContextBaseline(s, launch, newId, { freshSession: true })
+      installFreshContextBaseline(this.contextSyncHost, s, launch, newId, { freshSession: true })
       s.acpSessionHasDispatchedPrompt = false
       s.lastModelId = undefined
       s.contextUsage = undefined
       s.lastError = leaseConflictWarning ?? null
-      if (!s.deferHandoffStorage) await this.persistContextSyncState(s, newId)
+      if (!s.deferHandoffStorage) await persistContextSyncState(this.ctx, s, newId)
       return true
     } catch (err) {
       if (candidateId && !s.acpSessionId) {
@@ -5239,14 +2682,14 @@ export class SessionBridgeManager {
         // (warmed empty list, or mid-session tool/agent/MCP change), refresh the
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
-        const currentToolSignature = this.acpToolsSignatureForSession(s)
+        const currentToolSignature = acpToolsSignatureForSession(this.mcpPassthroughHost, s)
         const toolSurfaceDrift =
           s.acpToolsSignature !== undefined &&
           s.acpToolsSignature !== currentToolSignature
         if (
           (s.lostAcpSessionId === s.acpSessionId && !s.settlingPrompt) ||
-          (toolSurfaceDrift && !this.canSoftAcceptAcpToolDrift(s)) ||
-          this.needsWarmZeroTurnApiRefresh(s)
+          (toolSurfaceDrift && !canSoftAcceptAcpToolDrift(s)) ||
+          needsWarmZeroTurnApiRefresh(s)
         ) {
           refresh = { proc: s.proc, staleId: s.acpSessionId }
         } else {
@@ -5307,10 +2750,10 @@ export class SessionBridgeManager {
       } catch {}
 
       if (this.disposed) throw new PluginDisposedError()
-      const preResolvedMcps = this.resolveEffectivePassthroughMcps(s.cwd)
-      this.ensureFreshDescriptors(s, preResolvedMcps)
-      const preMountOc = this.shouldMountOcRelay(s)
-      if (preMountOc || this.hasActiveHttpPassthrough(preResolvedMcps)) {
+      const preResolvedMcps = resolveEffectivePassthroughMcps(this.mcpPassthroughHost, s.cwd)
+      ensureFreshDescriptors(this.mcpPassthroughHost, s, preResolvedMcps)
+      const preMountOc = shouldMountOcRelay(s)
+      if (preMountOc || hasActiveHttpPassthrough(preResolvedMcps)) {
         await this.mcpRelay.start()
         if (this.disposed) throw new PluginDisposedError()
       }
@@ -5338,7 +2781,7 @@ export class SessionBridgeManager {
           ...(processPerSession ? { processPerSession: true } : {}),
           ...(extraDirs.length > 0 ? { extraDirs } : {}),
           onUpdate: (sid, update) => {
-            this.recordProcAvailableCompact(created, sid, update)
+            recordProcAvailableCompact(this.procAvailableCommandsBySession, created, sid, update)
             if (s.proc === created && s.acpSessionId === sid) this.handleAcpUpdate(s, update)
           },
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
@@ -5397,7 +2840,7 @@ export class SessionBridgeManager {
         if (
           needsHttpMcp &&
           !procUsedProcessPerSession &&
-          this.procNeedsProcessPerSessionFallback(proc)
+          procNeedsProcessPerSessionFallback(proc)
         ) {
           this.legacyHttpMcpFallback = true
           await this.disposeSupersededProc(proc, s)
@@ -5513,13 +2956,13 @@ export class SessionBridgeManager {
               }
               throwIfStale()
               if (this.disposed) throw new PluginDisposedError()
-              if (candidateId && source.isCurrent() && this.acpToolsSignatureForSession(s) === appliedSignature) {
+              if (candidateId && source.isCurrent() && acpToolsSignatureForSession(this.mcpPassthroughHost, s) === appliedSignature) {
                 const mode = s.mode
                 await this.applyLaunchMode(proc, candidateId, mode, true)
                 throwIfStale()
                 if (this.disposed) throw new PluginDisposedError()
                 if (source.isCurrent() && s.mode === mode &&
-                  this.acpToolsSignatureForSession(s) === appliedSignature) {
+                  acpToolsSignatureForSession(this.mcpPassthroughHost, s) === appliedSignature) {
                   res = result
                   forkMode = mode
                   forkSource = source
@@ -5556,7 +2999,7 @@ export class SessionBridgeManager {
             }
           }
           freshSession = true
-          if (this.acpToolsSignatureForSession(s) !== appliedSignature) {
+          if (acpToolsSignatureForSession(this.mcpPassthroughHost, s) !== appliedSignature) {
             launch = await this.prepareAcpSessionLaunch(s, proc)
             if (this.disposed) throw new PluginDisposedError()
             throwIfStale()
@@ -5589,7 +3032,7 @@ export class SessionBridgeManager {
           : await this.runPreambleDeliveredGet(s.sessionID)
         const persistedContextSync = freshSession || forked
           ? undefined
-          : await this.readPersistedContextSyncState(s.sessionID)
+          : await readPersistedContextSyncState(this.ctx, s.sessionID)
         if (this.disposed) throw new PluginDisposedError()
         // Mode flipped (or session reset) while this start was in flight:
         // let the catch block dispose the stale proc without installing it.
@@ -5602,17 +3045,7 @@ export class SessionBridgeManager {
         throwIfStale()
         const prevAcpSid = s.acpSessionId
         const resumedExisting = !freshSession && !forked
-        const previousBaselineCatalog = s.baselineCodeModeCatalog
-        const previousDeliveredCatalog = s.deliveredCodeModeCatalog
-        const previousBaselineApi = s.baselineApiHashes
-        const previousDeliveredApi = s.deliveredApiHashes
-        const previousDeliveredApiFromLiveList = s.deliveredApiFromLiveList
-        const previousDeliveredApiVersion = s.deliveredApiInstructionsVersion
-        const previousPendingLegacy = s.pendingLegacyContextRebaseline === true
-        const previousPendingPostCompactionReminder = s.pendingPostCompactionApiReminder === true
-        const previousAdoptUnrecordedCatalog = s.adoptUnrecordedCatalogBaseline
-        const previousAdoptUnrecordedApi = s.adoptUnrecordedApiBaseline
-        const previousCheckpointIdx = s.lastCheckpointStepIdx
+        const prevContextSync = captureContextSyncSnapshot(s)
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
         s.lostAcpSessionId = undefined
@@ -5631,125 +3064,17 @@ export class SessionBridgeManager {
         // advancement on a cold-resumed legacy session properly activates
         // `pendingLegacyContextRebaseline`.
         s.acpSessionHasDispatchedPrompt = !freshSession
-        // On resume, `agy` keeps the persisted `S0` `systemPrompt.append` from
-        // `session/new` across both `/compact` and `session/resume`. Restore
-        // both `S0` (`baseline*`) and `D_cur` (`delivered*`) so normal turns
-        // send only `diff(D_cur, Live)` and post-compaction turns send only
-        // `diff(S0, Live)` — without false drift when resuming before a
-        // `context` hook has delivered `contextSnapshot`.
-        let shouldPersistContextSync = false
-        if (resumedExisting && prevAcpSid !== undefined && prevAcpSid === s.acpSessionId) {
-          s.baselineCodeModeCatalog = previousBaselineCatalog
-          s.deliveredCodeModeCatalog = previousDeliveredCatalog
-          s.baselineApiHashes = previousBaselineApi
-          s.deliveredApiHashes = previousDeliveredApi
-          s.deliveredApiFromLiveList = previousDeliveredApiFromLiveList
-          s.deliveredApiInstructionsVersion = previousDeliveredApiVersion
-          s.pendingLegacyContextRebaseline = previousPendingLegacy
-          s.pendingPostCompactionApiReminder = previousPendingPostCompactionReminder
-          s.adoptUnrecordedCatalogBaseline = previousAdoptUnrecordedCatalog
-          s.adoptUnrecordedApiBaseline = previousAdoptUnrecordedApi
-          s.lastCheckpointStepIdx = previousCheckpointIdx
-          if (this.syncCheckpointAdvancement(s, s.acpSessionId)) {
-            shouldPersistContextSync = true
-          }
-          if (s.codeModeEnabled && s.systemPromptAppendSupported) {
-            const liveListEndpoint = this.hasLiveApiInstructionsEndpoint()
-            const shouldRetryLiveList = liveListEndpoint && !launch.appliedApiFromLiveList
-            const canCompareApi =
-              launch.appliedApiFromLiveList || (!liveListEndpoint && s.contextSnapshot !== undefined)
-            if (
-              (shouldRetryLiveList ||
-                (canCompareApi &&
-                  !apiInstructionHashesEqual(
-                    previousDeliveredApi,
-                    hashApiInstructionEntries(launch.appliedApiInstructions),
-                  ))) &&
-              s.apiInstructionsVersion <= previousDeliveredApiVersion
-            ) {
-              s.apiInstructionsVersion = previousDeliveredApiVersion + 1
-            }
-          }
-        } else if (resumedExisting) {
-          const persisted =
-            persistedContextSync?.acpSessionId === s.acpSessionId ? persistedContextSync : undefined
-          if (persisted) {
-            s.baselineApiHashes = persisted.baselineApiHashes
-            s.baselineCodeModeCatalog = persisted.baselineCodeModeCatalog
-            s.deliveredApiHashes = persisted.deliveredApiHashes
-            s.deliveredCodeModeCatalog = persisted.deliveredCodeModeCatalog
-            s.pendingLegacyContextRebaseline =
-              previousPendingLegacy || persisted.pendingLegacyContextRebaseline === true
-            s.pendingPostCompactionApiReminder =
-              previousPendingPostCompactionReminder ||
-              persisted.pendingPostCompactionApiReminder === true
-            s.adoptUnrecordedCatalogBaseline = undefined
-            s.adoptUnrecordedApiBaseline = undefined
-            s.lastCheckpointStepIdx = persisted.lastCheckpointStepIdx
-            s.deliveredApiFromLiveList = false
-            s.deliveredApiInstructionsVersion = 0
-            // Re-check live `entry.list` once on the next prompt to pick up
-            // any per-key drift that happened while the plugin was unloaded.
-            s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
-            if (this.syncCheckpointAdvancement(s, s.acpSessionId)) {
-              shouldPersistContextSync = true
-            }
-          } else {
-            // Legacy pre-v2 session without a recorded `S0` baseline: assume
-            // `agy` already holds its original append and avoid re-sending a
-            // full copy unless a compaction already marked legacy rebaseline.
-            s.baselineApiHashes = undefined
-            s.baselineCodeModeCatalog = undefined
-            s.lastCheckpointStepIdx = this.safeReadCheckpointStepBaseline(s.acpSessionId)
-            if (previousPendingLegacy) {
-              s.deliveredApiHashes = undefined
-              s.deliveredCodeModeCatalog = undefined
-              s.deliveredApiFromLiveList = false
-              s.deliveredApiInstructionsVersion = 0
-              s.pendingLegacyContextRebaseline = true
-              s.adoptUnrecordedCatalogBaseline = undefined
-              s.adoptUnrecordedApiBaseline = undefined
-              s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
-            } else {
-              const catalogFp = s.codeModeEnabled
-                ? fingerprintCodeModeCatalog(launch.effectiveCodeModeCatalog)
-                : undefined
-              s.deliveredCodeModeCatalog = catalogFp
-              s.adoptUnrecordedCatalogBaseline =
-                s.codeModeEnabled && catalogFp === undefined ? true : undefined
-              const liveListEndpoint = this.hasLiveApiInstructionsEndpoint()
-              const hasApiBaseline =
-                s.codeModeEnabled &&
-                s.systemPromptAppendSupported &&
-                (launch.appliedApiFromLiveList || (!liveListEndpoint && s.contextSnapshot !== undefined))
-              s.deliveredApiHashes = hasApiBaseline
-                ? hashApiInstructionEntries(launch.appliedApiInstructions)
-                : undefined
-              s.adoptUnrecordedApiBaseline =
-                s.codeModeEnabled && s.systemPromptAppendSupported && !hasApiBaseline
-                  ? true
-                  : undefined
-              s.deliveredApiFromLiveList = launch.appliedApiFromLiveList
-              s.deliveredApiInstructionsVersion = launch.observedApiVersion
-              if (
-                s.codeModeEnabled &&
-                s.systemPromptAppendSupported &&
-                liveListEndpoint &&
-                !launch.appliedApiFromLiveList
-              ) {
-                s.apiInstructionsVersion = Math.max(s.apiInstructionsVersion + 1, 1)
-              }
-              s.pendingLegacyContextRebaseline = false
-            }
-            shouldPersistContextSync = true
-          }
-        } else if (forked) {
-          this.installForkedContextBaseline(s, launch, s.acpSessionId, forkSource)
-          shouldPersistContextSync = true
-        } else {
-          this.installFreshContextBaseline(s, launch, s.acpSessionId, { freshSession })
-          shouldPersistContextSync = true
-        }
+        const shouldPersistContextSync = applyInstalledContextSyncState(this.contextSyncHost, s, {
+          acpSessionId: s.acpSessionId,
+          resumedExisting,
+          forked,
+          freshSession,
+          prevAcpSid,
+          previous: prevContextSync,
+          persistedContextSync,
+          launch,
+          forkSource,
+        })
         s.lastModelId = undefined
         if (forked || !freshSession || opts?.forkPrompt) {
           s.forkResolved = true
@@ -5777,7 +3102,7 @@ export class SessionBridgeManager {
           }
           await this.runStorageSet(s.sessionID, s.acpSessionId)
           if (shouldPersistContextSync) {
-            await this.persistContextSyncState(s, s.acpSessionId)
+            await persistContextSyncState(this.ctx, s, s.acpSessionId)
           }
         }
 
@@ -5910,7 +3235,7 @@ export class SessionBridgeManager {
     // `force_ask` hook, or `autoReview` trigger — so those requests must reach
     // the user via OpenCode's approval dialog.
     const autoReview = extractAcpAutoReview(params)
-    if (s.mode === "turbo" || (!autoReview?.escalated && this.isOcRelayToolCall(s, toolName, params.toolCall?.rawInput))) {
+    if (s.mode === "turbo" || (!autoReview?.escalated && isOcRelayToolCall(s, toolName, params.toolCall?.rawInput))) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -6295,7 +3620,7 @@ export class SessionBridgeManager {
       let awaitingCommand = false
       for (const [id, name] of turn.activeNativeTools) {
         if ((name !== "bash" && name !== "acp_run_command") || turn.backgroundCommands?.has(id)) continue
-        this.observeToolStep(s, turn, id)
+        observeToolStep(this.usageHost, s, turn, id)
         if (!turn.backgroundCommands?.has(id)) awaitingCommand = true
       }
       if (hasBlockingNativeTools(turn)) {
@@ -6313,7 +3638,7 @@ export class SessionBridgeManager {
     // The HTTP relay uses different IDs from ACP. Attribute a batch only
     // when every pending relay belongs to the same verified generation.
     const relayContexts = [...turn.activeRelayedTools].map((id) =>
-      turn.toolContexts?.get(id) ?? this.observeToolStep(s, turn, id),
+      turn.toolContexts?.get(id) ?? observeToolStep(this.usageHost, s, turn, id),
     )
     const sharedContext = relayContexts.length === unsent.length &&
       !unsent.some((call) => call.userQuestion) &&
@@ -6355,7 +3680,7 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason,
-      usage: this.consumeIntermediateStepUsage(s, turn),
+      usage: consumeIntermediateStepUsage(this.usageHost, s, turn),
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
     })
     const ctrl = this.detachController(turn)
@@ -6537,7 +3862,7 @@ export class SessionBridgeManager {
     if (s.activeTurn) s.activeTurn.promptActivity = true
     const kind = update.sessionUpdate
     if (kind === "available_commands_update") {
-      const names = this.extractAvailableCommandNames(update)
+      const names = extractAvailableCommandNames(update)
       if (names) {
         s.nativeCompactSupported = names.has("compact")
         s.nativeUsageSupported = names.has("usage")
@@ -6583,7 +3908,7 @@ export class SessionBridgeManager {
       // prefix), NOT turn billing usage. Never feed it into uncached input
       // tokens; expose it as live telemetry for the ComposerPill / popover and
       // as a multi-step cap fallback when SQLite `gen_metadata` is unavailable.
-      this.handleUsageUpdate(s, update)
+      handleUsageUpdate(this.usageHost, s, update)
       return
     }
 
@@ -6666,9 +3991,9 @@ export class SessionBridgeManager {
       let displayName = turn.activeNativeTools.get(callId)
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
-        const contextUsage = kind === "tool_call" ? this.observeToolStep(s, turn, callId) : undefined
+        const contextUsage = kind === "tool_call" ? observeToolStep(this.usageHost, s, turn, callId) : undefined
         // Relayed MCP calls already have their own OpenCode tool parts.
-        if (this.isOcRelayToolCall(s, name, update.rawInput ?? update.args)) {
+        if (isOcRelayToolCall(s, name, update.rawInput ?? update.args)) {
           turn.relayedUpdateIds.add(callId)
           if (!isTerminalToolStatus(status)) {
             turn.activeRelayedTools.add(callId)
@@ -6753,7 +4078,7 @@ export class SessionBridgeManager {
         // A fast tool_call notification can beat SQLite commit. Retry once
         // on its result; never attach the latest unrelated model invocation.
         const contextUsage = turn.toolContexts?.get(callId) ??
-          (kind === "tool_call_update" ? this.observeToolStep(s, turn, callId) : undefined)
+          (kind === "tool_call_update" ? observeToolStep(this.usageHost, s, turn, callId) : undefined)
         turn.toolContexts?.delete(callId)
         turn.activeNativeTools.delete(callId)
         turn.backgroundCommands?.delete(callId)
@@ -7001,597 +4326,6 @@ export class SessionBridgeManager {
     turn.dispatchedCallIds.clear()
   }
 
-  private resolveContextWindowLimit(s: BridgeSession): number {
-    const modelId = s.lastOpenCodeModelId ?? s.lastModelId
-    const matched = modelId
-      ? this.catalog.find(
-          (m) =>
-            m.id === modelId ||
-            m.defaultAcpModelId === modelId ||
-            m.variants.some((v) => v.acpModelId === modelId),
-        )
-      : undefined
-    return modelId
-      ? resolveModelLimits(matched ?? { id: modelId }, this.pluginConfig).context
-      : this.pluginConfig.contextLimit ?? DEFAULT_CONTEXT_LIMIT
-  }
-
-  private handleUsageUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
-    const rawUsed =
-      typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0
-        ? Math.round(update.used)
-        : undefined
-    if (rawUsed === undefined) return
-    const rawSize =
-      typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0
-        ? Math.round(update.size)
-        : undefined
-    // Ignore initial 0-token updates before any real usage has been observed.
-    if (rawUsed === 0 && !s.contextUsage) return
-
-    const size = rawSize ?? s.contextUsage?.size ?? this.resolveContextWindowLimit(s)
-    if (s.activeTurn && rawUsed > 0) {
-      s.activeTurn.lastUsageUpdate = { used: rawUsed, size }
-    }
-
-    const prev = s.contextUsage
-    if (prev && prev.used === rawUsed && prev.size === size) {
-      return
-    }
-    const now = Date.now()
-    s.contextUsage = {
-      used: rawUsed,
-      size,
-      source: "usage_update",
-      updatedAt: now,
-    }
-    this.notifyChanged(s.sessionID)
-  }
-
-  private updateSessionContextFromGenMetadata(
-    s: BridgeSession,
-    usage: AcpPromptResult["usage"] | DecodedGenMetadataUsage | undefined,
-    notify: boolean,
-    generationIndex?: number,
-  ): void {
-    if (!usage) return
-    const norm = buildUsage(usage)
-    const inputTokens = norm.inputTokens.noCache ?? 0
-    const cachedReadTokens = norm.inputTokens.cacheRead ?? 0
-    const outputTokens = norm.outputTokens.total ?? 0
-    const used = inputTokens + cachedReadTokens
-    if (used <= 0) return
-
-    const size = s.contextUsage?.size ?? this.resolveContextWindowLimit(s)
-    const prev = s.contextUsage
-    const changed =
-      !prev ||
-      prev.used !== used ||
-      prev.size !== size ||
-      prev.inputTokens !== inputTokens ||
-      prev.cachedReadTokens !== cachedReadTokens ||
-      prev.outputTokens !== outputTokens ||
-      prev.generationIndex !== generationIndex ||
-      prev.source !== "gen_metadata"
-    const now = Date.now()
-    s.contextUsage = {
-      used,
-      size,
-      ...(generationIndex !== undefined ? { generationIndex } : {}),
-      inputTokens,
-      cachedReadTokens,
-      outputTokens,
-      source: "gen_metadata",
-      updatedAt: now,
-    }
-    if (notify && changed) {
-      this.notifyChanged(s.sessionID)
-    }
-  }
-
-  private observeToolStep(s: BridgeSession, turn: ActiveTurn, callId: string): JSONObject | undefined {
-    const acpSid = turn.acpSessionId ?? s.acpSessionId
-    if (!acpSid) return
-    try {
-      const step = this.readToolStepFn(acpSid, callId)
-      // A row may not have committed yet. The latest measurement can update
-      // live state, but only a verified call→generation link belongs on a tool.
-      const round = step?.generation ?? this.readLatestContextUsageFn?.(acpSid)
-      if (step?.background && (!step.generation || step.generation.idx > (turn.usageDbBaselineMaxIdx ?? -1))) {
-        ;(turn.backgroundCommands ??= new Set()).add(callId)
-      }
-      if (!round || round.idx <= (turn.usageDbBaselineMaxIdx ?? -1)) return
-      const { idx, usage } = round
-      const used = usage.inputTokens + usage.cachedReadTokens
-      if (used <= 0) return
-      if (idx > (turn.liveGenerationIndex ?? -1)) {
-        turn.liveGenerationIndex = idx
-        this.updateSessionContextFromGenMetadata(s, usage, true, idx)
-      }
-      if (step?.generation) {
-        const context = { generationIndex: idx, used, inputTokens: usage.inputTokens, cachedReadTokens: usage.cachedReadTokens }
-        ;(turn.toolContexts ??= new Map()).set(callId, context)
-        return context
-      }
-    } catch {
-      // Usage and task metadata are optional on older agy versions.
-    }
-  }
-
-  /**
-   * Emits incremental `gen_metadata` token usage on intermediate `finish=tool-calls`
-   * relay steps using OpenCode / ClaudeAISDK semantics:
-   * - `inputTokens` / `cachedReadTokens` reflect the latest internal LLM call in
-   *   this slice (actual context-window occupancy, preventing false auto-compaction),
-   * - `outputTokens` / `thoughtTokens` sum all generated tokens in this slice.
-   */
-  private consumeIntermediateStepUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
-    const acpSid = turn.acpSessionId ?? s.acpSessionId
-    const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
-    const stream = turn.streamedUsage
-    let delta: AgyUsageDeltaWithCursor | undefined
-    if (!stream?.relayed && acpSid && cursor !== undefined) {
-      try {
-        delta = this.readUsageDbDeltaWithCursorFn?.(acpSid, cursor)
-      } catch {}
-    }
-    if (!delta || !hasPromptUsageMetrics(delta.usage)) {
-      if (!stream?.pending) return buildUsage()
-      // A late SQLite commit can contain the very same calls. Never replay it.
-      stream.relayed = true
-      const usage = buildUsage(stream.pending)
-      stream.pending = undefined
-      return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(usage) : usage
-    }
-    turn.streamedUsage = undefined
-    turn.usageDbCursorMaxIdx = delta.maxIdx
-    if (delta.maxIdx >= (turn.liveGenerationIndex ?? -1)) {
-      turn.liveGenerationIndex = delta.maxIdx
-      this.updateSessionContextFromGenMetadata(s, delta.usage, true, delta.maxIdx)
-    }
-    turn.consumedIntermediateUsage = sumPromptUsage(
-      turn.consumedIntermediateUsage,
-      delta.sumUsage ?? delta.usage,
-    )
-    // The host owns the window, buffer and background lead. Even a large
-    // measurement is useful until the host actually replaces its history.
-    const built = buildUsage(delta.usage)
-    return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(built) : built
-  }
-
-  private resolveTurnUsage(s: BridgeSession, turn: ActiveTurn): LanguageModelV3Usage {
-    const finishUsage = (raw?: AcpPromptResult["usage"]): LanguageModelV3Usage => {
-      const built = buildUsage(raw)
-      return turn.suppressContextOverflowUsage ? this.suppressInputOccupancy(built) : built
-    }
-    const acpSid = turn.acpSessionId ?? s.acpSessionId
-    const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
-    if (turn.streamedUsage?.relayed) return finishUsage(turn.streamedUsage.pending)
-    // Prefer SQLite `gen_metadata` first (even on normal `end_turn`) because
-    // `agy acp`'s `session/prompt` response sums `inputTokens` and
-    // `cachedReadTokens` across every internal native-tool step, which can
-    // reach 1M-16M tokens and blow up OpenCode's context bar / auto-compaction.
-    // SQLite `gen_metadata` gives exact latest-step input/cacheRead + cumulative
-    // output/thought since `cursor`, matching OpenCode's ClaudeAISDK semantics.
-    if (acpSid && cursor !== undefined) {
-      let dbDelta: AcpPromptResult["usage"] | undefined
-      try {
-        dbDelta = this.readUsageDbDeltaFn(acpSid, cursor)
-      } catch {
-        dbDelta = undefined
-      }
-      if (hasPromptUsageMetrics(dbDelta)) {
-        this.updateSessionContextFromGenMetadata(s, dbDelta, false)
-        return finishUsage(dbDelta)
-      }
-    }
-
-    if (turn.streamedUsage?.pending) return finishUsage(turn.streamedUsage.pending)
-    const rpcUsage = turn.promptResult?.usage
-    const consumed = turn.consumedIntermediateUsage
-    if (rpcUsage && hasPromptUsageMetrics(rpcUsage) && (!consumed || (turn.promptSettled && turn.allPromptsHadUsage))) {
-      let raw = consumed
-        ? subtractPromptUsage(rpcUsage, consumed)
-        : rpcUsage
-      if (turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
-        raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
-      }
-      return finishUsage(raw)
-    }
-    return buildUsage()
-  }
-
-  private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
-    turn.finished = true
-    turn.pendingSteerCancel = false
-    this.drainTurnPendingResources(turn, "Turn ended before OpenCode tool dispatch.")
-
-    this.closeOpenBlocks(turn)
-    this.finishUnconfirmedNativeTools(turn)
-
-    const stopReason = turn.promptResult?.stopReason
-    let checkpoint: string | undefined
-    if (stopReason === "end_turn" && !turn.sentHandoff && !turn.sawTrajectoryDesyncError &&
-      !s.pendingDesyncReset && !s.lostAcpSessionId && s.proc &&
-      turn.acpSessionId && s.acpSessionId === turn.acpSessionId &&
-      turn.acpGeneration === s.startGeneration && s.activeTurn === turn) {
-      checkpoint = randomUUID()
-      s.completedAcpTurn = { proc: s.proc, acpSessionId: turn.acpSessionId, generation: s.startGeneration, checkpoint }
-    }
-    const forkPoint = checkpoint && turn.forkMessageId && turn.acpSessionId
-      ? { sessionId: turn.acpSessionId, messageId: turn.forkMessageId } : undefined
-
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason: acpFinishReason(stopReason),
-      usage: this.resolveTurnUsage(s, turn),
-      // OpenCode stores finish provider metadata in the assistant's native data.
-      providerMetadata: {
-        [ACP_PROVIDER_ID]: { acp: true, ...(checkpoint ? { forkCheckpoint: checkpoint } : {}), ...(forkPoint ? { forkPoint } : {}) },
-      },
-    })
-
-    const ctrl = this.detachController(turn)
-    try {
-      ctrl?.close()
-    } catch {}
-    if (s.activeTurn === turn) {
-      s.activeTurn = undefined
-    }
-    if (s.pendingNativeCompact) {
-      this.flushDeferredNativeCompact(s)
-    }
-    this.notifyChanged(s.sessionID)
-  }
-
-  private createImmediateTextStream(
-    text: string,
-    rawFinish: string,
-  ): ReadableStream<LanguageModelV3StreamPart> {
-    // Local harness statuses (cooldown blocks, restarts, missing CLI), not
-    // turns that ran through `agy acp`. Tagged with a localStatus marker so
-    // hasUnseenNonAcpAssistantHistory skips them: they are neither a completed
-    // ACP handoff checkpoint nor a foreign model turn.
-    const id = "t_1"
-    const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } as const
-    return new ReadableStream<LanguageModelV3StreamPart>({
-      start: (controller) => {
-        controller.enqueue({ type: "stream-start", warnings: [] })
-        if (text) {
-          controller.enqueue({ type: "text-start", id, ...localMeta })
-          controller.enqueue({ type: "text-delta", id, delta: text })
-          controller.enqueue({ type: "text-end", id, ...localMeta })
-        }
-        controller.enqueue({
-          type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
-          usage: buildUsage(),
-          ...localMeta,
-        })
-        controller.close()
-      },
-    })
-  }
-
-  private createDisposedStream(): ReadableStream<LanguageModelV3StreamPart> {
-    return this.createImmediateTextStream(
-      "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
-      "plugin_disposed",
-    )
-  }
-
-  private createCooldownStream(cooldown: {
-    readonly until: number
-    readonly reason: string
-  }): ReadableStream<LanguageModelV3StreamPart> {
-    const secs = Math.ceil((cooldown.until - Date.now()) / 1000)
-    return this.createImmediateTextStream(
-      `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${cooldown.reason}) to protect your account from retry loops.`,
-      "circuit_open",
-    )
-  }
-
-  /**
-   * Executes a transient `kind: "generate"` or sessionless request in a
-   * dedicated, short-lived `agy acp` session without touching or mutating any
-   * main session's `acpSessionId`, `activeTurn`, `contextSnapshot`, or storage.
-   */
-  private async runIsolatedGenerateStream(input: {
-    readonly modelID: string
-    readonly variant?: string
-    readonly parentSessionID?: string
-    readonly options: LanguageModelV3CallOptions
-  }): Promise<{ readonly stream: ReadableStream<LanguageModelV3StreamPart> }> {
-    const { modelID, variant, parentSessionID, options } = input
-    options.abortSignal?.throwIfAborted()
-    if (this.disposed || this.reloadDraining) {
-      return { stream: this.createDisposedStream() }
-    }
-
-    await this.loadPersistedCooldown()
-    const activeCooldown = this.cooldownForModel(modelID)
-    if (activeCooldown) {
-      return { stream: this.createCooldownStream(activeCooldown) }
-    }
-
-    let cwd = parentSessionID ? this.sessions.get(parentSessionID)?.cwd : undefined
-    if (!cwd && parentSessionID) {
-      try {
-        const info = await Effect.runPromise(
-          this.ctx.session.get({ sessionID: parentSessionID as any }),
-        )
-        const dir = (info as any)?.location?.directory ?? (info as any)?.directory
-        if (typeof dir === "string" && dir.trim().length > 0) {
-          cwd = dir.trim()
-        }
-      } catch {}
-    }
-    cwd = cwd || this.defaultCwd
-
-    const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
-
-    let streamController: ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined
-    const blockState: StreamBlockState = { partSeq: 0 }
-    let finished = false
-    let acpSessionId: string | undefined
-    let streamedUsage: AcpPromptResult["usage"]
-
-    const emitIsolated = (part: LanguageModelV3StreamPart) => {
-      try {
-        streamController?.enqueue(part)
-      } catch {}
-    }
-    const closeOpen = () => {
-      if (!streamController) return
-      closeStreamReasoningBlock(blockState, emitIsolated)
-      closeStreamTextBlock(blockState, emitIsolated)
-    }
-
-    const proc = this.createProcFn({
-      cwd,
-      dangerouslySkipPermissions: false,
-      sandbox: this.pluginConfig.sandbox,
-      ...(this.pluginConfig.processPerSession ? { processPerSession: true } : {}),
-      onUpdate: (sid, update) => {
-        if (finished || !streamController) return
-        if (update.sessionUpdate === "usage_update") {
-          if (sid === acpSessionId) {
-            const next = extractAcpTurnUsage(update)
-            if (next && next.totalTokens > (streamedUsage?.totalTokens ?? 0)) streamedUsage = next
-          }
-          return
-        }
-        const content = update.content
-        const text =
-          content && !Array.isArray(content) && typeof (content as { readonly text?: unknown }).text === "string"
-            ? (content as { readonly text: string }).text
-            : ""
-        if (!text) return
-        if (update.sessionUpdate === "agent_thought_chunk") {
-          emitStreamReasoningDelta(blockState, emitIsolated, text)
-          return
-        }
-        if (update.sessionUpdate === "agent_message_chunk") {
-          const apiErrorText = extractUpstreamApiErrorChunk(text, blockState.textStreamState)
-          if (apiErrorText) {
-            finished = true
-            const bucket = isGlobalBreakerError(apiErrorText) ? "global" : quotaBucketForModel(modelID)
-            const rec = this.tripCircuitBreaker(apiErrorText, bucket)
-            if (acpSessionId && !proc.isClosed) {
-              try {
-                proc.notifyCancel(acpSessionId)
-              } catch {}
-            }
-            closeOpen()
-            emitIsolated({
-              type: "error",
-              error: new Error(
-                `Antigravity ACP halted generate immediately after upstream error (${rec.reason}).`,
-              ),
-            })
-            try {
-              streamController.close()
-            } catch {}
-            streamController = undefined
-            if (!proc.isClosed && typeof (proc as any).killImmediate === "function") {
-              try {
-                proc.killImmediate()
-              } catch {}
-            }
-            void runCleanup()
-            return
-          }
-          emitStreamTextDelta(blockState, emitIsolated, text)
-        }
-      },
-      onPermissionRequest: async () => ({ outcome: "cancelled" }),
-      onElicitation: async () => ({ action: "cancel" }),
-    })
-    this.activeProcs.add(proc)
-
-    const cleanupProc = async () => {
-      const sidToClose = acpSessionId
-      acpSessionId = undefined
-      if (sidToClose && !proc.isClosed) {
-        try {
-          await proc.closeSession(sidToClose)
-        } catch {}
-      }
-      await this.disposeSupersededProc(proc)
-    }
-
-    let cleanupOnce: Promise<void> | undefined
-    const runCleanup = () => {
-      cleanupOnce ??= cleanupProc()
-      return cleanupOnce
-    }
-
-    let startupAborted = false
-    const onStartupAbort = () => {
-      startupAborted = true
-      if (acpSessionId && !proc.isClosed) {
-        try {
-          proc.notifyCancel(acpSessionId)
-        } catch {}
-      }
-      void runCleanup()
-    }
-    options.abortSignal?.addEventListener("abort", onStartupAbort, { once: true })
-
-    let promptBlocks: AcpContentBlock[]
-    try {
-      await proc.initialize()
-      if (this.disposed) throw new PluginDisposedError()
-      options.abortSignal?.throwIfAborted()
-      const mediaCapabilities = this.procPromptMediaCapabilities(proc)
-      promptBlocks =
-        nonSystemTurnCount > 1
-          ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
-              maxChars: 16_000,
-              mediaCapabilities,
-            })
-          : buildThinAcpPromptBlocks(options.prompt, { mediaCapabilities })
-      await this.authenticateProc(proc)
-      if (this.disposed) throw new PluginDisposedError()
-      options.abortSignal?.throwIfAborted()
-
-      const res = await proc.newSession({ cwd, mcpServers: [] })
-      this.capturePlanTier(res)
-      if (!res?.sessionId) {
-        throw new Error("empty sessionId from isolated ACP generate session")
-      }
-      acpSessionId = String(res.sessionId)
-
-      const target = resolveAcpModelTarget(this.catalog, modelID, variant)
-      await this.applyAcpModelTarget(proc, acpSessionId, target)
-      if (this.disposed) throw new PluginDisposedError()
-      options.abortSignal?.throwIfAborted()
-    } catch (err) {
-      await runCleanup()
-      if (startupAborted || options.abortSignal?.aborted) {
-        throw options.abortSignal?.reason ?? (err instanceof Error ? err : new Error("Aborted"))
-      }
-      if (err instanceof PluginDisposedError || this.disposed) {
-        return { stream: this.createDisposedStream() }
-      }
-      if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        const msg = err instanceof Error ? err.message : String(err)
-        return {
-          stream: this.createImmediateTextStream(msg, "agy_unavailable"),
-        }
-      }
-      throw err
-    } finally {
-      options.abortSignal?.removeEventListener("abort", onStartupAbort)
-    }
-
-    const stream = new ReadableStream<LanguageModelV3StreamPart>({
-      start: (controller) => {
-        streamController = controller
-        try {
-          controller.enqueue({ type: "stream-start", warnings: [] })
-        } catch {}
-
-        const onAbort = () => {
-          if (finished) return
-          finished = true
-          if (acpSessionId && !proc.isClosed) {
-            void proc.cancel(acpSessionId).catch(() => {})
-          }
-          closeOpen()
-          try {
-            controller.enqueue({
-              type: "error",
-              error: options.abortSignal?.reason ?? new Error("Aborted"),
-            })
-          } catch {}
-          try {
-            controller.close()
-          } catch {}
-          streamController = undefined
-          void runCleanup()
-        }
-        if (options.abortSignal?.aborted) {
-          onAbort()
-          return
-        }
-        options.abortSignal?.addEventListener("abort", onAbort, { once: true })
-
-        const activeSid = acpSessionId!
-        let isolatedUsageBaseline: number | undefined
-        try {
-          isolatedUsageBaseline = this.readUsageDbBaselineFn(activeSid)
-        } catch {
-          isolatedUsageBaseline = undefined
-        }
-        proc
-          .prompt(activeSid, separateAdjacentTextBlocks(promptBlocks))
-          .then((promptRes) => {
-            if (finished) return
-            finished = true
-            closeOpen()
-            let resolvedRawUsage = hasPromptUsageMetrics(promptRes?.usage)
-              ? promptRes?.usage
-              : undefined
-            if (!resolvedRawUsage && isolatedUsageBaseline !== undefined) {
-              try {
-                const dbDelta = this.readUsageDbDeltaFn(activeSid, isolatedUsageBaseline)
-                if (hasPromptUsageMetrics(dbDelta)) {
-                  resolvedRawUsage = dbDelta
-                }
-              } catch {}
-            }
-            try {
-              controller.enqueue({
-                type: "finish",
-                finishReason: acpFinishReason(promptRes?.stopReason),
-                usage: buildUsage(resolvedRawUsage ?? streamedUsage),
-                providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
-              })
-            } catch {}
-            try {
-              controller.close()
-            } catch {}
-          })
-          .catch((err) => {
-            if (finished) return
-            finished = true
-            const error = err instanceof Error ? err : new Error(String(err))
-            if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-              const bucket = isGlobalBreakerError(error.message)
-                ? "global"
-                : quotaBucketForModel(modelID)
-              this.tripCircuitBreaker(error.message, bucket)
-            }
-            closeOpen()
-            try {
-              controller.enqueue({ type: "error", error })
-            } catch {}
-            try {
-              controller.close()
-            } catch {}
-          })
-          .finally(() => {
-            options.abortSignal?.removeEventListener("abort", onAbort)
-            streamController = undefined
-            void runCleanup()
-          })
-      },
-      cancel: () => {
-        if (!finished) {
-          finished = true
-          if (acpSessionId && !proc.isClosed) {
-            void proc.cancel(acpSessionId).catch(() => {})
-          }
-        }
-        streamController = undefined
-        return runCleanup()
-      },
-    })
-
-    return { stream }
-  }
-
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
     return {
@@ -7632,7 +4366,7 @@ export class SessionBridgeManager {
       async doStream(options: LanguageModelV3CallOptions) {
         options.abortSignal?.throwIfAborted()
         if (bridge.disposed) {
-          return { stream: bridge.createDisposedStream() }
+          return { stream: createDisposedStream() }
         }
         const hdrs = options.headers ?? {}
         const rawSessionID = String(hdrs["x-opencode-session-id"] ?? "").trim()
@@ -7640,7 +4374,7 @@ export class SessionBridgeManager {
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         const isAuxiliaryRequest = requestKind.length > 0 && requestKind !== "primary"
         if (isAuxiliaryRequest || !rawSessionID) {
-          return bridge.runIsolatedGenerateStream({
+          return runIsolatedGenerateStream(bridge.isolatedGenerateHost, {
             modelID,
             variant,
             parentSessionID: rawSessionID || undefined,
@@ -7655,7 +4389,7 @@ export class SessionBridgeManager {
           const ongoing = s.activeTurn
           const isToolContinuation = Boolean(ongoing && ongoing.dispatchedCallIds.size > 0)
           if (!isToolContinuation) {
-            return { stream: bridge.createDisposedStream() }
+            return { stream: createDisposedStream() }
           }
         }
         s.lastOpenCodeModelId = modelID
@@ -7672,7 +4406,7 @@ export class SessionBridgeManager {
           // A cached checkpoint can be adopted between relay steps without
           // another hook call. Consume it here, before the continuation returns.
           if (s.unobservedCompactionSummaryFp && checkpointFps.includes(s.unobservedCompactionSummaryFp)) {
-            bridge.deferNativeCompact(s, existingTurn)
+            deferNativeCompact(bridge.compactionHost, s, existingTurn)
           }
           const flattened = checkpointFps.length > 0 && matchedResults.size === 0
           if (checkpointFps.length && matchedResults.size < existingTurn.dispatchedCallIds.size) {
@@ -7703,7 +4437,7 @@ export class SessionBridgeManager {
                     bridge.finishControllerWithError(existingTurn, existingTurn.promptError)
                     s.activeTurn = undefined
                   } else {
-                    bridge.finalizeTurnStop(s, existingTurn)
+                    finalizeTurnStop(bridge.finalizeTurnHost, s, existingTurn)
                   }
                 } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
                   bridge.scheduleFlushToolCalls(s, existingTurn)
@@ -7757,7 +4491,7 @@ export class SessionBridgeManager {
 
         if (isSyntheticRestartAfterError(options.prompt)) {
           return {
-            stream: bridge.createImmediateTextStream(
+            stream: createImmediateTextStream(
               "Skipped auto-resume after server restart because the previous Antigravity turn halted on an API error. Send a new message when ready.",
               "restart_skipped",
             ),
@@ -7777,7 +4511,7 @@ export class SessionBridgeManager {
         // with zero lockout.
         const activeCooldown = bridge.cooldownForModel(modelID)
         if (activeCooldown) {
-          return { stream: bridge.createCooldownStream(activeCooldown) }
+          return { stream: createCooldownStream(activeCooldown) }
         }
 
         // A real turn is starting on this session: it is no longer an idle
@@ -7816,7 +4550,7 @@ export class SessionBridgeManager {
         // Wait for any in-flight native `/compact` or `/usage` command so the
         // follow-up prompt never races on the same `acpSessionId`.
         if (s.compactingPromise || s.nativeUsagePromise) {
-          await bridge.waitForCompactingBarrier(s, options.abortSignal)
+          await waitForCompactingBarrier(s, options.abortSignal)
         }
         options.abortSignal?.throwIfAborted()
 
@@ -7826,7 +4560,7 @@ export class SessionBridgeManager {
         {
           const postSettleCooldown = bridge.cooldownForModel(modelID)
           if (postSettleCooldown) {
-            return { stream: bridge.createCooldownStream(postSettleCooldown) }
+            return { stream: createCooldownStream(postSettleCooldown) }
           }
         }
 
@@ -7874,14 +4608,14 @@ export class SessionBridgeManager {
           ensured = await bridge.ensureAcpSession(s, { forkPrompt: options.prompt })
         } catch (err) {
           if (err instanceof PluginDisposedError || bridge.disposed) {
-            return { stream: bridge.createDisposedStream() }
+            return { stream: createDisposedStream() }
           }
           if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
             const msg = err instanceof Error ? err.message : String(err)
             s.lastError = msg
             bridge.notifyChanged(sessionID)
             return {
-              stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
+              stream: createImmediateTextStream(msg, "agy_unavailable"),
             }
           }
           throw err
@@ -7984,7 +4718,7 @@ export class SessionBridgeManager {
           if (hasUnsyncedAdoptedCompaction && !s.pendingNativeCompact) {
             bridge.diag(s, "syncing native /compact for belatedly adopted OpenCode background compaction")
           }
-          const deferredOutcome = await bridge.runNativeCompact(s, { modelID, variant })
+          const deferredOutcome = await runNativeCompact(bridge.compactionHost, s, { modelID, variant })
           options.abortSignal?.throwIfAborted()
           if (deferredOutcome.unsupported) {
             await bridge.softResetForHandoff(sessionID)
@@ -8015,7 +4749,7 @@ export class SessionBridgeManager {
           const useHandoff = needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
           const stripCompactionCheckpoint = !useHandoff && !hadFreshStart && s.acpSessionHasDispatchedPrompt === true
           const activeUserCount = useHandoff && firstForkTurn ? await bridge.forkHandoffUserCount(s) : undefined
-          const mediaCapabilities = bridge.procPromptMediaCapabilities(proc)
+          const mediaCapabilities = procPromptMediaCapabilities(proc)
           const blocks = useHandoff
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
                 maxChars: 16_000,
@@ -8034,9 +4768,9 @@ export class SessionBridgeManager {
           if (
             !hadFreshStart &&
             s.acpSessionHasDispatchedPrompt &&
-            bridge.syncCheckpointAdvancement(s, acpSessionId)
+            syncCheckpointAdvancement(bridge.contextSyncHost, s, acpSessionId)
           ) {
-            void bridge.persistContextSyncState(s, acpSessionId)
+            void persistContextSyncState(bridge.ctx, s, acpSessionId)
           }
           const observedApiVersion = s.apiInstructionsVersion
           const legacyRebaseline = s.pendingLegacyContextRebaseline === true
@@ -8045,14 +4779,14 @@ export class SessionBridgeManager {
           let liveApiFromLiveList = false
           if (
             s.codeModeEnabled &&
-            bridge.procSupportsSystemPromptAppend(proc) &&
+            procSupportsSystemPromptAppend(proc) &&
             (legacyRebaseline ||
               postCompactionApiReminder ||
               s.adoptUnrecordedApiBaseline === true ||
-              bridge.isApiInstructionsDirty(s))
+              isApiInstructionsDirty(s))
           ) {
-            if (bridge.hasLiveApiInstructionsEndpoint()) {
-              const fetched = await bridge.fetchLiveApiInstructions(s)
+            if (hasLiveApiInstructionsEndpoint(bridge.ctx)) {
+              const fetched = await fetchLiveApiInstructions(bridge.ctx, s)
               if (fetched !== undefined) {
                 liveApi = fetched
                 liveApiFromLiveList = true
@@ -8063,7 +4797,7 @@ export class SessionBridgeManager {
             }
           }
           const liveCodeModeCatalog = s.codeModeEnabled
-            ? bridge.liveCodeModeCatalogForSession(s)
+            ? liveCodeModeCatalogForSession(bridge.mcpPassthroughHost, s)
             : undefined
           const liveCodeModeCatalogFp = fingerprintCodeModeCatalog(liveCodeModeCatalog)
           const adoptUnrecordedCatalog =
@@ -8083,7 +4817,7 @@ export class SessionBridgeManager {
           const legacyRebaselineCovered =
             !legacyRebaseline ||
             ((!s.codeModeEnabled ||
-              !bridge.procSupportsSystemPromptAppend(proc) ||
+              !procSupportsSystemPromptAppend(proc) ||
               liveApi !== undefined) &&
               (!s.codeModeEnabled ||
                 !s.contextSnapshot?.rawCodeModeCatalog ||
@@ -8108,7 +4842,7 @@ export class SessionBridgeManager {
         // No ACP work has started yet. Leave the preamble and fresh-session
         // handoff intact for the next call with the original input + steer.
         if (startupSteers.size > 0) {
-          return { stream: bridge.createImmediateTextStream("", "steered") }
+          return { stream: createImmediateTextStream("", "steered") }
         }
 
         const turn: ActiveTurn = {
@@ -8176,7 +4910,7 @@ export class SessionBridgeManager {
                 s.adoptUnrecordedApiBaseline = undefined
               } else if (
                 s.adoptUnrecordedApiBaseline === true &&
-                !bridge.hasLiveApiInstructionsEndpoint() &&
+                !hasLiveApiInstructionsEndpoint(bridge.ctx) &&
                 s.contextSnapshot !== undefined
               ) {
                 s.adoptUnrecordedApiBaseline = undefined
@@ -8208,7 +4942,7 @@ export class SessionBridgeManager {
                 contextSyncChanged = true
               }
               if (contextSyncChanged && !persistsHandoff) {
-                void bridge.persistContextSyncState(s, attemptId, {
+                void persistContextSyncState(bridge.ctx, s, attemptId, {
                   allowClear: clearedLegacyRebaseline,
                 })
               }
@@ -8266,7 +5000,7 @@ export class SessionBridgeManager {
                     if (acceptedHandoff) {
                       if (s.forkNeedsStorageProof) await bridge.persistReadyFork(sessionID, attemptId)
                       await bridge.runStorageSet(sessionID, attemptId)
-                      await bridge.persistContextSyncState(s, attemptId)
+                      await persistContextSyncState(bridge.ctx, s, attemptId)
                     }
                     if (sendsPreamble) await bridge.runPreambleDeliveredSet(sessionID, attemptId)
                   })()
@@ -8351,7 +5085,7 @@ export class SessionBridgeManager {
                 if (turn.dispatchedCallIds.size === 0 && turn.controller) {
                   if (handoffWrite) await handoffWrite
                   if (s.activeTurn !== turn || isTurnClosing(turn)) return
-                  bridge.finalizeTurnStop(s, turn)
+                  finalizeTurnStop(bridge.finalizeTurnHost, s, turn)
                 }
               })
               .catch(async (err) => {
@@ -8415,103 +5149,4 @@ export class SessionBridgeManager {
       },
     }
   }
-}
-
-function compactNativeUsageGroupName(raw: string): string {
-  const cleaned = raw.replace(/\*\*/g, "").trim()
-  if (/^gemini\s+models?$/i.test(cleaned)) return "Gemini"
-  if (/^claude\s+and\s+gpt\s+models?$/i.test(cleaned)) return "Claude/GPT"
-  return cleaned.replace(/\s+models?$/i, "").trim() || cleaned
-}
-
-function compactNativeUsageBucket(line: string): string | null {
-  const trimmed = line.replace(/^[-*]\s*/, "").trim()
-  const match = /^([^:]+):\s*([^(]+?)(?:\s*\([^)]*\))?$/.exec(trimmed)
-  if (!match) return null
-  const label = match[1].trim()
-  const value = match[2].trim()
-  if (!value) return null
-  if (/five\s+hour|5h/i.test(label)) return `5h ${value}`
-  if (/weekly|7d|1w/i.test(label)) return `wk ${value}`
-  if (/daily|24h|1d/i.test(label)) return `1d ${value}`
-  return `${label.replace(/\s+Limit\s+Remaining$/i, "").trim()} ${value}`
-}
-
-export function formatNativeUsageMarkdown(rawMarkdown: string, planTier?: string | null): string {
-  const body = rawMarkdown.trim()
-  const tier = planTier?.trim()
-  const sections: string[] = []
-  if (tier && !body.toLowerCase().includes(tier.toLowerCase())) {
-    sections.push(`### Antigravity Usage (${tier})`)
-  }
-  sections.push(body)
-  sections.push("_Live via `agy acp /usage` · `/agy-usage refresh` to refresh._")
-  return sections.join("\n\n")
-}
-
-export function formatNativeUsageSummary(rawMarkdown: string, planTier?: string | null): string {
-  const tier = planTier?.trim()
-  const prefix = tier ? `Antigravity Usage (${tier})` : "Antigravity Usage"
-  const parts: string[] = []
-  const lines = rawMarkdown.split(/\r?\n/)
-
-  let inQuota = false
-  let currentGroup: { name: string; buckets: string[] } | null = null
-  const groups: Array<{ name: string; buckets: string[] }> = []
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim()
-    if (!trimmed) continue
-    if (/^#{1,6}\s+quota\b/i.test(trimmed)) {
-      inQuota = true
-      continue
-    }
-    if (/^#{1,6}\s+/.test(trimmed)) {
-      inQuota = false
-      continue
-    }
-    if (!inQuota) {
-      const ctxMatch = /^[-*]\s*Context:\s*(.+)$/i.exec(trimmed)
-      if (ctxMatch) {
-        parts.push(`Context ${ctxMatch[1].trim()}`)
-        continue
-      }
-      const totalMatch = /^[-*]\s*Total\s+tokens:\s*(.+)$/i.exec(trimmed)
-      if (totalMatch && totalMatch[1].trim() !== "0") {
-        parts.push(`Total ${totalMatch[1].trim()}`)
-        continue
-      }
-      continue
-    }
-
-    const groupMatch = /^[-*]\s*\*\*(.+?)\*\*\s*$/.exec(trimmed)
-    if (groupMatch) {
-      currentGroup = { name: compactNativeUsageGroupName(groupMatch[1]), buckets: [] }
-      groups.push(currentGroup)
-      continue
-    }
-    if (currentGroup && /^\s{2,}[-*]\s*/.test(rawLine)) {
-      const bucket = compactNativeUsageBucket(trimmed)
-      if (bucket) currentGroup.buckets.push(bucket)
-    }
-  }
-
-  for (const group of groups) {
-    if (group.buckets.length > 0) {
-      parts.push(`${group.name} ${group.buckets.join(", ")}`)
-    } else {
-      parts.push(group.name)
-    }
-  }
-
-  if (parts.length === 0) {
-    const fallback = lines
-      .map((l) => l.replace(/^#{1,6}\s*/, "").replace(/^[-*]\s*/, "").replace(/\*\*/g, "").trim())
-      .filter(Boolean)
-      .slice(0, 2)
-      .join(" · ")
-    return fallback ? `${prefix}: ${fallback.replace(/\s+/g, " ")}` : prefix
-  }
-
-  return `${prefix}: ${parts.join(" · ").replace(/\s+/g, " ")}`
 }
