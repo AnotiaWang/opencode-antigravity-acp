@@ -463,6 +463,10 @@ export class SessionBridgeManager {
       trackActiveProc: (proc) => {
         this.activeProcs.add(proc)
       },
+      markProcIntentionallyDisposed: (proc) => {
+        this.intentionallyDisposed.add(proc)
+        this.activeProcs.delete(proc)
+      },
       disposeSupersededProc: (proc) => this.disposeSupersededProc(proc),
       authenticateProc: (proc) => this.authenticateProc(proc),
       capturePlanTier: (res) => this.capturePlanTier(res),
@@ -3808,10 +3812,10 @@ export class SessionBridgeManager {
       if (!proc || s.proc === proc) {
         tornDownSid = s.acpSessionId
         this.clearBoundAcpState(s, { clearProc: true })
+        s.lastModelId = undefined
+        s.settlingPrompt = undefined
         void this.runStorageRemove(s.sessionID)
       }
-      s.lastModelId = undefined
-      s.settlingPrompt = undefined
       if (proc && !proc.isClosed) {
         if (opts.fromStreamChunk && (tornDownSid ?? acpSessionId)) {
           proc.notifyCancel((tornDownSid ?? acpSessionId)!)
@@ -4535,6 +4539,8 @@ export class SessionBridgeManager {
             s.settlingPrompt === settling
           ) {
             const wedgedAcpSid = s.acpSessionId
+            bridge.intentionallyDisposed.add(settlingProc)
+            bridge.activeProcs.delete(settlingProc)
             bridge.clearBoundAcpState(s, { clearProc: true })
             s.lastError =
               "Previous Antigravity prompt did not settle in time; started a fresh session."

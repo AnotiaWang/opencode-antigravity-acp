@@ -54,6 +54,7 @@ export interface BridgeIsolatedGenerateHost {
   readonly getSessionCwd: (sessionID: string) => string | undefined
   readonly createProc: (options: AcpProcessOptions) => AcpProcess
   readonly trackActiveProc: (proc: AcpProcess) => void
+  readonly markProcIntentionallyDisposed: (proc: AcpProcess) => void
   readonly disposeSupersededProc: (proc: AcpProcess) => Promise<void>
   readonly authenticateProc: (proc: AcpProcess) => Promise<void>
   readonly capturePlanTier: (response: unknown) => void
@@ -238,6 +239,7 @@ export async function runIsolatedGenerateStream(
   host.trackActiveProc(proc)
 
   const cleanupProc = async () => {
+    host.markProcIntentionallyDisposed(proc)
     const sidToClose = acpSessionId
     acpSessionId = undefined
     if (sidToClose && !proc.isClosed) {
