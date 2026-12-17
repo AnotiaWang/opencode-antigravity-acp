@@ -143,6 +143,11 @@ export const CODE_MODE_SUBAGENT_GUIDANCE = [
   "When delegating general tasks to a subagent, prefer OpenCode's `mcp_oc_subagent` tool over native `invoke_subagent` so the host UI streams live child-session progress, tool calls, and cancellation. Reserve native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: \"branch\"`, or `send_message` coordination).",
 ].join("\n")
 
+export const CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE = [
+  "# Native Background Tasks",
+  "Antigravity-managed background tasks (such as background shell commands or timers tracked via `manage_task`) run and wake this session natively inside Antigravity, separate from the host's external background-task registry. Monitor or wait on them directly through Antigravity's native lifecycle, and reserve external host status or wait tools for host-owned tasks rather than passing internal Antigravity task IDs to them.",
+].join("\n")
+
 /**
  * Passive background wait native tools (`schedule` -> `acp_schedule`,
  * `swarm_wait` -> `acp_swarm_wait`) stay `in_progress` across the entire sleep

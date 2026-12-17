@@ -229,3 +229,66 @@ test("does not proxy a POST when the client closes as the body read finishes", a
     await upstream.stop(true)
   }
 })
+
+test("configures generous server timeouts and closes /mcp/ connections without breaking /proxy/ keep-alive", async () => {
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch() {
+      return Response.json({ jsonrpc: "2.0", id: 1, result: { ok: true } })
+    },
+  })
+  const relay = new McpRelayServer({
+    getTools: () => [],
+    callTool: async (_sid, name) => {
+      if (name === "fail") throw new Error("boom")
+      return { content: [{ type: "text", text: "ok" }] }
+    },
+  })
+  try {
+    await relay.start()
+    const server = relay["server"]
+    expect(server?.keepAliveTimeout).toBe(120_000)
+    expect(server?.headersTimeout).toBe(125_000)
+    expect(server?.requestTimeout).toBe(0)
+
+    const local = relay.urlForSession("session")
+    const auth = { Authorization: `Bearer ${relay.token}` }
+
+    const mcpResponses = [
+      // 200 JSON-RPC success
+      { res: await post(relay, local, JSON.stringify({ ...TOOL_CALL, id: 1 })), status: 200 },
+      // 200 JSON-RPC method-not-found error
+      { res: await post(relay, local, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "unknown/method" })), status: 200 },
+      // 202 JSON-RPC notification
+      { res: await post(relay, local, JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })), status: 202 },
+      // 400 parse error
+      { res: await post(relay, local, "{not-json"), status: 400 },
+      // 405 GET / 200 DELETE / 405 PUT
+      { res: await fetch(local, { method: "GET", headers: auth }), status: 405 },
+      { res: await fetch(local, { method: "DELETE", headers: auth }), status: 200 },
+      { res: await fetch(local, { method: "PUT", headers: auth }), status: 405 },
+      // 500 internal error
+      {
+        res: await post(relay, local, JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "fail" } })),
+        status: 500,
+      },
+    ]
+
+    for (const { res, status } of mcpResponses) {
+      expect(res.status).toBe(status)
+      expect(res.headers.get("connection")?.toLowerCase()).toBe("close")
+      await res.text()
+    }
+
+    // /proxy/ must NOT force Connection: close so streaming/SSE keep-alive stays intact
+    const proxy = relay.registerHttpProxy("upstream", { url: upstream.url.href })
+    const proxyRes = await post(relay, proxy, JSON.stringify({ ...TOOL_CALL, id: 1 }))
+    expect(proxyRes.status).toBe(200)
+    expect(proxyRes.headers.get("connection")?.toLowerCase()).not.toBe("close")
+    expect(await proxyRes.json()).toEqual({ jsonrpc: "2.0", id: 1, result: { ok: true } })
+  } finally {
+    await relay.stop()
+    await upstream.stop(true)
+  }
+})

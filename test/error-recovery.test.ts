@@ -1135,4 +1135,93 @@ describe("streaming agent_message_chunk error false-positive protection", () => 
     expect(handles[0].proc.isClosed).toBe(false)
     await bridge.disposeAll()
   })
+
+  test("P1-5: disposing teardown skips redundant proc.cancel before dispose/killImmediate, while live-proc cancel paths keep proc.cancel", async () => {
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+    const { ctx: ctx2 } = makeMockCtx()
+    const bridge2 = new SessionBridgeManager(ctx2, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+
+      // 1. resetSession (disposeProc: true) during an active turn disposes proc without cancel/closeSession
+      const res1 = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Reset me" }] }],
+        headers: { "x-opencode-session-id": "ses-p1-5-reset" },
+      } as any)
+      const p1 = readAllParts(res1.stream)
+      await waitUntil(() => handles[0]?.promptCalls.length === 1)
+      await bridge.resetSession("ses-p1-5-reset")
+      await p1
+      expect(handles[0].proc.disposed).toBe(true)
+      expect(handles[0].cancelCalls).toEqual([])
+      expect(handles[0].closeSessionCalls).toEqual([])
+
+      // 2. Non-disposing handleInterrupt keeps proc alive and DOES send proc.cancel
+      const res2 = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Interrupt me" }] }],
+        headers: { "x-opencode-session-id": "ses-p1-5-interrupt" },
+      } as any)
+      const p2 = readAllParts(res2.stream)
+      await waitUntil(() => handles[1]?.promptCalls.length === 1)
+      const sid2 = handles[1].promptCalls[0].sid
+      await bridge.handleInterrupt("ses-p1-5-interrupt", "Interrupted by user")
+      await p2
+      expect(handles[1].proc.disposed).toBe(false)
+      expect(handles[1].cancelCalls).toEqual([sid2])
+
+      // 3. Global breaker 403 chunk kills proc immediately without redundant proc.cancel
+      const res3 = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Trigger 403" }] }],
+        headers: { "x-opencode-session-id": "ses-p1-5-403" },
+      } as any)
+      const p3 = readAllParts(res3.stream)
+      await waitUntil(() => handles[2]?.promptCalls.length === 1)
+      handles[2].emitUpdate(handles[2].promptCalls[0].sid, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "\n⚠ PERMISSION_DENIED (code 403): Forbidden\n" },
+      })
+      await p3
+      expect(handles[2].proc.isClosed).toBe(true)
+      expect(handles[2].cancelCalls).toEqual([])
+
+      // 4. Isolated generate abort disposes proc without redundant proc.cancel/closeSession
+      const lm2 = bridge2.createLanguageModel("gemini-4-neon")
+      const ac = new AbortController()
+      const res4 = await lm2.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Isolated abort" }] }],
+        headers: { "x-opencode-session-id": "ses-p1-5-gen", "x-opencode-request-kind": "generate" },
+        abortSignal: ac.signal,
+      } as any)
+      const p4 = readAllParts(res4.stream)
+      await waitUntil(() => handles[3]?.promptCalls.length === 1)
+      ac.abort(new Error("user cancelled"))
+      await p4
+      await waitUntil(() => handles[3].proc.disposed)
+      expect(handles[3].cancelCalls).toEqual([])
+      expect(handles[3].closeSessionCalls).toEqual([])
+
+      // 5. disposeAll during an active turn disposes proc without redundant proc.cancel
+      const res5 = await lm2.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Dispose me" }] }],
+        headers: { "x-opencode-session-id": "ses-p1-5-dispose" },
+      } as any)
+      const p5 = readAllParts(res5.stream)
+      await waitUntil(() => handles[4]?.promptCalls.length === 1)
+      await bridge2.disposeAll()
+      await p5
+      expect(handles[4].proc.disposed).toBe(true)
+      expect(handles[4].cancelCalls).toEqual([])
+    } finally {
+      await bridge2.disposeAll()
+      await bridge.disposeAll()
+    }
+  })
 })

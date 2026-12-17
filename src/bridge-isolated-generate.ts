@@ -55,8 +55,10 @@ export interface BridgeIsolatedGenerateHost {
   readonly getSessionCwd: (sessionID: string) => string | undefined
   readonly createProc: (options: AcpProcessOptions) => AcpProcess
   readonly trackActiveProc: (proc: AcpProcess) => void
-  readonly markProcIntentionallyDisposed: (proc: AcpProcess) => void
-  readonly disposeSupersededProc: (proc: AcpProcess) => Promise<void>
+  readonly disposeProcWithoutCancel: (
+    proc: AcpProcess,
+    opts?: { readonly immediate?: boolean },
+  ) => Promise<void>
   readonly authenticateProc: (proc: AcpProcess) => Promise<void>
   readonly capturePlanTier: (response: unknown) => void
   readonly applyAcpModelTarget: (
@@ -207,11 +209,6 @@ export async function runIsolatedGenerateStream(
           finished = true
           const bucket = isGlobalBreakerError(apiErrorText) ? "global" : quotaBucketForModel(modelID)
           const rec = host.tripCircuitBreaker(apiErrorText, bucket)
-          if (acpSessionId && !proc.isClosed) {
-            try {
-              proc.cancel(acpSessionId)
-            } catch {}
-          }
           closeOpen()
           emitIsolated({
             type: "error",
@@ -223,12 +220,7 @@ export async function runIsolatedGenerateStream(
             streamController.close()
           } catch {}
           streamController = undefined
-          if (!proc.isClosed && typeof proc.killImmediate === "function") {
-            try {
-              proc.killImmediate()
-            } catch {}
-          }
-          void runCleanup()
+          void runCleanup({ immediate: true })
           return
         }
         emitStreamTextDelta(blockState, emitIsolated, text)
@@ -239,32 +231,26 @@ export async function runIsolatedGenerateStream(
   })
   host.trackActiveProc(proc)
 
-  const cleanupProc = async () => {
-    host.markProcIntentionallyDisposed(proc)
+  const cleanupProc = async (opts?: { readonly immediate?: boolean; readonly closeSession?: boolean }) => {
     const sidToClose = acpSessionId
     acpSessionId = undefined
-    if (sidToClose && !proc.isClosed) {
+    if (opts?.closeSession && !opts.immediate && sidToClose && !proc.isClosed) {
       try {
         await proc.closeSession(sidToClose)
       } catch {}
     }
-    await host.disposeSupersededProc(proc)
+    await host.disposeProcWithoutCancel(proc, opts?.immediate ? { immediate: true } : undefined)
   }
 
   let cleanupOnce: Promise<void> | undefined
-  const runCleanup = () => {
-    cleanupOnce ??= cleanupProc()
+  const runCleanup = (opts?: { readonly immediate?: boolean; readonly closeSession?: boolean }) => {
+    cleanupOnce ??= cleanupProc(opts)
     return cleanupOnce
   }
 
   let startupAborted = false
   const onStartupAbort = () => {
     startupAborted = true
-    if (acpSessionId && !proc.isClosed) {
-      try {
-        proc.cancel(acpSessionId)
-      } catch {}
-    }
     void runCleanup()
   }
   options.abortSignal?.addEventListener("abort", onStartupAbort, { once: true })
@@ -326,11 +312,6 @@ export async function runIsolatedGenerateStream(
       const onAbort = () => {
         if (finished) return
         finished = true
-        if (acpSessionId && !proc.isClosed) {
-          try {
-            proc.cancel(acpSessionId)
-          } catch {}
-        }
         closeOpen()
         try {
           controller.enqueue({
@@ -357,11 +338,13 @@ export async function runIsolatedGenerateStream(
       } catch {
         isolatedUsageBaseline = undefined
       }
+      let promptSucceeded = false
       proc
         .prompt(activeSid, separateAdjacentTextBlocks(promptBlocks))
         .then((promptRes) => {
           if (finished) return
           finished = true
+          promptSucceeded = true
           closeOpen()
           let resolvedRawUsage = hasPromptUsageMetrics(promptRes?.usage)
             ? promptRes?.usage
@@ -407,17 +390,12 @@ export async function runIsolatedGenerateStream(
         .finally(() => {
           options.abortSignal?.removeEventListener("abort", onAbort)
           streamController = undefined
-          void runCleanup()
+          void runCleanup(promptSucceeded ? { closeSession: true } : undefined)
         })
     },
     cancel: () => {
       if (!finished) {
         finished = true
-        if (acpSessionId && !proc.isClosed) {
-          try {
-            proc.cancel(acpSessionId)
-          } catch {}
-        }
       }
       streamController = undefined
       return runCleanup()

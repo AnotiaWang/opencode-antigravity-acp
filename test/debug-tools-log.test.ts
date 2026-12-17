@@ -103,3 +103,22 @@ test("logNativeTool redacts before 300-char truncation and warns once per proces
     warnSpy.mockRestore()
   }
 })
+
+test("logNativeTool routes warning to injected warn sink without calling console.warn", () => {
+  tempDir = mkdtempSync(join(tmpdir(), "acp-debug-sink-"))
+  const logFile = join(tempDir, "toolcalls.jsonl")
+  process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS = "1"
+  process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE = logFile
+
+  const consoleWarn = spyOn(console, "warn").mockImplementation(() => {})
+  const warnings: string[] = []
+  try {
+    logNativeTool("sink_tool", "read", { Path: "/tmp/x" }, "read", (msg) => warnings.push(msg))
+    expect(consoleWarn).not.toHaveBeenCalled()
+    expect(warnings).toEqual([
+      `antigravity-acp: tool debug log enabled -> ${logFile}; it may contain command and file snippets`,
+    ])
+  } finally {
+    consoleWarn.mockRestore()
+  }
+})

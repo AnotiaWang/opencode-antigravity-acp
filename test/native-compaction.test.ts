@@ -18,6 +18,7 @@ import {
   readAgyCheckpointStepBaseline,
   readAgyLatestCheckpointSummary,
 } from "../src/agy-usage-db.js"
+import { consumeIntermediateStepUsage } from "../src/bridge-usage.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
   extractCompactionCheckpointFingerprints,
@@ -2211,6 +2212,164 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
         id: "gemini-4-neon",
       })
       expect(sess.pendingNativeCompact).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("P1-4: mid-turn AGY checkpoint clears suppressContextOverflowUsage and pendingNativeCompact, while initial undefined -> N preserves suppression", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    let finishTurn!: () => void
+    let liveCheckpointIdx: number | undefined = 5
+    let dbStep = 0
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readCheckpointStepBaseline: () => liveCheckpointIdx,
+      readUsageDbBaseline: () => 0,
+      readUsageDbDeltaWithCursor: (_sid, cursor) => {
+        if (dbStep <= (cursor ?? 0)) return undefined
+        if (dbStep === 1) {
+          return {
+            maxIdx: 1,
+            usage: { inputTokens: 480_000, cachedReadTokens: 20_000, outputTokens: 500, thoughtTokens: 0 },
+          }
+        }
+        return {
+          maxIdx: dbStep,
+          usage: { inputTokens: 2_500, cachedReadTokens: 31_000, outputTokens: 400, thoughtTokens: 50 },
+        }
+      },
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.31",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (sid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") return { stopReason: "end_turn" }
+            await new Promise<void>((r) => {
+              finishTurn = r
+            })
+            h.emitUpdate(sid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "ok" },
+            })
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const sid = "ses-p1-4-checkpoint"
+      const headers = { "x-opencode-session-id": sid }
+
+      // Part (a): mid-turn AGY checkpoint advancement (5 -> 12) clears suppression & pendingNativeCompact
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+        headers,
+      } as any)
+      const parts1Promise = readAllParts(s1)
+      for (let i = 0; i < 100 && harness.prompts.length < 1; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+
+      const deferred1 = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "mid-turn summary 1",
+      })
+      bridge.handleCompactionEnded(sid, deferred1.summary, {
+        providerID: "antigravity-acp",
+        id: "gemini-4-neon",
+      })
+      const sess = (bridge as any).sessions.get(sid)
+      expect(sess.activeTurn.suppressContextOverflowUsage).toBe(true)
+      expect(sess.pendingNativeCompact).toBe(true)
+      expect(sess.lastCheckpointStepIdx).toBe(5)
+
+      // Pre-compact intermediate relay step: checkpoint has NOT advanced (5 === 5), so input stays suppressed
+      dbStep = 1
+      const preCompactStep = consumeIntermediateStepUsage((bridge as any).usageHost, sess, sess.activeTurn)
+      expect(preCompactStep.inputTokens).toEqual({ total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 })
+      expect(preCompactStep.outputTokens.total).toBe(500)
+      expect(sess.activeTurn.suppressContextOverflowUsage).toBe(true)
+      expect(sess.pendingNativeCompact).toBe(true)
+
+      // AGY internally auto-compacts mid-turn (step_type = 23 advances 5 -> 12):
+      // intermediate step usage clears suppression & pendingNativeCompact and reports real post-compact occupancy
+      liveCheckpointIdx = 12
+      dbStep = 2
+      const postCompactStep = consumeIntermediateStepUsage((bridge as any).usageHost, sess, sess.activeTurn)
+      expect(postCompactStep.inputTokens.noCache).toBe(2_500)
+      expect(postCompactStep.inputTokens.cacheRead).toBe(31_000)
+      expect(sess.activeTurn.suppressContextOverflowUsage).toBe(false)
+      expect(sess.pendingNativeCompact).toBe(false)
+      expect(sess.lastCheckpointStepIdx).toBe(12)
+
+      // Also verify resolveTurnUsage clears suppression & pendingNativeCompact when checkpoint advances before stop
+      sess.activeTurn.suppressContextOverflowUsage = true
+      sess.pendingNativeCompact = true
+      liveCheckpointIdx = 15
+      dbStep = 3
+      finishTurn()
+      const parts1 = await parts1Promise
+      const fin1 = parts1.find((p) => p.type === "finish")
+      expect(fin1.usage.inputTokens.noCache).toBe(2_500)
+      expect(fin1.usage.inputTokens.cacheRead).toBe(31_000)
+      expect(sess.pendingNativeCompact).toBe(false)
+      expect(sess.lastCheckpointStepIdx).toBe(15)
+
+      // No redundant post-turn /compact was dispatched!
+      await new Promise((r) => setTimeout(r, 25))
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Turn 1"])
+
+      // Part (b): initializing lastCheckpointStepIdx from undefined -> 12 must NOT prematurely clear suppression
+      sess.lastCheckpointStepIdx = undefined
+      dbStep = 1
+      const { stream: s2 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Turn 2" }] }],
+        headers,
+      } as any)
+      const parts2Promise = readAllParts(s2)
+      for (let i = 0; i < 100 && harness.prompts.length < 2; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      // Reset back to undefined right before mid-turn deferral to isolate the undefined -> N path
+      sess.lastCheckpointStepIdx = undefined
+      const deferred2 = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "mid-turn summary 2",
+      })
+      bridge.handleCompactionEnded(sid, deferred2.summary, {
+        providerID: "antigravity-acp",
+        id: "gemini-4-neon",
+      })
+      expect(sess.activeTurn.suppressContextOverflowUsage).toBe(true)
+      expect(sess.pendingNativeCompact).toBe(true)
+
+      // Baseline is still 15 (initializing undefined -> 15, NOT an advancement)
+      liveCheckpointIdx = 15
+      dbStep = 4
+      finishTurn()
+      const parts2 = await parts2Promise
+      const fin2 = parts2.find((p) => p.type === "finish")
+      // Input/cache usage stays suppressed (0) and deferred /compact runs at turn end
+      expect(fin2.usage.inputTokens).toEqual({
+        total: 0,
+        noCache: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      })
+      expect(fin2.usage.outputTokens.total).toBe(400)
+      expect(sess.lastCheckpointStepIdx).toBe(15)
+      for (let i = 0; i < 100 && !harness.prompts.some((p) => p.text === "/compact"); i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Turn 1", "Turn 2", "/compact"])
     } finally {
       await bridge.disposeAll()
     }

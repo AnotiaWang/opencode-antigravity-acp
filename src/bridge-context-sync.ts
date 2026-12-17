@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
 import type { AcpProcess } from "./acp-client.js"
 import {
+  CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE,
   CODE_MODE_SUBAGENT_GUIDANCE,
   CONTEXT_SYNC_STORAGE_KEY_PREFIX,
   procSupportsSystemPromptAppend,
@@ -165,6 +166,10 @@ export function systemPromptAppendForSession(
   if (catalog) parts.push(catalog)
   if (s.contextSnapshot?.mcpDescriptors.some((d) => d.name === "subagent")) {
     parts.push(CODE_MODE_SUBAGENT_GUIDANCE)
+  }
+  const hasHostTools = (s.contextSnapshot?.mcpDescriptors.length ?? 0) > 0
+  if (apiText || catalog || hasHostTools) {
+    parts.push(CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE)
   }
   return parts.length > 0 ? parts.join("\n\n") : undefined
 }

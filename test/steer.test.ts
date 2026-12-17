@@ -1878,4 +1878,156 @@ describe("index.ts inbox steer event subscription", () => {
       SessionBridgeManager.prototype.hasSession = origHasSession
     }
   })
+
+  test("P0-1: drops out-of-order enqueued/delivery.changed for already-settled inboxIDs (even before hasSession)", async () => {
+    const steerCalls: Array<{ sid: string; inboxID: string }> = []
+    const origHandleSteer = SessionBridgeManager.prototype.handleSteer
+    const origHasSession = SessionBridgeManager.prototype.hasSession
+    let sessionKnown = false
+
+    SessionBridgeManager.prototype.handleSteer = async function (sid: string, inboxID = "") {
+      steerCalls.push({ sid, inboxID })
+    }
+    SessionBridgeManager.prototype.hasSession = function (sid: string) {
+      return sessionKnown && sid === "ses-race"
+    }
+
+    const mock = makeMockCtx()
+    const scope = Effect.runSync(Scope.make())
+    try {
+      await Effect.runPromise(
+        (pluginDef as any).effect(mock.ctx).pipe(Effect.provideService(Scope.Scope, scope)),
+      )
+
+      // delivered/cancelled arrive BEFORE bridge.hasSession("ses-race") becomes true
+      mock.emitEvent({
+        type: "session.inbox.delivered",
+        data: { sessionID: "ses-race", inboxID: "msg-delivered-early" },
+      })
+      mock.emitEvent({
+        type: "session.inbox.cancelled",
+        data: { sessionID: "ses-race", inboxID: "msg-cancelled-early" },
+      })
+      await new Promise((r) => setTimeout(r, 15))
+      sessionKnown = true
+
+      // Lagging enqueued & delivery.changed for already-settled inboxIDs must be dropped synchronously
+      mock.emitEvent({
+        type: "session.inbox.enqueued",
+        data: {
+          sessionID: "ses-race",
+          inboxID: "msg-delivered-early",
+          item: { type: "user", delivery: "steer", payload: { text: "self" } },
+        },
+      })
+      mock.emitEvent({
+        type: "session.inbox.delivery.changed",
+        data: {
+          sessionID: "ses-race",
+          inboxID: "msg-delivered-early",
+          delivery: "steer",
+        },
+      })
+      mock.emitEvent({
+        type: "session.inbox.enqueued",
+        data: {
+          sessionID: "ses-race",
+          inboxID: "msg-cancelled-early",
+          item: { type: "user", delivery: "steer", payload: { text: "cancelled" } },
+        },
+      })
+      // Genuine fresh steer still fires
+      mock.emitEvent({
+        type: "session.inbox.enqueued",
+        data: {
+          sessionID: "ses-race",
+          inboxID: "msg-genuine-steer",
+          item: { type: "user", delivery: "steer", payload: { text: "real steer" } },
+        },
+      })
+
+      await waitUntil(() => steerCalls.length === 1)
+      await new Promise((r) => setTimeout(r, 20))
+      expect(steerCalls).toEqual([{ sid: "ses-race", inboxID: "msg-genuine-steer" }])
+    } finally {
+      await Effect.runPromise(Scope.close(scope, undefined as any))
+      SessionBridgeManager.prototype.handleSteer = origHandleSteer
+      SessionBridgeManager.prototype.hasSession = origHasSession
+    }
+  })
+
+  test("P0-1: handleSteer ignores inboxID already present in session.context without prior delivered event, while genuine mid-turn steer cancels", async () => {
+    const contextMessages: Array<{ id: string; type: string }> = [
+      { id: "msg-already-in-ctx", type: "user" },
+    ]
+    const { ctx } = makeMockCtx()
+    ;(ctx.session as any).context = () => Effect.succeed(contextMessages)
+
+    const authenticating = deferred()
+    const resumeAuth = deferred()
+    const { createProc, handles } = createFakeProcFactory({
+      onAuthenticate: () => {
+        authenticating.resolve()
+        return resumeAuth.promise
+      },
+    })
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      readPreamble: () => undefined,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+    const sid = "ses-self-steer-ctx"
+    const headers = { "x-opencode-session-id": sid }
+
+    try {
+      // 1. During startup window: stale inboxID already in context must NOT arm startupSteers
+      const opening = lm.doStream({
+        headers,
+        prompt: [{ role: "user", content: [{ type: "text", text: "Initial task" }] }],
+      })
+      await authenticating.promise
+      await bridge.handleSteer(sid, "msg-already-in-ctx")
+      resumeAuth.resolve()
+
+      const res = await opening
+      const reader = readAllParts(res.stream)
+      await waitUntil(() => handles[0]?.promptCalls.length === 1)
+      const h = handles[0]
+      const acpSid = h.promptCalls[0].sid
+
+      // 2. During active turn: stale inboxID already in context must NOT cancel the turn
+      await bridge.handleSteer(sid, "msg-already-in-ctx")
+      expect(h.cancelCalls).toEqual([])
+
+      // 3. Genuine mid-turn steer (inboxID NOT yet in session.context) cancels cleanly
+      h.promptCalls[0].settle.resolve({ stopReason: "cancelled" })
+      const steerPromise = bridge.handleSteer(sid, "msg-genuine-mid-turn")
+      // Re-test on a live unsettled turn to verify cancel fires
+      await steerPromise
+      const parts1 = await reader
+      expect(parts1.at(-1)?.finishReason?.raw).toBe("cancelled")
+
+      // Start turn 2 and verify genuine mid-turn steer cancels an unsettled prompt
+      const res2 = await lm.doStream({
+        headers,
+        prompt: [{ role: "user", content: [{ type: "text", text: "Second task" }] }],
+      })
+      const reader2 = readAllParts(res2.stream)
+      await waitUntil(() => h.promptCalls.length === 2)
+      await bridge.handleSteer(sid, "msg-already-in-ctx")
+      expect(h.cancelCalls).toEqual([])
+
+      const steer2 = bridge.handleSteer(sid, "msg-real-mid-turn-2")
+      await waitUntil(() => h.cancelCalls.length === 1)
+      expect(h.cancelCalls).toEqual([acpSid])
+      h.promptCalls[1].settle.resolve({ stopReason: "cancelled" })
+      await steer2
+      const parts2 = await reader2
+      expect(parts2.at(-1)?.finishReason).toEqual({ unified: "stop", raw: "steered" })
+    } finally {
+      resumeAuth.resolve()
+      await bridge.disposeAll()
+    }
+  })
 })

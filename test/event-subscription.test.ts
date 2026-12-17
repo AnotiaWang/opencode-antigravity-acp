@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test"
-import { Context, Deferred, Effect, Queue, Stream } from "effect"
+import { Context, Deferred, Effect, Logger, Queue, Stream } from "effect"
 import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
@@ -123,7 +123,15 @@ for (const failure of ["async rejection", "sync throw"] as const) {
       if (id === "A") throw error
       Effect.runSync(Deferred.succeed(finished, undefined))
     })
-    const warn = spyOn(console, "warn").mockImplementation(() => {})
+    const consoleWarn = spyOn(console, "warn").mockImplementation(() => {})
+    const warningLogs: Array<{ readonly level: string; readonly message: unknown }> = []
+    const testLoggerLayer = Logger.layer([
+      Logger.make((entry) => {
+        if (entry.logLevel === "Warn") {
+          warningLogs.push({ level: entry.logLevel, message: entry.message })
+        }
+      }),
+    ])
     let subscriptions = 0
     let streamStarts = 0
 
@@ -157,7 +165,7 @@ for (const failure of ["async rejection", "sync throw"] as const) {
         yield* Deferred.await(finished).pipe(Effect.timeout("1 second"))
       })
 
-      await Effect.runPromise(Effect.scoped(run))
+      await Effect.runPromise(Effect.scoped(run).pipe(Effect.provide(testLoggerLayer)))
       expect(subscriptions).toBe(1)
       expect(streamStarts).toBe(1)
       expect(toolResult.mock.calls).toEqual([
@@ -174,18 +182,85 @@ for (const failure of ["async rejection", "sync throw"] as const) {
       expect(deleteSession.mock.calls).toEqual(
         failure === "async rejection" ? [["A"], ["B"]] : [["B"]],
       )
-      expect(warn).toHaveBeenCalledTimes(1)
-      expect(warn).toHaveBeenCalledWith(
+      expect(consoleWarn).not.toHaveBeenCalled()
+      expect(warningLogs).toHaveLength(1)
+      expect(warningLogs[0]?.message).toEqual([
         expect.stringContaining("session event handler failed"),
-        { type: failedEvent.type, sessionID: "A" },
-        expect.stringContaining(error.message),
-      )
+        {
+          type: failedEvent.type,
+          sessionID: "A",
+          cause: expect.stringContaining(error.message),
+        },
+      ])
     } finally {
       for (const spy of [
-        refreshModels, hasSession, steerEnabled, markDirty, interrupt, toolResult, compactionEnded, steer, deleteSession, warn,
+        refreshModels, hasSession, steerEnabled, markDirty, interrupt, toolResult, compactionEnded, steer, deleteSession, consoleWarn,
       ]) {
         spy.mockRestore()
       }
     }
   })
 }
+
+test("P2-6: plugin routes SessionBridgeManager runtime warnings to host Effect logger via captured context", async () => {
+  const warningLogs: unknown[] = []
+  const testLoggerLayer = Logger.layer([
+    Logger.make((entry) => {
+      if (entry.logLevel === "Warn") warningLogs.push(entry.message)
+    }),
+  ])
+  const consoleWarn = spyOn(console, "warn").mockImplementation(() => {})
+  let bridge!: SessionBridgeManager
+  const load = spyOn(SessionBridgeManager.prototype, "loadCachedModels").mockImplementation(async function () {
+    bridge = this
+    return { stale: false, changed: false }
+  })
+
+  try {
+    const noOp = () => Effect.void
+    const ctx = {
+      location: { directory: "/tmp/acp-logger-test" },
+      options: {},
+      storage: { get: noOp, set: noOp, remove: noOp },
+      session: { hook: noOp },
+      aisdk: { hook: noOp },
+      provider: { transform: noOp, reload: noOp },
+      rpc: { register: noOp },
+      event: { subscribe: () => Stream.empty },
+    } as unknown as Parameters<typeof plugin.effect>[0]
+
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* plugin.effect(ctx)
+          // Trigger bridge runtime warning outside any Effect fiber
+          ;(bridge as any).diag({ sessionID: "ses-warn" }, "question bridge: test warning", undefined, {
+            openNativeTools: 2,
+          })
+          yield* Effect.sleep("20 millis")
+        }),
+      ).pipe(Effect.provide(testLoggerLayer)),
+    )
+
+    expect(consoleWarn).not.toHaveBeenCalled()
+    expect(warningLogs).toEqual([
+      ['[antigravity-acp:ses-warn] question bridge: test warning {"openNativeTools":2}'],
+    ])
+
+    // Standalone SessionBridgeManager with injected warn sink routes warnings without touching console.warn
+    const sink: string[] = []
+    const standalone = new SessionBridgeManager(ctx, "/tmp/acp-logger-test", undefined, {
+      warn: (msg) => sink.push(msg),
+    })
+    try {
+      ;(standalone as any).diag({ sessionID: "ses-sink" }, "injected warning")
+      expect(sink).toEqual(["[antigravity-acp:ses-sink] injected warning"])
+      expect(consoleWarn).not.toHaveBeenCalled()
+    } finally {
+      await standalone.disposeAll()
+    }
+  } finally {
+    load.mockRestore()
+    consoleWarn.mockRestore()
+  }
+})

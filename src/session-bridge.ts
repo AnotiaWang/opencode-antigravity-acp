@@ -165,7 +165,7 @@ import {
   type PendingMcpCall,
   type QuotaBucket,
   type RevertForkBaseline,
-  type SessionBridgeOptions,
+  type SessionBridgeOptions as BaseSessionBridgeOptions,
   type SessionContextSnapshot,
   type SessionPublicState,
   type WarmSpare,
@@ -243,11 +243,15 @@ export {
   formatNativeUsageSummary,
   quotaBucketForModel,
 }
+export interface SessionBridgeOptions extends BaseSessionBridgeOptions {
+  /** Optional host logger warning sink (defaults to `console.warn` for standalone tests). */
+  readonly warn?: (message: string) => void
+}
+
 export type {
   CompactSessionOptions,
   CompactSessionResult,
   QuotaBucket,
-  SessionBridgeOptions,
   SessionContextSnapshot,
   SessionPublicState,
 }
@@ -315,6 +319,7 @@ export class SessionBridgeManager {
   private readonly discoverAgyMcpsOverride?: (cwd: string) => readonly AgyMcpServerDescriptor[]
   private readonly relayedToolDrainTimeoutMs: number
   private readonly backgroundTextIdleFlushMs: number
+  private readonly warnFn: (message: string) => void
   private readonly sessionLease: AcpSessionLeaseManager
   private readonly onProcessExit: () => void
   private availableMcpConfigs = new Map<string, OpenCodeMcpServerConfig>()
@@ -366,6 +371,7 @@ export class SessionBridgeManager {
       options?.relayedToolDrainTimeoutMs ?? RELAYED_TOOL_DRAIN_TIMEOUT_MS
     this.backgroundTextIdleFlushMs =
       options?.backgroundTextIdleFlushMs ?? BACKGROUND_TEXT_IDLE_FLUSH_MS
+    this.warnFn = options?.warn ?? ((message) => console.warn(message))
     this.sessionLease = options?.sessionLease ?? new AcpSessionLeaseManager()
     this.onProcessExit = () => {
       this.sessionLease.releaseAll()
@@ -401,6 +407,16 @@ export class SessionBridgeManager {
       readUsageDbDeltaWithCursor: this.readUsageDbDeltaWithCursorFn,
       readLatestContextUsage: this.readLatestContextUsageFn,
       readToolStep: this.readToolStepFn,
+      didNativeCheckpointAdvance: (s, acpSessionId) => {
+        const prevIdx = s.lastCheckpointStepIdx
+        if (!syncCheckpointAdvancement(this.contextSyncHost, s, acpSessionId)) return false
+        void persistContextSyncState(this.ctx, s, acpSessionId)
+        return (
+          prevIdx !== undefined &&
+          s.lastCheckpointStepIdx !== undefined &&
+          s.lastCheckpointStepIdx > prevIdx
+        )
+      },
       notifyChanged: (sessionID) => this.notifyChanged(sessionID),
     }
     this.finalizeTurnHost = {
@@ -451,11 +467,7 @@ export class SessionBridgeManager {
       trackActiveProc: (proc) => {
         this.activeProcs.add(proc)
       },
-      markProcIntentionallyDisposed: (proc) => {
-        this.intentionallyDisposed.add(proc)
-        this.activeProcs.delete(proc)
-      },
-      disposeSupersededProc: (proc) => this.disposeSupersededProc(proc),
+      disposeProcWithoutCancel: (proc, opts) => this.disposeProcWithoutCancel(proc, opts),
       authenticateProc: (proc) => this.authenticateProc(proc),
       capturePlanTier: (res) => this.capturePlanTier(res),
       applyAcpModelTarget: (proc, sid, target) => this.applyAcpModelTarget(proc, sid, target),
@@ -1128,15 +1140,33 @@ export class SessionBridgeManager {
     )
   }
 
-  private async disposeSupersededProc(proc: AcpProcess, owner?: BridgeSession): Promise<void> {
+  /**
+   * Tears down a proc that is being disposed or killed immediately without
+   * firing a redundant `session/cancel` or `session/close` right before
+   * `SIGTERM` / `killImmediate()` (which would race shutdown in `agy acp`).
+   */
+  private async disposeProcWithoutCancel(
+    proc: AcpProcess,
+    opts?: { readonly owner?: BridgeSession; readonly immediate?: boolean },
+  ): Promise<void> {
     this.intentionallyDisposed.add(proc)
     this.activeProcs.delete(proc)
-    if (owner && owner.proc === proc) owner.proc = undefined
+    if (opts?.owner && opts.owner.proc === proc) opts.owner.proc = undefined
+    if (opts?.immediate && typeof proc.killImmediate === "function") {
+      try {
+        proc.killImmediate()
+      } catch {}
+      return
+    }
     if (!proc.isClosed) {
       try {
         await proc.dispose()
       } catch {}
     }
+  }
+
+  private async disposeSupersededProc(proc: AcpProcess, owner?: BridgeSession): Promise<void> {
+    await this.disposeProcWithoutCancel(proc, { owner })
   }
 
   private clearBoundAcpState(
@@ -1719,36 +1749,34 @@ export class SessionBridgeManager {
           } catch {}
         }
         if (opts.disposeProc || s.activeTurn) {
-          await this.handleInterrupt(sessionID, opts.interruptReason)
-        }
-        if ((s.compactingNative || s.nativeUsageCapture) && s.proc && !s.proc.isClosed && s.acpSessionId) {
-          try {
-            s.proc.cancel(s.acpSessionId)
-          } catch {}
-        }
-        for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
-          if (pendingOp) await awaitWithTimeout(pendingOp, SETTLING_PROMPT_TIMEOUT_MS)
+          await this.handleInterrupt(sessionID, opts.interruptReason, {
+            skipProcCancel: opts.disposeProc,
+          })
         }
         const prevAcpSid = s.acpSessionId
         if (opts.disposeProc) {
-          if (s.proc) {
-            const proc = s.proc
-            const acpSid = s.acpSessionId
-            this.intentionallyDisposed.add(proc)
-            s.proc = undefined
-            s.acpSessionId = undefined
-            if (acpSid) await proc.closeSession(acpSid)
-            try {
-              await proc.dispose()
-            } catch {}
-            this.activeProcs.delete(proc)
+          const proc = s.proc
+          s.acpSessionId = undefined
+          if (proc) {
+            await this.disposeProcWithoutCancel(proc, { owner: s })
+          }
+          for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
+            if (pendingOp) await awaitWithTimeout(pendingOp, SETTLING_PROMPT_TIMEOUT_MS)
           }
           s.lostAcpSessionId = undefined
         } else {
+          if ((s.compactingNative || s.nativeUsageCapture) && s.proc && !s.proc.isClosed && s.acpSessionId) {
+            try {
+              s.proc.cancel(s.acpSessionId)
+            } catch {}
+          }
+          for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
+            if (pendingOp) await awaitWithTimeout(pendingOp, SETTLING_PROMPT_TIMEOUT_MS)
+          }
           const settling = s.settlingPrompt
           if (settling && (await awaitWithTimeout(settling, SETTLING_PROMPT_TIMEOUT_MS))) {
             const wedged = s.proc
-            if (wedged) await this.disposeSupersededProc(wedged, s)
+            if (wedged) await this.disposeProcWithoutCancel(wedged, { owner: s })
             s.acpSessionId = undefined
             s.systemPromptAppendSupported = undefined
             if (s.settlingPrompt === settling) s.settlingPrompt = undefined
@@ -1990,17 +2018,29 @@ export class SessionBridgeManager {
     if (!this.pluginConfig.steerEnabled || this.disposed) return
     const s = this.sessions.get(sessionID)
     if (!s) return
-    const turn = s.activeTurn
-    if (!turn) {
-      s.startupSteers?.add(inboxID)
+    const initialTurn = s.activeTurn
+    if (initialTurn && (isTurnClosing(initialTurn) || initialTurn.promptSettled)) {
       return
     }
-    if (
-      turn.steered ||
-      turn.handingOffSteer ||
-      turn.promptSettled ||
-      turn.abortedOnApiError
-    ) {
+    const initialStartupSteers = !initialTurn ? s.startupSteers : undefined
+    if (!initialTurn && !initialStartupSteers) return
+
+    if (inboxID) {
+      const ctx = await this.readSessionContext(sessionID)
+      if (ctx?.some((m) => m.id === inboxID)) return
+      if (!this.pluginConfig.steerEnabled || this.disposed) return
+      if (this.sessions.get(sessionID) !== s) return
+    }
+
+    const turn = s.activeTurn
+    if (!turn) {
+      if (!initialTurn && s.startupSteers === initialStartupSteers) {
+        initialStartupSteers?.add(inboxID)
+      }
+      return
+    }
+    if (initialTurn && turn !== initialTurn) return
+    if (isTurnClosing(turn) || turn.promptSettled) {
       return
     }
 
@@ -2073,7 +2113,11 @@ export class SessionBridgeManager {
     await run
   }
 
-  async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
+  async handleInterrupt(
+    sessionID: string,
+    reason = "Cancelled",
+    opts?: { readonly skipProcCancel?: boolean },
+  ): Promise<void> {
     const s = this.sessions.get(sessionID)
     s?.startupSteers?.clear()
     if (s) s.completedAcpTurn = undefined
@@ -2085,7 +2129,7 @@ export class SessionBridgeManager {
     this.drainTurnPendingResources(turn, reason)
 
     // Keep the controller attached so finishControllerWithError can send the error and close it.
-    if (s.proc && !s.proc.isClosed && s.acpSessionId &&
+    if (!opts?.skipProcCancel && s.proc && !s.proc.isClosed && s.acpSessionId &&
       (turn.acpSessionId === undefined || s.acpSessionId === turn.acpSessionId)) {
       try {
         s.proc.cancel(s.acpSessionId)
@@ -2197,11 +2241,7 @@ export class SessionBridgeManager {
       await this.disposeSupersededProc(spare.proc)
     }
     const snapshot = [...this.sessions.values()]
-    const hadInFlightWork = new Set<BridgeSession>()
     for (const s of snapshot) {
-      if (s.activeTurn || s.compactingNative || s.nativeUsageCapture) {
-        hadInFlightWork.add(s)
-      }
       if (s.activeTurn) {
         this.finishTurnCleanStop(
           s,
@@ -2217,35 +2257,13 @@ export class SessionBridgeManager {
     for (const s of snapshot) {
       if (s.proc) {
         const proc = s.proc
-        const acpSid = s.acpSessionId
-        this.intentionallyDisposed.add(proc)
-        s.proc = undefined
         s.acpSessionId = undefined
-        if (hadInFlightWork.has(s) && !proc.isClosed && acpSid) {
-          try {
-            proc.cancel(acpSid)
-          } catch {}
-        }
-        this.activeProcs.delete(proc)
-        disposeJobs.push(
-          (async () => {
-            try {
-              await proc.dispose()
-            } catch {}
-          })(),
-        )
+        disposeJobs.push(this.disposeProcWithoutCancel(proc, { owner: s }))
       }
     }
     await Promise.allSettled(disposeJobs)
     const remaining = [...this.activeProcs]
-    await Promise.allSettled(
-      remaining.map(async (proc) => {
-        this.intentionallyDisposed.add(proc)
-        try {
-          await proc.dispose()
-        } catch {}
-      }),
-    )
+    await Promise.allSettled(remaining.map((proc) => this.disposeProcWithoutCancel(proc)))
     await Promise.allSettled(
       snapshot.flatMap((s) => [s.promptStorageWrite, s.lostStorageCleanup, s.contextSyncWrite]),
     )
@@ -2495,7 +2513,7 @@ export class SessionBridgeManager {
               throw new Error(`Could not lease isolated ACP session ${conflictedId} (owner PID ${lease.ownerPid}).`)
             }
             leaseConflictWarning = `Another OpenCode process (PID ${lease.ownerPid}) already owns ACP session ${conflictedId}; starting an isolated ACP session with plain-text handoff to prevent trajectory corruption.`
-            console.warn(`[opencode-antigravity-acp] ${leaseConflictWarning}`)
+            this.warnFn(`[opencode-antigravity-acp] ${leaseConflictWarning}`)
             continue
           }
           candidateLeased = true
@@ -2866,7 +2884,7 @@ export class SessionBridgeManager {
           const lease = this.sessionLease.tryAcquire(storedId, s.sessionID)
           if (!lease.acquired) {
             leaseConflictWarning = `Another OpenCode process (PID ${lease.ownerPid}) already owns ACP session ${storedId}; starting an isolated ACP session with plain-text handoff to prevent trajectory corruption.`
-            console.warn(`[opencode-antigravity-acp] ${leaseConflictWarning}`)
+            this.warnFn(`[opencode-antigravity-acp] ${leaseConflictWarning}`)
             s.lastError = leaseConflictWarning
             s.pendingFreshHandoff = true
           } else {
@@ -3438,9 +3456,9 @@ export class SessionBridgeManager {
   ): void {
     const detail = err instanceof Error ? err.message : err === undefined ? undefined : String(err)
     try {
-      console.warn(
-        `[antigravity-acp:${s.sessionID}] ${message}${detail ? ` (${detail})` : ""}`,
-        meta ?? "",
+      const suffix = meta ? ` ${JSON.stringify(meta)}` : ""
+      this.warnFn(
+        `[antigravity-acp:${s.sessionID}] ${message}${detail ? ` (${detail})` : ""}${suffix}`,
       )
     } catch {}
   }
@@ -3789,10 +3807,6 @@ export class SessionBridgeManager {
       const rec = this.tripCircuitBreaker(errorText, "global")
       s.lastError = rec.reason
       let tornDownSid: string | undefined
-      if (proc) {
-        this.intentionallyDisposed.add(proc)
-        this.activeProcs.delete(proc)
-      }
       if (!proc || s.proc === proc) {
         tornDownSid = s.acpSessionId
         this.clearBoundAcpState(s, { clearProc: true })
@@ -3800,13 +3814,8 @@ export class SessionBridgeManager {
         s.settlingPrompt = undefined
         void this.runStorageRemove(s.sessionID)
       }
-      if (proc && !proc.isClosed) {
-        if (opts.fromStreamChunk && (tornDownSid ?? acpSessionId)) {
-          proc.cancel((tornDownSid ?? acpSessionId)!)
-        }
-        proc.killImmediate()
-      } else if (proc && !opts.fromStreamChunk) {
-        proc.killImmediate()
+      if (proc) {
+        void this.disposeProcWithoutCancel(proc, { immediate: true })
       }
       this.releaseSessionLease(tornDownSid ?? acpSessionId, !s.proc ? s : undefined)
       const msg = opts.fromStreamChunk
@@ -3999,7 +4008,7 @@ export class SessionBridgeManager {
         displayName = toolName
         turn.activeNativeTools.set(callId, displayName)
         turn.nativeToolCallCount += 1
-        logNativeTool(name, update.kind, rawInput, displayName)
+        logNativeTool(name, update.kind, rawInput, displayName, this.warnFn)
         const jsonInput = JSON.stringify(
           toolName === "bash" && typeof update.title === "string" && update.title.trim()
             ? { description: update.title, ...(input as Record<string, unknown>) }

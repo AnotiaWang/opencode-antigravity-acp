@@ -61,7 +61,13 @@ export function redactDebugValue(value: unknown): unknown {
 }
 
 /** Append one redacted tool-shape diagnostic line when ANTIGRAVITY_ACP_DEBUG_TOOLS=1. */
-export function logNativeTool(name: string, kind: string | undefined, rawInput: unknown, mappedTo: string): void {
+export function logNativeTool(
+  name: string,
+  kind: string | undefined,
+  rawInput: unknown,
+  mappedTo: string,
+  warn: (message: string) => void = (msg) => console.warn(msg),
+): void {
   if (process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS !== "1") return
   const key = JSON.stringify([name, kind])
   if (seenNativeToolPairs.has(key)) return
@@ -79,7 +85,7 @@ export function logNativeTool(name: string, kind: string | undefined, rawInput: 
       if (stat.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1 && (stat.mode & 0o077) === 0) {
         if (!warnedDebugLog) {
           warnedDebugLog = true
-          console.warn(`antigravity-acp: tool debug log enabled -> ${file}; it may contain command and file snippets`)
+          warn(`antigravity-acp: tool debug log enabled -> ${file}; it may contain command and file snippets`)
         }
         appendFileSync(fd, `${entry}\n`)
       }

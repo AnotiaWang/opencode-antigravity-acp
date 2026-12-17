@@ -232,6 +232,7 @@ export default Plugin.define({
   id: ACP_PROVIDER_ID,
   effect: (ctx) =>
     Effect.gen(function* () {
+      const runLogFork = Effect.runForkWith(yield* Effect.context<never>())
       const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
       let emitStateChanged: ((sessionID: string) => void) | undefined
       const bridge = new SessionBridgeManager(
@@ -241,6 +242,9 @@ export default Plugin.define({
         {
           onCatalogChanged: () => {
             Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
+          },
+          warn: (message) => {
+            runLogFork(Effect.logWarning(message))
           },
         },
       )
@@ -857,22 +861,27 @@ export default Plugin.define({
       // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly,
       // and handle OpenCode `steer` inbox events when enabled.
       const nonUserInboxIds = new Map<string, Set<string>>()
-      const recordInboxItemType = (sid: string, inboxID: unknown, itemType: unknown) => {
+      const settledInboxIds = new Map<string, Set<string>>()
+      const recordBoundedInboxId = (map: Map<string, Set<string>>, sid: string, inboxID: unknown) => {
         if (typeof inboxID !== "string" || inboxID.length === 0) return
-        let set = nonUserInboxIds.get(sid)
-        if (itemType === "user") {
-          set?.delete(inboxID)
-          return
-        }
+        let set = map.get(sid)
         if (!set) {
           set = new Set()
-          nonUserInboxIds.set(sid, set)
+          map.set(sid, set)
         }
         set.add(inboxID)
         if (set.size > 128) {
           const oldest = set.values().next().value
           if (oldest !== undefined) set.delete(oldest)
         }
+      }
+      const recordInboxItemType = (sid: string, inboxID: unknown, itemType: unknown) => {
+        if (typeof inboxID !== "string" || inboxID.length === 0) return
+        if (itemType === "user") {
+          nonUserInboxIds.get(sid)?.delete(inboxID)
+          return
+        }
+        recordBoundedInboxId(nonUserInboxIds, sid, inboxID)
       }
 
       const handleEvent = (evt: any) => {
@@ -924,18 +933,24 @@ export default Plugin.define({
         }
         if (evt.type === "session.deleted") {
           nonUserInboxIds.delete(sid)
+          settledInboxIds.delete(sid)
           if (!bridge.hasSession(sid)) return Effect.void
           return Effect.promise(() => bridge.deleteSession(sid))
         }
         if (evt.type === "session.inbox.cancelled" || evt.type === "session.inbox.delivered") {
           const inboxID = evt.data.inboxID
           nonUserInboxIds.get(sid)?.delete(inboxID)
+          recordBoundedInboxId(settledInboxIds, sid, inboxID)
           bridge.clearStartupSteer(sid, inboxID)
           return Effect.void
         }
         if (evt.type === "session.inbox.enqueued") {
+          const inboxID = evt?.data?.inboxID
           const item = evt?.data?.item
-          recordInboxItemType(sid, evt?.data?.inboxID, item?.type)
+          if (typeof inboxID === "string" && settledInboxIds.get(sid)?.has(inboxID)) {
+            return Effect.void
+          }
+          recordInboxItemType(sid, inboxID, item?.type)
           if (
             !bridge.isSteerEnabled() ||
             !bridge.hasSession(sid) ||
@@ -944,13 +959,16 @@ export default Plugin.define({
           ) {
             return Effect.void
           }
-          return Effect.promise(() => bridge.handleSteer(sid, evt.data.inboxID))
+          return Effect.promise(() => bridge.handleSteer(sid, inboxID))
         }
         if (evt.type === "session.inbox.delivery.changed") {
           const inboxID = evt?.data?.inboxID
           const delivery = evt?.data?.delivery
           if (delivery === "queue") {
             bridge.clearStartupSteer(sid, inboxID)
+            return Effect.void
+          }
+          if (typeof inboxID === "string" && settledInboxIds.get(sid)?.has(inboxID)) {
             return Effect.void
           }
           const isKnownNonUser =
@@ -1009,13 +1027,14 @@ export default Plugin.define({
               Effect.suspend(() => handleEvent(evt)).pipe(
                 Effect.catchCause((cause) => {
                   if (Cause.hasInterrupts(cause)) return Effect.failCause(cause)
-                  return Effect.sync(() => {
-                    console.warn(
-                      "[opencode-antigravity-acp] session event handler failed",
-                      { type: evt?.type, sessionID: evt?.data?.sessionID },
-                      Cause.pretty(cause),
-                    )
-                  })
+                  return Effect.logWarning(
+                    "[opencode-antigravity-acp] session event handler failed",
+                    {
+                      type: evt?.type,
+                      sessionID: evt?.data?.sessionID,
+                      cause: Cause.pretty(cause),
+                    },
+                  )
                 }),
               ),
             ),

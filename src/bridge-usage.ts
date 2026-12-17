@@ -39,6 +39,7 @@ export interface BridgeUsageHost {
     acpSessionId: string,
   ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
   readonly readToolStep: typeof readAgyToolStep
+  readonly didNativeCheckpointAdvance?: (s: BridgeSession, acpSessionId: string) => boolean
   readonly notifyChanged: (sessionID: string) => void
 }
 
@@ -452,12 +453,26 @@ export function observeToolStep(
  *   this slice (actual context-window occupancy, preventing false auto-compaction),
  * - `outputTokens` / `thoughtTokens` sum all generated tokens in this slice.
  */
+function maybeClearOverflowSuppressionOnCheckpoint(
+  host: BridgeUsageHost,
+  s: BridgeSession,
+  turn: ActiveTurn,
+  acpSid: string | undefined,
+): void {
+  if (!turn.suppressContextOverflowUsage || !acpSid) return
+  if (host.didNativeCheckpointAdvance?.(s, acpSid)) {
+    turn.suppressContextOverflowUsage = false
+    s.pendingNativeCompact = false
+  }
+}
+
 export function consumeIntermediateStepUsage(
   host: BridgeUsageHost,
   s: BridgeSession,
   turn: ActiveTurn,
 ): LanguageModelV3Usage {
   const acpSid = turn.acpSessionId ?? s.acpSessionId
+  maybeClearOverflowSuppressionOnCheckpoint(host, s, turn, acpSid)
   const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
   const stream = turn.streamedUsage
   let delta: AgyUsageDeltaWithCursor | undefined
@@ -495,11 +510,12 @@ export function resolveTurnUsage(
   s: BridgeSession,
   turn: ActiveTurn,
 ): LanguageModelV3Usage {
+  const acpSid = turn.acpSessionId ?? s.acpSessionId
+  maybeClearOverflowSuppressionOnCheckpoint(host, s, turn, acpSid)
   const finishUsage = (raw?: AcpPromptResult["usage"]): LanguageModelV3Usage => {
     const built = buildUsage(raw)
     return turn.suppressContextOverflowUsage ? suppressInputOccupancy(built) : built
   }
-  const acpSid = turn.acpSessionId ?? s.acpSessionId
   const cursor = turn.usageDbCursorMaxIdx ?? turn.usageDbBaselineMaxIdx
   if (turn.streamedUsage?.relayed) return finishUsage(turn.streamedUsage.pending)
   // Prefer SQLite `gen_metadata` first (even on normal `end_turn`) because

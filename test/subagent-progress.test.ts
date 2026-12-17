@@ -13,6 +13,7 @@ import {
   resolveAgyTranscriptPath,
   sanitizeSubagentRole,
 } from "../src/agy-subagent-transcript.js"
+import { CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE } from "../src/bridge-types.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import {
   CODE_MODE_SUBAGENT_GUIDANCE,
@@ -369,7 +370,7 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
     try {
       const lm = bridge.createLanguageModel("gemini-4-neon")
 
-      // 1. Code Mode with `subagent` tool -> systemPromptAppend includes delegation guidance
+      // 1. Code Mode with `subagent` tool -> systemPromptAppend includes delegation & native background-task guidance
       const sidCode = "ses-pref-code"
       bridge.updateContextSnapshot(sidCode, {
         systemText: "",
@@ -388,8 +389,9 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
         ).stream,
       )
       expect(newSessionCalls[0]?.systemPromptAppend).toContain(CODE_MODE_SUBAGENT_GUIDANCE)
+      expect(newSessionCalls[0]?.systemPromptAppend).toContain(CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE)
 
-      // 2. Code Mode WITHOUT `subagent` tool -> guidance is NOT injected
+      // 2. Code Mode WITHOUT `subagent` tool -> subagent guidance is omitted, native background-task guidance stays included
       const sidNoSubagent = "ses-pref-no-subagent"
       bridge.updateContextSnapshot(sidNoSubagent, {
         systemText: "",
@@ -406,9 +408,27 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
           } as any)
         ).stream,
       )
-      expect(newSessionCalls[1]?.systemPromptAppend).toBeUndefined()
+      expect(newSessionCalls[1]?.systemPromptAppend).not.toContain(CODE_MODE_SUBAGENT_GUIDANCE)
+      expect(newSessionCalls[1]?.systemPromptAppend).toContain(CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE)
 
-      // 3. Pure ACP mode -> zero systemPromptAppend
+      // 3. Code Mode with no host tools / catalog / api/* -> systemPromptAppend stays undefined
+      const sidEmpty = "ses-pref-empty"
+      bridge.updateContextSnapshot(sidEmpty, {
+        systemText: "",
+        agent: "build",
+        tools: {},
+      })
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+            headers: { "x-opencode-session-id": sidEmpty },
+          } as any)
+        ).stream,
+      )
+      expect(newSessionCalls[2]?.systemPromptAppend).toBeUndefined()
+
+      // 4. Pure ACP mode -> zero systemPromptAppend
       const sidPure = "ses-pref-pure"
       await bridge.setCodeMode(sidPure, false)
       bridge.updateContextSnapshot(sidPure, {
@@ -427,7 +447,12 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
           } as any)
         ).stream,
       )
-      expect(newSessionCalls[2]?.systemPromptAppend).toBeUndefined()
+      expect(newSessionCalls[3]?.systemPromptAppend).toBeUndefined()
+
+      // Host-agnostic constraint: native background-task guidance never hardcodes external plugin/tool names
+      expect(CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE).toContain("manage_task")
+      expect(CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE.toLowerCase()).not.toContain("openchamber")
+      expect(CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE.toLowerCase()).not.toContain("wait.start")
     } finally {
       await bridge.disposeAll()
     }

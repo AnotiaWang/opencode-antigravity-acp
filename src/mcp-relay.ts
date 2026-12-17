@@ -544,6 +544,9 @@ export class McpRelayServer {
     const server = http.createServer((req, res) => {
       void this.handleHttp(req, res)
     })
+    server.keepAliveTimeout = 120_000
+    server.headersTimeout = 125_000
+    server.requestTimeout = 0
     this.server = server
 
     this.startPromise = new Promise<void>((resolve, reject) => {
@@ -773,13 +776,16 @@ export class McpRelayServer {
 
       if (req.method === "DELETE" || req.method === "GET") {
         // Session teardown / unsupported SSE GET -> 200/405 clean response
-        res.writeHead(req.method === "DELETE" ? 200 : 405, { "Content-Type": "application/json" })
+        res.writeHead(req.method === "DELETE" ? 200 : 405, {
+          "Content-Type": "application/json",
+          Connection: "close",
+        })
         res.end("{}")
         return
       }
 
       if (req.method !== "POST") {
-        res.writeHead(405, { "Content-Type": "application/json" })
+        res.writeHead(405, { "Content-Type": "application/json", Connection: "close" })
         res.end(JSON.stringify({ error: "Method not allowed" }))
         return
       }
@@ -795,7 +801,7 @@ export class McpRelayServer {
       try {
         msg = JSON.parse(body.toString("utf8"))
       } catch {
-        res.writeHead(400, { "Content-Type": "application/json" })
+        res.writeHead(400, { "Content-Type": "application/json", Connection: "close" })
         res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }))
         return
       }
@@ -807,7 +813,7 @@ export class McpRelayServer {
 
       // Notification
       if (id === undefined || id === null) {
-        res.writeHead(202)
+        res.writeHead(202, { Connection: "close" })
         res.end()
         return
       }
@@ -859,7 +865,7 @@ export class McpRelayServer {
     } catch (err) {
       if (abortScope?.signal.aborted || res.destroyed || res.writableEnded) return
       if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "application/json" })
+        res.writeHead(500, { "Content-Type": "application/json", Connection: "close" })
       }
       res.end(
         JSON.stringify({
@@ -1076,6 +1082,7 @@ export class McpRelayServer {
     res.writeHead(200, {
       "Content-Type": "application/json",
       "Content-Length": String(body.byteLength),
+      Connection: "close",
     })
     res.end(body)
   }
