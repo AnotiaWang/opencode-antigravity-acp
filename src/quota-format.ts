@@ -1,5 +1,7 @@
 import type { AgyQuotaBucket } from "./rpc.js"
 
+export const LOW_QUOTA_THRESHOLD_PERCENT = 20
+
 export function formatWindowLabel(window: string, { compact = false } = {}): string {
   const label = window.trim()
   const lower = label.toLowerCase()

@@ -1,14 +1,17 @@
 import { execFile } from "node:child_process"
 import { AgyNotFoundError, buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
-import { formatQuotaBalance, formatQuotaPercent, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
+import {
+  LOW_QUOTA_THRESHOLD_PERCENT,
+  formatQuotaBalance,
+  formatResetCountdown,
+  formatWindowLabel,
+} from "./quota-format.js"
 import type { AgyQuotaBucket, AgyQuotaGroup, AgyQuotaSnapshot } from "./rpc.js"
 
-export { formatQuotaPercent, formatResetCountdown, formatWindowLabel }
 export type { AgyQuotaBucket, AgyQuotaGroup, AgyQuotaSnapshot }
 
 export const DEFAULT_QUOTA_TTL_MS = 90_000
 export const DEFAULT_QUOTA_PRINT_TIMEOUT_SECONDS = 15
-export const LOW_QUOTA_THRESHOLD_PERCENT = 20
 
 export type AgyQuotaErrorCode =
   | "missing_binary"
@@ -520,10 +523,6 @@ export class AgyQuotaService {
     this.now = options?.now ?? (() => Date.now())
     this.getPlanTier = options?.getPlanTier
     this.runner = options?.runner
-  }
-
-  getCachedSnapshot(): AgyQuotaSnapshot | null {
-    return this.cachedSnapshot
   }
 
   clearCache(): void {

@@ -28,7 +28,12 @@ import {
   formatTokenCount,
 } from "./context-format.js"
 import { createPopoverActions } from "./gui-warm.js"
-import { formatQuotaBalance, formatResetCountdown, formatWindowLabel } from "./quota-format.js"
+import {
+  LOW_QUOTA_THRESHOLD_PERCENT,
+  formatQuotaBalance,
+  formatResetCountdown,
+  formatWindowLabel,
+} from "./quota-format.js"
 import {
   AcpRpc,
   type AcpContextUsage,
@@ -43,7 +48,6 @@ const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
 const BUSY_FALLBACK_POLL_MS = 2_500
 const PUSH_FRESHNESS_MS = 3_000
-const LOW_QUOTA_THRESHOLD_PERCENT = 20
 const CRITICAL_QUOTA_THRESHOLD_PERCENT = 10
 
 const MODE_LABELS: Record<AcpMode, string> = {
@@ -275,93 +279,146 @@ const css = `
   grid-column: 1 / -1;
 }
 
-.agy-seg-btn {
-  display: inline-flex;
+.agy-seg-btn,
+.agy-bridge-btn,
+.agy-mcp-mode-btn,
+.agy-mcp-btn,
+.agy-quota-refresh {
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-block-size: 30px;
-  padding: 5px 9px;
-  border-radius: 6px;
-  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
-  background: var(--v2-background-bg-base, #161616);
   color: var(--v2-text-text-muted, #aeaeae);
   font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 480;
-  line-height: 16px;
-  text-align: left;
   cursor: pointer;
+}
+.agy-seg-btn,
+.agy-bridge-btn,
+.agy-mcp-mode-btn,
+.agy-quota-refresh {
+  display: inline-flex;
+}
+.agy-seg-btn,
+.agy-mcp-btn,
+.agy-quota-refresh {
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
   transition: background-color 100ms ease, border-color 100ms ease, color 100ms ease;
 }
-.agy-seg-btn:hover:not(:disabled, [aria-pressed="true"]) {
-  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
-  color: var(--v2-text-text-base, #fafafa);
+.agy-seg-btn,
+.agy-mcp-btn {
+  justify-content: space-between;
+  border-radius: 6px;
+  background: var(--v2-background-bg-base, #161616);
+  line-height: 16px;
+  text-align: left;
 }
-.agy-seg-btn[aria-pressed="true"] {
-  background: var(--v2-background-bg-layer-02, #2e2e2e);
-  border-color: var(--v2-border-border-strong, rgba(255, 255, 255, 0.2));
-  color: var(--v2-text-text-base, #fafafa);
-  font-weight: 540;
-}
-.agy-seg-btn[aria-pressed="true"] .agy-check-icon {
-  color: var(--v2-state-fg-success, #4ade80);
-}
-.agy-seg-btn:focus-visible {
-  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
-  outline-offset: 1px;
-}
-.agy-seg-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.agy-bridge-seg {
+.agy-bridge-seg,
+.agy-mcp-mode-seg {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 3px;
   padding: 3px;
   border-radius: 7px;
   background: var(--v2-background-bg-base, #161616);
   border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
 }
+.agy-bridge-seg { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.agy-mcp-mode-seg { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
-.agy-bridge-btn {
-  display: inline-flex;
-  align-items: center;
+.agy-bridge-btn,
+.agy-mcp-mode-btn {
   justify-content: center;
-  gap: 5px;
-  min-block-size: 28px;
-  padding: 4px 8px;
   border: 0;
   border-radius: 5px;
   background: transparent;
-  color: var(--v2-text-text-muted, #aeaeae);
-  font-family: inherit;
-  font-size: 12.5px;
   font-weight: 500;
-  line-height: 16px;
   white-space: nowrap;
-  cursor: pointer;
   transition: background-color 100ms ease, color 100ms ease;
 }
-.agy-bridge-btn:hover:not(:disabled, [aria-pressed="true"]) {
+
+.agy-seg-btn {
+  gap: 6px;
+  min-block-size: 30px;
+  padding: 5px 9px;
+  font-size: 12.5px;
+  font-weight: 480;
+}
+.agy-bridge-btn {
+  gap: 5px;
+  min-block-size: 28px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  line-height: 16px;
+}
+.agy-mcp-mode-btn {
+  gap: 4px;
+  min-block-size: 26px;
+  padding: 3px 6px;
+  font-size: 11.5px;
+  line-height: 15px;
+}
+.agy-mcp-btn {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  min-block-size: 28px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.agy-quota-refresh {
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: transparent;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 15px;
+}
+
+.agy-seg-btn:hover:not(:disabled, [aria-pressed="true"]),
+.agy-bridge-btn:hover:not(:disabled, [aria-pressed="true"]),
+.agy-mcp-mode-btn:hover:not(:disabled, [aria-pressed="true"]),
+.agy-mcp-btn:hover:not(:disabled),
+.agy-quota-refresh:hover:not(:disabled) {
   background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
   color: var(--v2-text-text-base, #fafafa);
 }
-.agy-bridge-btn[aria-pressed="true"] {
+.agy-seg-btn[aria-pressed="true"],
+.agy-bridge-btn[aria-pressed="true"],
+.agy-mcp-mode-btn[aria-pressed="true"],
+.agy-mcp-btn[aria-pressed="true"] {
   background: var(--v2-background-bg-layer-02, #2e2e2e);
   color: var(--v2-text-text-base, #fafafa);
+}
+.agy-seg-btn[aria-pressed="true"] {
+  border-color: var(--v2-border-border-strong, rgba(255, 255, 255, 0.2));
+  font-weight: 540;
+}
+.agy-seg-btn[aria-pressed="true"] .agy-check-icon {
+  color: var(--v2-state-fg-success, #4ade80);
+}
+.agy-bridge-btn[aria-pressed="true"],
+.agy-mcp-mode-btn[aria-pressed="true"] {
   box-shadow: var(--v2-elevation-elements, inset 0 0 0 0.5px rgba(255, 255, 255, 0.14));
   font-weight: 540;
 }
-.agy-bridge-btn:focus-visible {
+.agy-mcp-btn[aria-pressed="true"] {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+.agy-seg-btn:focus-visible,
+.agy-bridge-btn:focus-visible,
+.agy-mcp-mode-btn:focus-visible,
+.agy-mcp-btn:focus-visible,
+.agy-quota-refresh:focus-visible {
   outline: 2px solid var(--v2-border-border-focus, #3b82f6);
   outline-offset: 1px;
 }
-.agy-bridge-btn:disabled {
+.agy-seg-btn:disabled,
+.agy-bridge-btn:disabled,
+.agy-mcp-mode-btn:disabled,
+.agy-mcp-btn:disabled,
+.agy-quota-refresh:disabled {
   opacity: 0.6;
   cursor: default;
+}
+.agy-mcp-btn:disabled {
+  opacity: 0.65;
 }
 
 .agy-hint {
@@ -371,93 +428,12 @@ const css = `
   color: var(--v2-text-text-muted, #9a9a9a);
 }
 
-.agy-mcp-mode-seg {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
-  border-radius: 7px;
-  background: var(--v2-background-bg-base, #161616);
-  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
-}
-
-.agy-mcp-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  min-block-size: 26px;
-  padding: 3px 6px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--v2-text-text-muted, #aeaeae);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 15px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease;
-}
-.agy-mcp-mode-btn:hover:not(:disabled, [aria-pressed="true"]) {
-  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
-  color: var(--v2-text-text-base, #fafafa);
-}
-.agy-mcp-mode-btn[aria-pressed="true"] {
-  background: var(--v2-background-bg-layer-02, #2e2e2e);
-  color: var(--v2-text-text-base, #fafafa);
-  box-shadow: var(--v2-elevation-elements, inset 0 0 0 0.5px rgba(255, 255, 255, 0.14));
-  font-weight: 540;
-}
-.agy-mcp-mode-btn:focus-visible {
-  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
-  outline-offset: 1px;
-}
-.agy-mcp-mode-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
 .agy-mcp-list {
   display: flex;
   flex-direction: column;
   gap: 4px;
   max-height: 140px;
   overflow-y: auto;
-}
-
-.agy-mcp-btn {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-block-size: 28px;
-  padding: 4px 8px;
-  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
-  border-radius: 6px;
-  background: var(--v2-background-bg-base, #161616);
-  color: var(--v2-text-text-muted, #aeaeae);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 16px;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
-}
-.agy-mcp-btn:hover:not(:disabled) {
-  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
-  color: var(--v2-text-text-base, #fafafa);
-}
-.agy-mcp-btn[aria-pressed="true"] {
-  background: var(--v2-background-bg-layer-02, #2e2e2e);
-  color: var(--v2-text-text-base, #fafafa);
-  border-color: rgba(255, 255, 255, 0.16);
-}
-.agy-mcp-btn:disabled {
-  opacity: 0.65;
-  cursor: default;
 }
 .agy-mcp-name {
   min-width: 0;
@@ -483,13 +459,12 @@ const css = `
   background: var(--v2-background-bg-layer-02, #2e2e2e);
   color: var(--v2-text-text-muted, #aeaeae);
 }
-.agy-mcp-badge[data-tone="agy"] {
+.agy-mcp-badge[data-tone="agy"],
+.agy-mcp-badge[data-tone="auth"] {
   background: var(--v2-state-bg-warning, rgba(120, 53, 15, 0.35));
   color: var(--v2-state-fg-warning, #fcd34d);
 }
 .agy-mcp-badge[data-tone="auth"] {
-  background: var(--v2-state-bg-warning, rgba(120, 53, 15, 0.35));
-  color: var(--v2-state-fg-warning, #fcd34d);
   border: 0.5px solid var(--v2-state-border-warning, rgba(245, 158, 11, 0.35));
 }
 .agy-mcp-badge[data-tone="skipped"] {
@@ -507,35 +482,6 @@ const css = `
   align-items: center;
   gap: 6px;
   min-width: 0;
-}
-
-.agy-quota-refresh {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 5px;
-  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
-  background: transparent;
-  color: var(--v2-text-text-muted, #aeaeae);
-  font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 15px;
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
-}
-.agy-quota-refresh:hover:not(:disabled) {
-  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
-  color: var(--v2-text-text-base, #fafafa);
-}
-.agy-quota-refresh:focus-visible {
-  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
-  outline-offset: 1px;
-}
-.agy-quota-refresh:disabled {
-  opacity: 0.6;
-  cursor: default;
 }
 
 .agy-quota-card {

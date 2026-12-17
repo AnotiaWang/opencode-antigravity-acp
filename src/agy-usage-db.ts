@@ -225,6 +225,15 @@ export interface DecodedGenMetadataUsage {
   readonly thoughtTokens: number
 }
 
+function toUint8Array(raw: unknown): Uint8Array | undefined {
+  if (raw instanceof Uint8Array) return raw.length > 0 ? raw : undefined
+  if (ArrayBuffer.isView(raw)) {
+    return raw.byteLength > 0 ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : undefined
+  }
+  if (raw instanceof ArrayBuffer) return raw.byteLength > 0 ? new Uint8Array(raw) : undefined
+  return undefined
+}
+
 /**
  * Decodes per-step token usage from an `agy` `gen_metadata.data` protobuf blob.
  *
@@ -237,15 +246,8 @@ export interface DecodedGenMetadataUsage {
  *     - f10: textOutputTokens (non-thought output tokens; f3 === f9 + f10)
  */
 export function decodeAgyGenMetadataUsage(raw: unknown): DecodedGenMetadataUsage | undefined {
-  let bytes: Uint8Array | undefined
-  if (raw instanceof Uint8Array) {
-    bytes = raw
-  } else if (ArrayBuffer.isView(raw)) {
-    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-  } else if (raw instanceof ArrayBuffer) {
-    bytes = new Uint8Array(raw)
-  }
-  if (!bytes || bytes.length === 0) return undefined
+  const bytes = toUint8Array(raw)
+  if (!bytes) return undefined
 
   const top = parseProtobufFields(bytes)
   if (!top) return undefined
@@ -301,11 +303,13 @@ export function decodeAgyGenMetadataUsage(raw: unknown): DecodedGenMetadataUsage
   }
 }
 
-export function resolveAgyConversationsDir(options?: {
+interface AgyDbPathOptions {
   readonly conversationsDir?: string
   readonly homeDir?: string
   readonly env?: NodeJS.ProcessEnv
-}): string {
+}
+
+export function resolveAgyConversationsDir(options?: AgyDbPathOptions): string {
   if (options?.conversationsDir) return path.resolve(options.conversationsDir)
   const env = options?.env ?? process.env
   const home = options?.homeDir || env.HOME || env.USERPROFILE || os.homedir()
@@ -314,7 +318,7 @@ export function resolveAgyConversationsDir(options?: {
 
 function resolveConversationDbPath(
   acpSessionId: string,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): string | undefined {
   const trimmed = acpSessionId.trim()
   if (!trimmed) return undefined
@@ -324,6 +328,33 @@ function resolveConversationDbPath(
   }
   const dir = resolveAgyConversationsDir(options)
   return path.join(dir, `${trimmed}.db`)
+}
+
+function withReadonlyAgyDb<T>(
+  acpSessionId: string,
+  options: AgyDbPathOptions | undefined,
+  read: (db: ReadonlySqliteDatabase) => T | undefined,
+  handlers?: {
+    readonly onMissingFile?: () => T | undefined
+    readonly onError?: (err: unknown) => T | undefined
+  },
+): T | undefined {
+  const dbPath = resolveConversationDbPath(acpSessionId, options)
+  if (!dbPath) return undefined
+  if (!existsSync(dbPath)) return handlers?.onMissingFile?.()
+
+  const db = openAgyDbReadonly(dbPath)
+  if (!db) return undefined
+
+  try {
+    return read(db)
+  } catch (err) {
+    return handlers?.onError?.(err)
+  } finally {
+    try {
+      db.close()
+    } catch {}
+  }
 }
 
 /**
@@ -337,31 +368,26 @@ function resolveConversationDbPath(
  */
 export function readAgyUsageBaselineMaxIdx(
   acpSessionId: string,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): number | undefined {
-  const dbPath = resolveConversationDbPath(acpSessionId, options)
-  if (!dbPath) return undefined
-  if (!existsSync(dbPath)) return -1
-
-  const db = openAgyDbReadonly(dbPath)
-  if (!db) return undefined
-  try {
-    const row = db.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata").get() as
-      | { maxIdx?: unknown }
-      | undefined
-    const maxIdx = row?.maxIdx
-    if (typeof maxIdx === "number" && Number.isInteger(maxIdx) && maxIdx >= -1) {
-      return maxIdx
-    }
-    return undefined
-  } catch (err) {
-    if (err instanceof Error && err.message === "no such table: gen_metadata") return -1
-    return undefined
-  } finally {
-    try {
-      db.close()
-    } catch {}
-  }
+  return withReadonlyAgyDb(
+    acpSessionId,
+    options,
+    (db) => {
+      const row = db.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata").get() as
+        | { maxIdx?: unknown }
+        | undefined
+      const maxIdx = row?.maxIdx
+      return typeof maxIdx === "number" && Number.isInteger(maxIdx) && maxIdx >= -1
+        ? maxIdx
+        : undefined
+    },
+    {
+      onMissingFile: () => -1,
+      onError: (err) =>
+        err instanceof Error && err.message === "no such table: gen_metadata" ? -1 : undefined,
+    },
+  )
 }
 
 export interface AgyUsageDeltaWithCursor {
@@ -400,7 +426,7 @@ export interface AgyUsageDeltaWithCursor {
 export function readAgyUsageDeltaWithCursor(
   acpSessionId: string,
   baselineMaxIdx: number | undefined,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): AgyUsageDeltaWithCursor | undefined {
   if (
     typeof baselineMaxIdx !== "number" ||
@@ -410,13 +436,7 @@ export function readAgyUsageDeltaWithCursor(
     return undefined
   }
 
-  const dbPath = resolveConversationDbPath(acpSessionId, options)
-  if (!dbPath || !existsSync(dbPath)) return undefined
-
-  const db = openAgyDbReadonly(dbPath)
-  if (!db) return undefined
-
-  try {
+  return withReadonlyAgyDb(acpSessionId, options, (db) => {
     const rows = db
       .prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx")
       .all(baselineMaxIdx) as Array<{ idx?: unknown; data?: unknown }>
@@ -472,13 +492,7 @@ export function readAgyUsageDeltaWithCursor(
       },
       maxIdx,
     }
-  } catch {
-    return undefined
-  } finally {
-    try {
-      db.close()
-    } catch {}
-  }
+  })
 }
 
 /**
@@ -487,30 +501,17 @@ export function readAgyUsageDeltaWithCursor(
  */
 export function readAgyLatestContextUsage(
   acpSessionId: string,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined {
-  const dbPath = resolveConversationDbPath(acpSessionId, options)
-  if (!dbPath || !existsSync(dbPath)) return undefined
-
-  const db = openAgyDbReadonly(dbPath)
-  if (!db) return undefined
-
-  try {
+  return withReadonlyAgyDb(acpSessionId, options, (db) => {
     const row = db
       .prepare("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1")
       .get() as { idx?: unknown; data?: unknown } | undefined
     if (!row || typeof row.idx !== "number" || !Number.isInteger(row.idx)) return undefined
     const parsed = decodeAgyGenMetadataUsage(row.data)
-    if (!parsed) return undefined
-    if (parsed.inputTokens + parsed.cachedReadTokens <= 0) return undefined
+    if (!parsed || parsed.inputTokens + parsed.cachedReadTokens <= 0) return undefined
     return { idx: row.idx, usage: parsed }
-  } catch {
-    return undefined
-  } finally {
-    try {
-      db.close()
-    } catch {}
-  }
+  })
 }
 
 export interface AgyToolStep {
@@ -532,13 +533,10 @@ function bytesField(fields: ProtobufField[] | null, number: number): Uint8Array 
 export function readAgyToolStep(
   acpSessionId: string,
   callId: string,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): AgyToolStep | undefined {
-  const dbPath = resolveConversationDbPath(acpSessionId, options)
-  if (!callId || !dbPath || !existsSync(dbPath)) return undefined
-  const db = openAgyDbReadonly(dbPath)
-  if (!db) return undefined
-  try {
+  if (!callId) return undefined
+  return withReadonlyAgyDb(acpSessionId, options, (db) => {
     // Keep the lookup bounded even on long trajectories. instr is only a
     // prefilter: a quoted call ID in another tool's arguments is not a match.
     const rows = db.prepare(`
@@ -572,12 +570,8 @@ export function readAgyToolStep(
       }
       return { background }
     }
-  } catch {
-    // Optional telemetry: older schemas or uncommitted steps are not evidence.
-  } finally {
-    try { db.close() } catch {}
-  }
-  return undefined
+    return undefined
+  })
 }
 
 /**
@@ -591,7 +585,7 @@ export function readAgyToolStep(
 export function readAgyUsageDelta(
   acpSessionId: string,
   baselineMaxIdx: number | undefined,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): AcpPromptResult["usage"] | undefined {
   return readAgyUsageDeltaWithCursor(acpSessionId, baselineMaxIdx, options)?.usage
 }
@@ -640,15 +634,8 @@ function findSummaryInProtobuf(buf: Uint8Array, depth: number): string | undefin
  * Falls back to a bounded protobuf walk if field numbers shift across versions.
  */
 export function decodeAgyCheckpointSummary(raw: unknown): string | undefined {
-  let bytes: Uint8Array | undefined
-  if (raw instanceof Uint8Array) {
-    bytes = raw
-  } else if (ArrayBuffer.isView(raw)) {
-    bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
-  } else if (raw instanceof ArrayBuffer) {
-    bytes = new Uint8Array(raw)
-  }
-  if (!bytes || bytes.length === 0) return undefined
+  const bytes = toUint8Array(raw)
+  if (!bytes) return undefined
 
   // Fast path: root.f30.f5
   const top = parseProtobufFields(bytes)
@@ -675,15 +662,9 @@ export function decodeAgyCheckpointSummary(raw: unknown): string | undefined {
  */
 export function readAgyCheckpointStepBaseline(
   acpSessionId: string,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): number | undefined {
-  const dbPath = resolveConversationDbPath(acpSessionId, options)
-  if (!dbPath || !existsSync(dbPath)) return undefined
-
-  const db = openAgyDbReadonly(dbPath)
-  if (!db) return undefined
-
-  try {
+  return withReadonlyAgyDb(acpSessionId, options, (db) => {
     const row = db
       .prepare("SELECT MAX(idx) AS maxIdx FROM steps WHERE step_type = ?")
       .get(AGY_CHECKPOINT_STEP_TYPE) as { maxIdx?: unknown } | undefined
@@ -691,13 +672,7 @@ export function readAgyCheckpointStepBaseline(
     return typeof row.maxIdx === "number" && Number.isInteger(row.maxIdx) && row.maxIdx >= 0
       ? row.maxIdx
       : -1
-  } catch {
-    return undefined
-  } finally {
-    try {
-      db.close()
-    } catch {}
-  }
+  })
 }
 
 /**
@@ -707,15 +682,9 @@ export function readAgyCheckpointStepBaseline(
 export function readAgyLatestCheckpointSummary(
   acpSessionId: string,
   baselineStepIdx?: number,
-  options?: { readonly conversationsDir?: string; readonly homeDir?: string; readonly env?: NodeJS.ProcessEnv },
+  options?: AgyDbPathOptions,
 ): string | undefined {
-  const dbPath = resolveConversationDbPath(acpSessionId, options)
-  if (!dbPath || !existsSync(dbPath)) return undefined
-
-  const db = openAgyDbReadonly(dbPath)
-  if (!db) return undefined
-
-  try {
+  return withReadonlyAgyDb(acpSessionId, options, (db) => {
     const minIdx =
       typeof baselineStepIdx === "number" && Number.isInteger(baselineStepIdx) && baselineStepIdx >= -1
         ? baselineStepIdx
@@ -725,13 +694,6 @@ export function readAgyLatestCheckpointSummary(
         "SELECT step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1",
       )
       .get(AGY_CHECKPOINT_STEP_TYPE, minIdx) as { step_payload?: unknown } | undefined
-    if (!row) return undefined
-    return decodeAgyCheckpointSummary(row.step_payload)
-  } catch {
-    return undefined
-  } finally {
-    try {
-      db.close()
-    } catch {}
-  }
+    return row ? decodeAgyCheckpointSummary(row.step_payload) : undefined
+  })
 }
