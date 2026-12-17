@@ -1716,4 +1716,82 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
       await bridge.disposeAll()
     }
   })
+
+  test("pure namespace reordering produces zero catalog delta for fresh and legacy fingerprints, while real prose changes still supersede", () => {
+    const alphabetical = [
+      "# Code Mode",
+      "",
+      "The tools listed below work inside `execute`.",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- cloudbase (34 tools, none shown)",
+      "- figma (59 tools, none shown)",
+      "- openchamber (1 tool, none shown)",
+      "- opencode (7 tools, 1 shown)",
+      "  - tools.opencode.worktree_list(): Promise<unknown>",
+    ].join("\n")
+
+    const figmaAppendedAtEnd = [
+      "# Code Mode",
+      "",
+      "The tools listed below work inside `execute`.",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- cloudbase (34 tools, none shown)",
+      "",
+      "",
+      "- openchamber (1 tool, none shown)",
+      "- opencode (7 tools, 1 shown)",
+      "  - tools.opencode.worktree_list(): Promise<unknown>",
+      "- figma (59 tools, none shown)",
+    ].join("\n")
+
+    const fpAlpha = fingerprintCodeModeCatalog(alphabetical)!
+    const fpMoved = fingerprintCodeModeCatalog(figmaAppendedAtEnd)!
+    expect(fpAlpha.hash).toBe(fpMoved.hash)
+    expect(fpAlpha.preambleHash).toBe(fpMoved.preambleHash)
+    expect(codeModeCatalogFingerprintsEqual(fpAlpha, fpMoved)).toBe(true)
+    expect(buildCodeModeCatalogDelta(figmaAppendedAtEnd, alphabetical)).toBeUndefined()
+    expect(buildCodeModeCatalogDeltaFromFingerprint(fpMoved, alphabetical)).toBeUndefined()
+
+    // Legacy persisted v2 fingerprint (pre-canonical hash, no preambleHash)
+    // with identical namespace hashes must not trigger a full-catalog re-injection.
+    const legacyFp = {
+      hash: "legacy-raw-unreordered-sha256",
+      namespaces: fpMoved.namespaces,
+    }
+    expect(buildCodeModeCatalogDeltaFromFingerprint(legacyFp, alphabetical)).toBeUndefined()
+
+    // Genuine non-namespace prose change still falls back to full supersede.
+    const proseChanged = alphabetical.replace(
+      "The tools listed below work inside `execute`.",
+      "The tools listed below work ONLY inside `execute` (v2).",
+    )
+    const proseDelta = buildCodeModeCatalogDeltaFromFingerprint(fpAlpha, proseChanged)
+    expect(proseDelta).toContain("The Code Mode tool catalog has changed and supersedes the previous catalog:")
+    expect(proseDelta).toContain("ONLY inside `execute` (v2)")
+    expect(buildCodeModeCatalogDelta(alphabetical, proseChanged)).toBe(proseDelta)
+
+    // Mid-epoch applyCodeModeCatalogUpdates inserts new namespaces in sorted order.
+    const baseWithoutFigma = [
+      "# Code Mode",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- cloudbase (34 tools, none shown)",
+      "- openchamber (1 tool, none shown)",
+      "- opencode (7 tools, 1 shown)",
+      "  - tools.opencode.worktree_list(): Promise<unknown>",
+    ].join("\n")
+    const patched = applyCodeModeCatalogUpdates(baseWithoutFigma, [
+      {
+        role: "system",
+        content: "The Code Mode tool catalog has changed.\n\nNew tools are available:\n- figma (59 tools, none shown)",
+      },
+    ])!
+    expect(patched.indexOf("- cloudbase")).toBeLessThan(patched.indexOf("- figma"))
+    expect(patched.indexOf("- figma")).toBeLessThan(patched.indexOf("- openchamber"))
+  })
 })

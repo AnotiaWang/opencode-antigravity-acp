@@ -87,6 +87,14 @@ for (const failure of ["async rejection", "sync throw"] as const) {
       { type: "session.tool.success", data: { sessionID: "B", id: "sent", content: [{ type: "text", text: "ok" }] } },
       { type: "session.tool.failed", data: { sessionID: "B", id: "denied", error: { message: "denied" } } },
       { type: "session.compaction.ended", data: { sessionID: "B", text: "adopted summary" } },
+      {
+        type: "session.compaction.ended",
+        data: {
+          sessionID: "B",
+          text: "foreign summary",
+          model: { providerID: "magpie", id: "group/gemini-4-neon" },
+        },
+      },
       { type: "session.execution.interrupted", data: { sessionID: "B" } },
       {
         type: "session.inbox.enqueued",
@@ -156,7 +164,10 @@ for (const failure of ["async rejection", "sync throw"] as const) {
         ["B", "sent", events[1].data, false],
         ["B", "denied", events[2].data, true],
       ])
-      expect(compactionEnded.mock.calls).toEqual([["B", "adopted summary"]])
+      expect(compactionEnded.mock.calls).toEqual([
+        ["B", "adopted summary"],
+        ["B", "foreign summary", { providerID: "magpie", id: "group/gemini-4-neon" }],
+      ])
       expect(interrupt.mock.calls).toEqual([["B", "Interrupted by user"]])
       expect(steer.mock.calls).toEqual([["B", "user-steer"]])
       if (failure === "sync throw") expect(markDirty.mock.calls).toEqual([["A"]])

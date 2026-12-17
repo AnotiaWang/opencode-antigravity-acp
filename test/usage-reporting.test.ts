@@ -1322,4 +1322,85 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       db.close()
     }
   })
+
+  test("steer cancel waits for async session/prompt settlement so delayed SQLite gen_metadata commits are not lost as 0 tokens", async () => {
+    const dir = makeTempDir("agy-steer-async-settle-")
+    const acpSid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+    const dbPath = join(dir, `${acpSid}.db`)
+    const db = new Database(dbPath)
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+    const insert = db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)")
+
+    let settlePrompt!: (res: any) => void
+    const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-steer-async-usage", undefined, {
+      readPreamble: () => undefined,
+      readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
+      readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
+      createProc: (opts) =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => undefined,
+          newSession: async () => ({ sessionId: acpSid }),
+          resumeSession: async () => ({ sessionId: acpSid }),
+          setModel: async () => ({}),
+          setMode: async () => ({}),
+          closeSession: async () => ({}),
+          // Realistic fire-and-forget notification: resolves immediately while
+          // agy asynchronously writes gen_metadata and settles session/prompt 25ms later.
+          cancel: () => {
+            setTimeout(() => {
+              insert.run(
+                1,
+                encodeGenMetadataBlob({
+                  inputTokens: 6_943,
+                  outputTokens: 189,
+                  cachedReadTokens: 127_004,
+                  thoughtTokens: 189,
+                }),
+              )
+              settlePrompt({ stopReason: "cancelled" })
+            }, 25)
+            return Promise.resolve(true)
+          },
+          notifyCancel: () => {},
+          prompt: () =>
+            new Promise((resolve) => {
+              settlePrompt = resolve
+              setTimeout(() => {
+                opts.onUpdate?.(acpSid, {
+                  sessionUpdate: "agent_thought_chunk",
+                  content: { type: "text", text: "Reasoning before user steer..." },
+                })
+              }, 5)
+            }),
+          dispose: async () => {},
+        }) as any,
+    })
+
+    try {
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const res = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "work" }] }],
+        headers: { "x-opencode-session-id": "ses-steer-async-usage" },
+      } as any)
+
+      const partsPromise = readAllParts(res.stream)
+      await new Promise((r) => setTimeout(r, 15))
+      await bridge.handleSteer("ses-steer-async-usage")
+      const parts = await partsPromise
+      const finish = parts.find((p) => p.type === "finish")
+
+      expect(finish?.finishReason?.raw).toBe("steered")
+      expect(finish?.usage.inputTokens.noCache).toBe(6_943)
+      expect(finish?.usage.inputTokens.cacheRead).toBe(127_004)
+      expect(finish?.usage.inputTokens.total).toBe(133_947)
+      expect(finish?.usage.outputTokens.total).toBe(189)
+      expect(finish?.usage.outputTokens.reasoning).toBe(189)
+      expect(finish?.usage.outputTokens.text).toBe(0)
+    } finally {
+      await bridge.disposeAll()
+      db.close()
+    }
+  })
 })

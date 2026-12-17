@@ -3017,4 +3017,159 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
       await bridge2.disposeAll()
     }
   })
+
+  test("native revert session/fork preserves source S0 baseline instead of recording post-fork live state as S0", async () => {
+    let liveEntries = [
+      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
+    ]
+    const catalogV1 = [
+      "# Code Mode",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- figma (56 tools, none shown)",
+      "- openchamber (1 tool, none shown)",
+    ].join("\n")
+    const catalogV2 = [
+      "# Code Mode",
+      "",
+      "## Code Mode tools (call only inside `execute`)",
+      "",
+      "- figma (59 tools, none shown)",
+      "- openchamber (1 tool, none shown)",
+    ].join("\n")
+
+    const { ctx, storage } = makeMockCtx({ liveEntries: () => liveEntries })
+    let contextMessages: any[] = []
+    ctx.session.context = () => Effect.succeed(contextMessages)
+
+    const procs: any[] = []
+    let checkpointIdx = -1
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-revert-fork-s0", undefined, {
+      readPreamble: () => undefined,
+      readCheckpointStepBaseline: () => checkpointIdx,
+      createProc: (opts) => {
+        const p = makeFakeProc({ supportsAppend: true, nativeCompact: true })
+        p.supportsSessionFork = () => true
+        let stepSeq = 0
+        p.forkSession = async () => ({ sessionId: "acp-forked-1" })
+        p.prompt = async (sid: string, blocks: readonly any[]) => {
+          p.promptCalls.push({ sessionId: sid, blocks })
+          if (blocks[0]?.text === "/compact") {
+            checkpointIdx = 50
+            return { stopReason: "end_turn" }
+          }
+          opts.onUpdate?.(sid, {
+            sessionUpdate: "agent_message_chunk",
+            messageId: `step-${++stepSeq}`,
+            content: { type: "text", text: `ok ${stepSeq}` },
+          })
+          return { stopReason: "end_turn" }
+        }
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      const sid = "ses-revert-fork-s0"
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: catalogV1,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const turn1Parts = await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn1Finish = turn1Parts.find((p) => p.type === "finish")
+      const s0BeforeRevert = JSON.parse(storage.get(`antigravity-acp:context-sync:${sid}`))
+
+      // Mid-session drift: catalog updates figma 56 -> 59 and lead-brief updates V1 -> V2
+      liveEntries = [{ key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 }]
+      bridge.markApiInstructionsDirty(sid)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run JS", input: { type: "object" } } },
+        codeModeCatalog: catalogV2,
+        apiInstructions: normalizeApiInstructionEntries(liveEntries),
+      })
+
+      // Revert back to Turn 1 -> native session/fork copies source S0 (figma 56 + V1)
+      contextMessages = [
+        { id: "m1", type: "user", text: "Turn 1" },
+        {
+          id: "m2",
+          type: "assistant",
+          model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+          native: turn1Finish?.providerMetadata?.[ACP_PROVIDER_ID],
+        },
+        { id: "m3", type: "user", text: "Turn 2 after revert" },
+      ]
+      await bridge.handleSessionRevert(sid)
+
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "ok 1" }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 2 after revert" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+
+      // Persisted S0 on the forked session MUST remain source S0 (V1 / figma 56), NOT V2 / figma 59!
+      const syncAfterFork = JSON.parse(storage.get(`antigravity-acp:context-sync:${sid}`))
+      expect(syncAfterFork.acpSessionId).toBe("acp-forked-1")
+      expect(syncAfterFork.baselineApiHashes).toEqual(s0BeforeRevert.baselineApiHashes)
+      expect(syncAfterFork.baselineCodeModeCatalog).toEqual(s0BeforeRevert.baselineCodeModeCatalog)
+
+      // And Turn 2 after revert reconciled diff(S0, Live) cleanly
+      const turn2Text = procs[0].promptCalls[1].blocks.map((b: any) => b.text).join("\n")
+      expect(turn2Text).toContain("figma (59 tools, none shown)")
+      expect(turn2Text).toContain(LEAD_BRIEF_V2)
+
+      // After a native /compact, diff(S0, Live) still restores figma 59 + V2 (proving S0 wasn't corrupted!)
+      await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "compact after revert fork",
+      })
+      await readAllParts(
+        (
+          await lm.doStream({
+            prompt: [
+              { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+              {
+                role: "assistant",
+                content: [{ type: "text", text: "ok 2" }],
+                providerOptions: { [ACP_PROVIDER_ID]: { acp: true } },
+              },
+              { role: "user", content: [{ type: "text", text: "Turn 3 after compact" }] },
+            ],
+            headers: { "x-opencode-session-id": sid },
+          } as any)
+        ).stream,
+      )
+      const turn3Text = procs[0].promptCalls.at(-1)!.blocks.map((b: any) => b.text).join("\n")
+      expect(turn3Text).toContain("figma (59 tools, none shown)")
+      expect(turn3Text).toContain(LEAD_BRIEF_V2)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })

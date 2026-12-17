@@ -709,17 +709,17 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): Extrac
 
 function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
   if (msg.role !== "assistant") return false
-  const msgOpts = (msg as any).providerOptions
-  if (msgOpts && ACP_PROVIDER_ID in msgOpts) return true
-  const msgMeta = (msg as any).providerMetadata
-  if (msgMeta && ACP_PROVIDER_ID in msgMeta) return true
-  return (msg.content as any[]).some((part) => {
-    if (!part || typeof part !== "object") return false
-    const partOpts = (part as any).providerOptions
-    if (partOpts && ACP_PROVIDER_ID in partOpts) return true
-    const partMeta = (part as any).providerMetadata
-    return !!(partMeta && ACP_PROVIDER_ID in partMeta)
-  })
+  const hasMarkerOn = (holder: any): boolean => {
+    if (!holder || typeof holder !== "object") return false
+    if (holder.providerOptions && ACP_PROVIDER_ID in holder.providerOptions) return true
+    if (holder.providerMetadata && ACP_PROVIDER_ID in holder.providerMetadata) return true
+    if (holder.native && typeof holder.native === "object") {
+      if (ACP_PROVIDER_ID in holder.native || holder.native.acp === true) return true
+    }
+    return false
+  }
+  if (hasMarkerOn(msg)) return true
+  return Array.isArray(msg.content) && msg.content.some((part) => hasMarkerOn(part))
 }
 
 function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
@@ -1120,7 +1120,11 @@ export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolea
 export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolean {
   const check = (holder: any): boolean => {
     if (!holder || typeof holder !== "object") return false
-    const meta = holder.providerMetadata?.[ACP_PROVIDER_ID] ?? holder.providerOptions?.[ACP_PROVIDER_ID]
+    const meta =
+      holder.providerMetadata?.[ACP_PROVIDER_ID] ??
+      holder.providerOptions?.[ACP_PROVIDER_ID] ??
+      holder.native?.[ACP_PROVIDER_ID] ??
+      holder.native
     return !!meta && typeof meta === "object" && (meta as any).localStatus === true
   }
   if (check(msg)) return true

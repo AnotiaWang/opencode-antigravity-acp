@@ -17,6 +17,7 @@ import {
   ACP_NOTICE_METADATA_SOURCE,
   ACP_PROVIDER_ID,
   buildLocalCompactionSummary,
+  hasUnseenNonAcpAssistantHistory,
   isNonRetryableAcpError,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
@@ -443,9 +444,9 @@ export default Plugin.define({
             const nonNotice = (input.messages as any[]).filter(
               (m) => m?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
             )
-            const fallbackSummary = buildLocalCompactionSummary(
-              nonNotice.length > 0 ? nonNotice : (input.messages as any[]),
-            )
+            const messagesForCompaction =
+              nonNotice.length > 0 ? nonNotice : (input.messages as any[])
+            const fallbackSummary = buildLocalCompactionSummary(messagesForCompaction)
             // Side effects must run even when another plugin already supplied
             // the summary: agy still needs native `/compact` so its trajectory
             // really compacts, and the bridge re-baselines host instructions
@@ -458,6 +459,9 @@ export default Plugin.define({
                 existingSummary && typeof existingSummary.summary === "string"
                   ? existingSummary.summary
                   : undefined,
+              hasUnseenNonAcpHistory: hasUnseenNonAcpAssistantHistory(
+                messagesForCompaction as any,
+              ),
             })
             if (!existingSummary) {
               input.result = {
@@ -904,7 +908,11 @@ export default Plugin.define({
           return Effect.void
         }
         if (evt.type === "session.compaction.ended") {
-          bridge.handleCompactionEnded(sid, evt.data.text)
+          if (evt.data.model !== undefined) {
+            bridge.handleCompactionEnded(sid, evt.data.text, evt.data.model)
+          } else {
+            bridge.handleCompactionEnded(sid, evt.data.text)
+          }
           return Effect.void
         }
         if (evt.type === "form.replied" || evt.type === "form.cancelled") {

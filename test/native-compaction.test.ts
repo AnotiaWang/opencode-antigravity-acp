@@ -17,6 +17,7 @@ import {
 import { resolvePluginConfig } from "../src/config.js"
 import {
   hasCompactionCheckpointInPrompt,
+  hashCompactionSummary,
   isCompactionCheckpointOnlyPrompt,
 } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
@@ -1994,6 +1995,340 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
         await new Promise((r) => setTimeout(r, 5))
       }
       expect(harness.prompts.map((p) => p.text)).toEqual(["Do work", "/compact"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("switching back to ACP right after a non-ACP compaction rotates via handoff instead of resuming stale ACP session or stripping checkpoint", async () => {
+    const fake = createFakeCtx()
+    const sid = "ses-non-acp-compaction-switch"
+    const staleAcpId = "acp-stale-morning"
+    fake.store.set(`antigravity-acp:session:${sid}`, staleAcpId)
+
+    let contextMessages: any[] = [
+      {
+        id: "msg-cmp-magpie",
+        type: "compaction",
+        status: "completed",
+        reason: "manual",
+        model: { providerID: "magpie", id: "group/gemini-4-neon", variant: "xhigh" },
+        summary: "Magpie 5.5h work summary",
+      },
+      {
+        id: "msg-sw",
+        type: "model-switched",
+        model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+        previous: { providerID: "magpie", id: "group/gemini-4-neon" },
+      },
+      { id: "msg-u1", type: "user", text: "tga-node-dev 环境不能测么" },
+      // Real OpenCode writes an empty in-progress assistant placeholder on
+      // `session.step.started` before `doStream` streams output; it must never
+      // mask the preceding non-ACP compaction!
+      {
+        id: "msg-acp-pending-1",
+        type: "assistant",
+        model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+        content: [],
+      },
+    ]
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    let harness!: FakeProcHarness
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp/test-non-acp-compact-switch", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      pluginConfig: resolvePluginConfig({ contextLimit: "500k" }, {}),
+      createProc: (opts) => {
+        harness = createFakeProc(opts, { agentVersion: "1.5.31" })
+        return harness.proc
+      },
+    })
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": sid }
+      const checkpointText =
+        "<conversation-checkpoint><summary>Magpie 5.5h work summary</summary><recent-context>[Assistant]: 来得及</recent-context></conversation-checkpoint>"
+
+      // Turn 1 after switch: prompt has NO role:"assistant" (folded into checkpoint).
+      // Must NOT resume `acp-stale-morning` and must NOT strip the magpie checkpoint.
+      const { stream: s1 } = await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: checkpointText }] },
+          { role: "user", content: [{ type: "text", text: "tga-node-dev 环境不能测么" }] },
+        ],
+        headers,
+      } as any)
+      await readAllParts(s1)
+
+      expect(harness.resumeCalls).toEqual([])
+      expect(harness.newSessionCalls).toHaveLength(1)
+      expect(harness.prompts).toHaveLength(1)
+      expect(harness.prompts[0].sessionId).toBe("acp-sess-1")
+      expect(harness.prompts[0].text).toContain("Magpie 5.5h work summary")
+      expect(harness.prompts[0].text).toContain("tga-node-dev 环境不能测么")
+      expect(fake.store.get(`antigravity-acp:session:${sid}`)).toBe("acp-sess-1")
+
+      // Turn 2 on ACP: now an ACP assistant turn follows the magpie compaction,
+      // so the session stays on `acp-1` cleanly without re-rotating.
+      contextMessages = [
+        ...contextMessages,
+        {
+          id: "msg-acp-1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          content: [{ type: "text", text: "能测" }],
+          native: { acp: true },
+        },
+        { id: "msg-u2", type: "user", text: "那就在 dev 测" },
+      ]
+      const { stream: s2 } = await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: checkpointText }] },
+          { role: "user", content: [{ type: "text", text: "tga-node-dev 环境不能测么" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "能测" }],
+            providerOptions: { "antigravity-acp": { acp: true } },
+          },
+          { role: "user", content: [{ type: "text", text: "那就在 dev 测" }] },
+        ],
+        headers,
+      } as any)
+      await readAllParts(s2)
+
+      expect(harness.newSessionCalls).toHaveLength(1)
+      expect(harness.prompts).toHaveLength(2)
+      expect(harness.prompts[1].sessionId).toBe("acp-sess-1")
+      expect(harness.prompts[1].text).toBe("那就在 dev 测")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("non-ACP compaction.ended event and ACP compactSession after non-ACP turns rotate cleanly instead of reusing stale ACP trajectory", async () => {
+    const fake = createFakeCtx()
+    const sidLive = "ses-non-acp-ended-event"
+    const sidColdCompact = "ses-cold-compact-diverged"
+    fake.store.set(`antigravity-acp:session:${sidColdCompact}`, "acp-cold-stale")
+    fake.ctx.session.context = ({ sessionID }: any) =>
+      Effect.succeed(
+        sessionID === sidColdCompact
+          ? [
+              {
+                id: "m-magpie",
+                type: "assistant",
+                model: { providerID: "magpie", id: "group/gemini-4-neon" },
+                content: [{ type: "text", text: "Magpie reply" }],
+              },
+            ]
+          : [],
+      )
+
+    let harness!: FakeProcHarness
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp/test-non-acp-ended", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, { agentVersion: "1.5.31" })
+        return harness.proc
+      },
+    })
+    try {
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      // 1. Live ACP session receives a non-ACP compaction.ended event (without ctx.session.context)
+      await readAllParts(
+        (
+          await model.doStream({
+            prompt: [{ role: "user", content: [{ type: "text", text: "Morning ACP turn" }] }],
+            headers: { "x-opencode-session-id": sidLive },
+          } as any)
+        ).stream,
+      )
+      expect(harness.newSessionCalls).toHaveLength(1)
+
+      bridge.handleCompactionEnded(sidLive, "magpie summary", {
+        providerID: "magpie",
+        id: "group/gemini-4-neon",
+      })
+      await readAllParts(
+        (
+          await model.doStream({
+            prompt: [
+              {
+                role: "user",
+                content: [
+                  {
+                    type: "text",
+                    text: "<conversation-checkpoint><summary>magpie summary</summary></conversation-checkpoint>",
+                  },
+                ],
+              },
+              { role: "user", content: [{ type: "text", text: "Back on ACP" }] },
+            ],
+            headers: { "x-opencode-session-id": sidLive },
+          } as any)
+        ).stream,
+      )
+      expect(harness.newSessionCalls).toHaveLength(2)
+      expect(harness.prompts[1].sessionId).toBe("acp-sess-2")
+      expect(harness.prompts[1].text).toContain("magpie summary")
+      expect(harness.prompts[1].text).toContain("Back on ACP")
+
+      // 2. Cold session diverged by non-ACP turns: calling compactSession on ACP
+      // clears stored stale id instead of running `/compact` against it.
+      const res = await bridge.compactSession(sidColdCompact, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "local summary including magpie turn",
+      })
+      expect(res).toEqual({
+        summary: "local summary including magpie turn",
+        compactedNative: false,
+      })
+      expect(fake.store.has(`antigravity-acp:session:${sidColdCompact}`)).toBe(false)
+      expect(harness.prompts.some((p) => p.text === "/compact")).toBe(false)
+
+      // 3. Authoritative ACP-only ctx.session.context overrides heuristic
+      // hasUnseenNonAcpHistory (e.g. compaction hook messages missing providerMetadata).
+      fake.ctx.session.context = () =>
+        Effect.succeed([
+          { id: "m-u-live", type: "user", text: "Back on ACP" },
+          {
+            id: "m-a-live",
+            type: "assistant",
+            model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+            content: [{ type: "text", text: "done" }],
+            finish: "stop",
+          },
+        ])
+      const acpCompact = await bridge.compactSession(sidLive, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "acp fallback",
+        hasUnseenNonAcpHistory: true,
+      })
+      expect(acpCompact.compactedNative).toBe(true)
+      expect(harness.prompts.some((p) => p.text === "/compact")).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("handleCompactionEnded flushes native /compact when a deferred background compaction is adopted while idle or during a pure native-tool turn", async () => {
+    const fake = createFakeCtx()
+    let harness!: FakeProcHarness
+    let finishTurn!: () => void
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp/test-idle-adopt-compact", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.5.31",
+          onPrompt: async (_sid, blocks) => {
+            if (blocks[0]?.text === "Work turn 1" || blocks[0]?.text === "Work turn 2") {
+              await new Promise<void>((r) => {
+                finishTurn = r
+              })
+            }
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+    try {
+      const sid = "ses-idle-adopt"
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": sid }
+
+      // Scenario A: deferred mid-turn compaction adopted AFTER turn settles (idle)
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Work turn 1" }] }],
+        headers,
+      } as any)
+      const p1 = readAllParts(s1)
+      for (let i = 0; i < 100 && harness.prompts.length === 0; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+
+      const deferred1 = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "cached background summary #1",
+      })
+      expect(deferred1.deferred).toBe(true)
+
+      // Turn finishes before compaction is adopted; no /compact yet
+      finishTurn()
+      await p1
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Work turn 1"])
+
+      // User clicks manual compact while idle -> host adopts cached summary and emits ended
+      bridge.handleCompactionEnded(sid, deferred1.summary, {
+        providerID: "antigravity-acp",
+        id: "gemini-4-neon",
+      })
+      for (let i = 0; i < 100 && !harness.prompts.some((p) => p.text === "/compact"); i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Work turn 1", "/compact"])
+
+      // Repeating handleCompactionEnded for an already-compacted idle compact must NOT double-compact
+      const idleCompact = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "already compacted summary",
+      })
+      bridge.handleCompactionEnded(sid, idleCompact.summary, {
+        providerID: "antigravity-acp",
+        id: "gemini-4-neon",
+      })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(harness.prompts.filter((p) => p.text === "/compact")).toHaveLength(1)
+
+      // Scenario B: pure native-tool active turn (dispatchedCallIds is empty) adopts mid-turn
+      const { stream: s2 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Work turn 2" }] }],
+        headers,
+      } as any)
+      const p2 = readAllParts(s2)
+      for (let i = 0; i < 100 && harness.prompts.length < 3; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      const deferred2 = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "cached background summary #2",
+      })
+      expect(deferred2.deferred).toBe(true)
+      // dispatchedCallIds is empty (pure native turn) -> still defers & flushes at turn end
+      bridge.handleCompactionEnded(sid, deferred2.summary, {
+        providerID: "antigravity-acp",
+        id: "gemini-4-neon",
+      })
+      expect((bridge as any).sessions.get(sid).pendingNativeCompact).toBe(true)
+      finishTurn()
+      await p2
+      for (let i = 0; i < 100 && harness.prompts.filter((p) => p.text === "/compact").length < 2; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(harness.prompts.map((p) => p.text)).toEqual([
+        "Work turn 1",
+        "/compact",
+        "Work turn 2",
+        "/compact",
+      ])
+
+      // Scenario C: parked proc (acpSessionId/proc cleared while idle) still arms
+      // pendingNativeCompact on idle adoption so the next resumed turn compacts.
+      const sess = (bridge as any).sessions.get(sid)
+      sess.unobservedCompactionSummaryFp = hashCompactionSummary("parked cached summary")
+      sess.unobservedCompactionDeferred = true
+      sess.proc = undefined
+      sess.acpSessionId = undefined
+      sess.acpSessionHasDispatchedPrompt = undefined
+      bridge.handleCompactionEnded(sid, "parked cached summary", {
+        providerID: "antigravity-acp",
+        id: "gemini-4-neon",
+      })
+      expect(sess.pendingNativeCompact).toBe(true)
     } finally {
       await bridge.disposeAll()
     }
