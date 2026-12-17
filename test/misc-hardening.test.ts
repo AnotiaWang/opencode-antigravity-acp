@@ -10,8 +10,9 @@ import {
 import { filterCodeModeCatalog } from "../src/codemode-catalog.js"
 import { redactDebugValue } from "../src/debug-tools-log.js"
 import {
-  buildApiInstructionsDelta,
+  buildApiInstructionsDeltaFromHashes,
   extractApiInstructionsFromSystem,
+  hashApiInstructionEntries,
   normalizeApiInstructionEntries,
   renderApiInstructionBlock,
 } from "../src/host-instructions.js"
@@ -69,7 +70,9 @@ test("API instructions drop unsafe keys and empty sanitized bodies on both input
     ["mixed", '<context key="mixed">\nSafe first line.\nSafe last line.\n</context>'],
     ["verbatim", '<context key="verbatim">\n  Keep these spaces.\n\n\n</context>'],
   ])
-  expect(buildApiInstructionsDelta(fromSystem, fromEntryList)).toBeUndefined()
+  expect(
+    buildApiInstructionsDeltaFromHashes(hashApiInstructionEntries(fromSystem), fromEntryList),
+  ).toBeUndefined()
 })
 
 test("subagent completion wins over trailing GENERIC rows in the same scan", () => {

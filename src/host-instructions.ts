@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { sha256Hex } from "./codemode-catalog.js"
 import { stripUnsafeInternalLines, UNSAFE_INTERNAL_SIGNATURE } from "./history-sanitizer.js"
 
 export const API_INSTRUCTION_KEY_PREFIX = "api/"
@@ -6,10 +6,6 @@ export const API_INSTRUCTION_KEY_PREFIX = "api/"
 export type ApiInstructionHashes = Readonly<Record<string, string>>
 
 const API_INSTRUCTION_CLOSE = "\n</context>"
-
-function sha256Hex(text: string): string {
-  return createHash("sha256").update(text).digest("hex")
-}
 
 function apiInstructionOpening(key: string): string {
   return `<context key="${key}">\n`
@@ -223,31 +219,9 @@ function formatApiInstructionEntryDelta(
 
 /**
  * Computes a concise mid-session delta message describing only added, changed,
- * or removed `api/*` entries since `previous`, using OpenCode's native update
- * wording so live ACP sessions stay aligned without tearing down the session.
- */
-export function buildApiInstructionsDelta(
-  previous: ReadonlyMap<string, string> | undefined,
-  current: ReadonlyMap<string, string>,
-): string | undefined {
-  const prev = previous ?? new Map<string, string>()
-  const allKeys = new Set<string>([...prev.keys(), ...current.keys()])
-  const chunks: string[] = []
-
-  for (const key of [...allKeys].sort()) {
-    const prevText = prev.get(key)
-    const nextText = current.get(key)
-    if (prevText === nextText) continue
-    chunks.push(formatApiInstructionEntryDelta(key, prevText !== undefined, nextText))
-  }
-
-  return chunks.length > 0 ? chunks.join("\n\n") : undefined
-}
-
-/**
- * Computes the exact same concise delta message as `buildApiInstructionsDelta`,
- * comparing `current` against previously delivered per-key SHA-256 hashes so
- * callers can persist minimal fingerprints without storing instruction bodies.
+ * or removed `api/*` entries since `previousHashes`, comparing `current`
+ * against previously delivered per-key SHA-256 hashes so callers can persist
+ * minimal fingerprints without storing instruction bodies.
  */
 export function buildApiInstructionsDeltaFromHashes(
   previousHashes: ApiInstructionHashes | undefined,

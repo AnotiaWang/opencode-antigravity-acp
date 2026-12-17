@@ -280,16 +280,12 @@ export function extractMcpRemoteUrl(commandParts: readonly string[]): string | u
   let argStart = -1
   if (canon[0] === "mcp-remote") {
     argStart = 1
-  } else if (NPX_LIKE_LAUNCHERS.has(canon[0])) {
-    for (let i = 1; i < canon.length; i++) {
-      const token = canon[i]
-      if (token.startsWith("-")) continue
-      if (isMcpRemotePackageSpec(token)) {
-        argStart = i + 1
-      }
-      break
-    }
-  } else if (canon[0] === "node" || canon[0] === "bun" || canon[0] === "deno") {
+  } else if (
+    NPX_LIKE_LAUNCHERS.has(canon[0]) ||
+    canon[0] === "node" ||
+    canon[0] === "bun" ||
+    canon[0] === "deno"
+  ) {
     for (let i = 1; i < canon.length; i++) {
       const token = canon[i]
       if (token.startsWith("-")) continue
@@ -806,16 +802,6 @@ export function discoverAgyMcpServers(
   }
 
   return result
-}
-
-/**
- * Discovers active (non-disabled) `agy` MCP servers.
- * Backwards-compatible wrapper around {@link discoverAgyMcpServers}.
- */
-export function discoverActiveAgyMcpServers(
-  options?: DiscoverAgyMcpOptions,
-): readonly AgyMcpServerDescriptor[] {
-  return discoverAgyMcpServers(options).active
 }
 
 function matchAgyMcpTiered(

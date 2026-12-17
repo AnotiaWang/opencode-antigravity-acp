@@ -268,12 +268,11 @@ function summarizeToolResultValue(result: any): string {
   return stringifyCompact(result, 6000)
 }
 
-/**
- * Rewrites Antigravity providerExecuted (hosted) tool calls/results into plain text blocks
- * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
- * from rejecting unfamiliar server-executed tool names.
- */
-export function sanitizeForNonAcpModel(messages: any[]): void {
+function sanitizeMessageParts(
+  messages: any[],
+  mapPart: (msg: any, part: any) => { readonly replacement?: any } | undefined,
+  emptyContentFallback: (msg: any) => any[] | undefined,
+): void {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
@@ -302,30 +301,13 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
         continue
       }
 
-      if (msg.role === "assistant") {
-        const toolName = String(part.name ?? part.toolName ?? "")
-        const isAcpHosted =
-          (part.type === "tool-call" || part.type === "tool-result") &&
-          part.providerExecuted === true &&
-          (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
-            part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
-            toolName.startsWith("acp_"))
-
-        if (isAcpHosted) {
-          changed = true
-          if (part.type === "tool-call") {
-            nextContent.push({
-              type: "text",
-              text: `[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input, 1200)}]`,
-            })
-          } else {
-            nextContent.push({
-              type: "text",
-              text: `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result)}]`,
-            })
-          }
-          continue
+      const mapped = mapPart(msg, part)
+      if (mapped !== undefined) {
+        changed = true
+        if (mapped.replacement !== undefined) {
+          nextContent.push(mapped.replacement)
         }
+        continue
       }
 
       nextContent.push(part)
@@ -333,18 +315,45 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
 
     if (changed) {
       const merged = mergeAdjacentTextParts(nextContent)
-      messages[i] =
-        merged.length > 0
-          ? { ...msg, content: merged }
-          : {
-              ...msg,
-              content: [{
-                type: "text",
-                text: msg.role === "assistant" ? "[Antigravity turn completed]" : "[Checkpoint]",
-              }],
-            }
+      const fallback = merged.length === 0 ? emptyContentFallback(msg) : undefined
+      messages[i] = { ...msg, content: fallback ?? merged }
     }
   }
+}
+
+/**
+ * Rewrites Antigravity providerExecuted (hosted) tool calls/results into plain text blocks
+ * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
+ * from rejecting unfamiliar server-executed tool names.
+ */
+export function sanitizeForNonAcpModel(messages: any[]): void {
+  sanitizeMessageParts(
+    messages,
+    (msg, part) => {
+      if (msg.role !== "assistant") return undefined
+      const toolName = String(part.name ?? part.toolName ?? "")
+      const isAcpHosted =
+        (part.type === "tool-call" || part.type === "tool-result") &&
+        part.providerExecuted === true &&
+        (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
+          part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
+          toolName.startsWith("acp_"))
+      if (!isAcpHosted) return undefined
+      return {
+        replacement: {
+          type: "text",
+          text:
+            part.type === "tool-call"
+              ? `[Antigravity tool call \`${toolName}\`: ${stringifyCompact(part.input, 1200)}]`
+              : `[Antigravity tool \`${toolName}\` result: ${summarizeToolResultValue(part.result)}]`,
+        },
+      }
+    },
+    (msg) => [{
+      type: "text",
+      text: msg.role === "assistant" ? "[Antigravity turn completed]" : "[Checkpoint]",
+    }],
+  )
 }
 
 /**
@@ -352,50 +361,19 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
  * OpenCode's AI SDK adapter serializes history into LanguageModelV3Prompt.
  */
 export function sanitizeForAcpModel(messages: any[]): void {
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]
-    if (!msg || !Array.isArray(msg.content)) continue
-
-    let changed = false
-    const nextContent: any[] = []
-    for (const part of msg.content) {
-      if (!part || typeof part !== "object") {
-        nextContent.push(part)
-        continue
-      }
-      if (part.type === "compaction") {
-        changed = true
-        nextContent.push({
-          type: "text",
-          text: part.text
-            ? `[Prior conversation summary]\n${String(part.text)}`
-            : "[Prior conversation checkpoint]",
-        })
-        continue
-      }
-      if (part.type === "effort") {
-        changed = true
-        continue
-      }
-      if (part.type === "media" && part.media?.source?.type === "ref") {
-        changed = true
-        nextContent.push({
+  sanitizeMessageParts(
+    messages,
+    (_msg, part) => {
+      if (part.type !== "media" || part.media?.source?.type !== "ref") return undefined
+      return {
+        replacement: {
           type: "text",
           text: `[Provider media ref ${String(part.media.source.provider ?? "")}:${String(part.media.source.id ?? "")}]`,
-        })
-        continue
+        },
       }
-      nextContent.push(part)
-    }
-
-    if (changed) {
-      const merged = mergeAdjacentTextParts(nextContent)
-      messages[i] =
-        msg.role === "assistant" && merged.length === 0
-          ? { ...msg, content: [{ type: "text", text: "[Prior assistant step]" }] }
-          : { ...msg, content: merged }
-    }
-  }
+    },
+    (msg) => (msg.role === "assistant" ? [{ type: "text", text: "[Prior assistant step]" }] : undefined),
+  )
 }
 
 function mergeAdjacentTextParts(parts: any[]): any[] {
@@ -722,27 +700,6 @@ function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
   return Array.isArray(msg.content) && msg.content.some((part) => hasMarkerOn(part))
 }
 
-function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
-  if (msg.role === "system") return ""
-  const chunks: string[] = []
-  for (const part of msg.content) {
-    if (part.type === "text") {
-      if (part.text.trim()) chunks.push(part.text)
-    } else if (part.type === "file") {
-      chunks.push(`[file ${part.mediaType}${part.filename ? ` ${part.filename}` : ""}]`)
-    } else if (part.type === "tool-call") {
-      chunks.push(`[tool-call ${part.toolName}(${stringifyCompact(part.input, 800)})]`)
-    } else if (part.type === "tool-result") {
-      const formatted = formatToolResultOutput(part.output)
-      chunks.push(
-        `[tool-result ${part.toolName}${formatted.isError ? " ERROR" : ""}: ${truncateText(formatted.text, 2000)}]`,
-      )
-    }
-  }
-  if (chunks.length === 0) return ""
-  return `[${msg.role.toUpperCase()}]: ${chunks.join("\n")}`
-}
-
 function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
   if (data instanceof Uint8Array) {
     return Buffer.from(data).toString("base64")
@@ -823,66 +780,6 @@ function isInlineBase64(data: string): boolean {
     }
   }
   return /^[A-Za-z0-9+/]*={0,2}$/.test(data)
-}
-
-/**
- * Legacy cross-model catch-up builder (pre-Thin mode).
- * @deprecated Strict Thin ACP Mode must use {@link buildThinAcpPromptBlocks} —
- * non-ACP turns are never replayed upstream (see `hasNonAcpAssistantHistory`).
- * Kept only for backward compatibility; not used by the bridge.
- */
-export function buildAcpPromptBlocks(
-  prompt: LanguageModelV3Prompt,
-  options?: { readonly forceFullHistory?: boolean },
-): AcpContentBlock[] {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
-  }
-
-  let lastAcpIdx = -1
-  if (!options?.forceFullHistory) {
-    for (let i = nonSystem.length - 1; i >= 0; i--) {
-      if (hasAcpMarker(nonSystem[i])) {
-        lastAcpIdx = i
-        break
-      }
-    }
-  }
-
-  const unseen = nonSystem.slice(lastAcpIdx + 1)
-  if (unseen.length === 0) {
-    const tail = nonSystem[nonSystem.length - 1]
-    const fallback = formatMessageForCatchUp(tail)
-    return [{ type: "text", text: fallback || "Continue." }]
-  }
-
-  // Last user message is the active turn trigger; everything in `unseen` before it came from other models
-  let lastUserIdx = unseen.length - 1
-  while (lastUserIdx >= 0 && unseen[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-
-  const priorMsgs = lastUserIdx > 0 ? unseen.slice(0, lastUserIdx) : lastUserIdx < 0 ? unseen : []
-  const currentUserMsg = lastUserIdx >= 0 ? unseen[lastUserIdx] : undefined
-
-  const blocks: AcpContentBlock[] = []
-  const catchUpLines = priorMsgs.map(formatMessageForCatchUp).filter(Boolean)
-  if (catchUpLines.length > 0) {
-    blocks.push({
-      type: "text",
-      text: `<conversation_context_from_other_models>\n${catchUpLines.join("\n\n")}\n</conversation_context_from_other_models>\n`,
-    })
-  }
-
-  if (currentUserMsg) {
-    appendUserMessageBlocks(currentUserMsg, blocks)
-  }
-
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
-  }
-  return blocks
 }
 
 function findTrailingUserMessageRange(
@@ -1128,8 +1025,6 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
     return !!meta && typeof meta === "object" && (meta as any).localStatus === true
   }
   if (check(msg)) return true
-  if (check((msg as any).providerOptions)) return true
-  if (check((msg as any).providerMetadata)) return true
   const content = (msg as any).content
   if (Array.isArray(content)) {
     for (const part of content) {
@@ -1565,15 +1460,6 @@ export function isCompactionCheckpointOnlyPrompt(prompt: LanguageModelV3Prompt):
     }
   }
   return sawCheckpoint
-}
-
-/**
- * Returns true when `prompt` contains an OpenCode compaction checkpoint
- * wrapper (`<conversation-checkpoint>` or `[Prior conversation summary]` /
- * `[Prior conversation checkpoint]`) in any user message.
- */
-export function hasCompactionCheckpointInPrompt(prompt: LanguageModelV3Prompt): boolean {
-  return extractCompactionCheckpointFingerprints(prompt).length > 0
 }
 
 /**

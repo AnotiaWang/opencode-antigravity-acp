@@ -552,11 +552,7 @@ export class McpRelayServer {
         server.off("error", onError)
         server.off("close", onClose)
       }
-      const onError = (err: Error) => {
-        if (settled) return
-        settled = true
-        cleanup()
-        this.startPromise = undefined
+      const closeServer = () => {
         if (this.server === server) {
           this.server = undefined
         }
@@ -564,6 +560,13 @@ export class McpRelayServer {
           ;(server as any).closeAllConnections?.()
           server.close()
         } catch {}
+      }
+      const onError = (err: Error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        this.startPromise = undefined
+        closeServer()
         reject(err)
       }
       const onClose = () => {
@@ -585,26 +588,14 @@ export class McpRelayServer {
         this.startPromise = undefined
 
         if (this.generation !== gen) {
-          if (this.server === server) {
-            this.server = undefined
-          }
-          try {
-            ;(server as any).closeAllConnections?.()
-            server.close()
-          } catch {}
+          closeServer()
           reject(new Error("McpRelayServer stopped during startup"))
           return
         }
 
         const addr = server.address()
         if (!addr || typeof addr === "string") {
-          if (this.server === server) {
-            this.server = undefined
-          }
-          try {
-            ;(server as any).closeAllConnections?.()
-            server.close()
-          } catch {}
+          closeServer()
           reject(new Error("McpRelayServer failed to bind an ephemeral TCP port"))
           return
         }

@@ -4,7 +4,6 @@ import os from "node:os"
 import path from "node:path"
 import {
   clearAgyMcpDiscoveryCache,
-  discoverActiveAgyMcpServers,
   discoverAgyMcpServers,
   extractMcpRemoteUrl,
   findDuplicateAgyMcp,
@@ -257,7 +256,7 @@ describe("agy MCP normalization & tiered dedup matcher", () => {
   })
 })
 
-describe("discoverActiveAgyMcpServers filesystem discovery", () => {
+describe("discoverAgyMcpServers filesystem discovery", () => {
   test("a nested Jujutsu workspace bounds discovery and keeps disabled overrides", () => {
     const homeDir = makeTempDir()
     const outer = makeTempDir()
@@ -268,7 +267,7 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
     writeJson(path.join(outer, ".agents", "mcp_config.json"), { mcpServers: { outer: { command: "outer" } } })
     writeJson(path.join(root, ".agents", "mcp_config.json"), { mcpServers: { inner: { command: "inner" } } })
     writeJson(path.join(cwd, ".agents", "mcp_config.json"), { mcpServers: { inner: { disabled: true } } })
-    expect(discoverActiveAgyMcpServers({ homeDir, cwd }).map(s => s.name)).toEqual(["outer"])
+    expect(discoverAgyMcpServers({ homeDir, cwd }).active.map(s => s.name)).toEqual(["outer"])
 
     fs.mkdirSync(path.join(root, ".jj"))
     const result = discoverAgyMcpServers({ homeDir, cwd })
@@ -373,7 +372,7 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
       },
     })
 
-    const servers = discoverActiveAgyMcpServers({ homeDir: home, cwd: subDir })
+    const servers = discoverAgyMcpServers({ homeDir: home, cwd: subDir }).active
     const byName = new Map(servers.map((s) => [s.name, s]))
 
     expect([...byName.keys()]).toEqual([
@@ -435,7 +434,7 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
       inherits: [{ path: inheritedPath, include_only: ["alpha", "beta-exp"] }],
     })
 
-    const servers = discoverActiveAgyMcpServers({ homeDir: home, cwd: repo })
+    const servers = discoverAgyMcpServers({ homeDir: home, cwd: repo }).active
     expect(servers.map((s) => s.name)).toEqual(["alpha-mcp"])
   })
 
@@ -461,7 +460,7 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
     writeJson(wsPluginsJson, {
       inherits: [{ path: disjointChild, include_only: ["alpha"] }],
     })
-    expect(discoverActiveAgyMcpServers({ homeDir: home, cwd: repo })).toEqual([])
+    expect(discoverAgyMcpServers({ homeDir: home, cwd: repo }).active).toEqual([])
 
     // Regex intersection: parent allows ["foo.*"], child allows [".*bar"] -> must allow ONLY "foobar"
     const regexChild = path.join(repo, "regex-child.json")
@@ -474,7 +473,7 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
     const future = new Date(Date.now() + 5000)
     fs.utimesSync(wsPluginsJson, future, future)
 
-    const servers = discoverActiveAgyMcpServers({ homeDir: home, cwd: repo })
+    const servers = discoverAgyMcpServers({ homeDir: home, cwd: repo }).active
     expect(servers.map((s) => s.name)).toEqual(["foobar-mcp"])
   })
 
@@ -483,7 +482,7 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
     const configPath = path.join(home, ".gemini", "config", "mcp_config.json")
 
     // Initially missing -> empty
-    expect(discoverActiveAgyMcpServers({ homeDir: home })).toEqual([])
+    expect(discoverAgyMcpServers({ homeDir: home }).active).toEqual([])
 
     // Live creation of mcp_config.json picked up without clearing cache
     writeJson(configPath, {
@@ -491,12 +490,12 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
         live: { url: "https://live-v1.example.com/mcp" },
       },
     })
-    const first = discoverActiveAgyMcpServers({ homeDir: home })
+    const first = discoverAgyMcpServers({ homeDir: home }).active
     expect(first.map((s) => s.name)).toEqual(["live"])
     expect(first[0].normalizedUrl).toBe("https://live-v1.example.com/mcp")
 
     // Cache hit returns identical reference when unchanged
-    expect(discoverActiveAgyMcpServers({ homeDir: home })).toBe(first)
+    expect(discoverAgyMcpServers({ homeDir: home }).active).toBe(first)
 
     // Live edit (disable server + add another) with bumped mtime picked up automatically
     writeJson(configPath, {
@@ -508,14 +507,14 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
     const future = new Date(Date.now() + 5000)
     fs.utimesSync(configPath, future, future)
 
-    const second = discoverActiveAgyMcpServers({ homeDir: home })
+    const second = discoverAgyMcpServers({ homeDir: home }).active
     expect(second.map((s) => s.name)).toEqual(["added"])
 
     // Malformed JSON fails open to []
     fs.writeFileSync(configPath, "{ invalid json !!!", "utf8")
     const future2 = new Date(Date.now() + 10000)
     fs.utimesSync(configPath, future2, future2)
-    expect(discoverActiveAgyMcpServers({ homeDir: home })).toEqual([])
+    expect(discoverAgyMcpServers({ homeDir: home }).active).toEqual([])
   })
 
   test("discoverAgyMcpServers separates active and explicitly disabled entries (including workspace overrides) and prioritizes active matches", () => {
@@ -563,9 +562,8 @@ describe("discoverActiveAgyMcpServers filesystem discovery", () => {
       "ws_name_only_disabled",
     ])
 
-    // Cache hit returns identical references for both discoverAgyMcpServers and discoverActiveAgyMcpServers
+    // Cache hit returns identical reference when unchanged
     expect(discoverAgyMcpServers({ homeDir: home, cwd: repo })).toBe(discovered)
-    expect(discoverActiveAgyMcpServers({ homeDir: home, cwd: repo })).toBe(discovered.active)
 
     // Verify metadata and zero secret leaks on disabled descriptors
     const byDisabledName = new Map(discovered.disabled.map((s) => [s.name, s]))

@@ -3,7 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { AcpSessionLeaseManager, type AcpSessionLeaseAcquireResult } from "../src/acp-session-lease.js"
-import { discoverActiveAgyMcpServers, findDuplicateAgyMcp } from "../src/agy-mcp-discovery.js"
+import { discoverAgyMcpServers, findDuplicateAgyMcp } from "../src/agy-mcp-discovery.js"
 import { mapNativeTool } from "../src/native-tool-map.js"
 import { parseQuestionToolAnswers } from "../src/question-bridge.js"
 
@@ -142,7 +142,7 @@ test("workspace enabled: true re-enables a globally disabled MCP and inherits it
     mcpServers: { reenabled: { enabled: true }, disabled: { enabled: true, disabled: true } },
   })
 
-  const servers = discoverActiveAgyMcpServers({ homeDir, cwd, useCache: false })
+  const servers = discoverAgyMcpServers({ homeDir, cwd, useCache: false }).active
   expect(servers.map(({ name, source, normalizedUrl }) => ({ name, source, normalizedUrl }))).toEqual([
     { name: "reenabled", source: "workspace", normalizedUrl: url },
   ])
@@ -169,7 +169,7 @@ test("scans a shared plugins.json with each parent's filters in a diamond", () =
     inherits: [{ path: left }, { path: right }],
   })
 
-  const servers = discoverActiveAgyMcpServers({ homeDir, cwd, useCache: false })
+  const servers = discoverAgyMcpServers({ homeDir, cwd, useCache: false }).active
   expect(servers.map((server) => server.name)).toEqual(["alpha", "beta"])
 })
 
@@ -194,7 +194,7 @@ test.skipIf(process.platform === "win32")("cuts an ancestor cycle reached throug
     throw err
   }
 
-  const servers = discoverActiveAgyMcpServers({ homeDir, cwd, useCache: false })
+  const servers = discoverAgyMcpServers({ homeDir, cwd, useCache: false }).active
   expect(servers.map((server) => server.name)).toEqual(["alpha"])
 })
 

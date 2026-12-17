@@ -8,7 +8,6 @@ import { AcpProcess, supportsAcpSystemPromptAppend } from "../src/acp-client.js"
 import {
   CODEMODE_BRIDGE_HEADER,
   applyCodeModeCatalogUpdates,
-  buildCodeModeCatalogDelta,
   buildCodeModeCatalogDeltaFromFingerprint,
   codeModeCatalogFingerprintsEqual,
   extractCoreCodeModeCatalog,
@@ -1448,7 +1447,7 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
     }
   })
 
-  test("fingerprintCodeModeCatalog and buildCodeModeCatalogDeltaFromFingerprint match buildCodeModeCatalogDelta without storing plaintext", () => {
+  test("fingerprintCodeModeCatalog and buildCodeModeCatalogDeltaFromFingerprint compute accurate deltas without storing plaintext", () => {
     const cat1 = [
       "# Code Mode",
       "## Code Mode tools (call only inside `execute`)",
@@ -1473,11 +1472,15 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
     expect(codeModeCatalogFingerprintsEqual(fp1, fingerprintCodeModeCatalog(cat1))).toBe(true)
     expect(codeModeCatalogFingerprintsEqual(fp1, fp2)).toBe(false)
     expect(buildCodeModeCatalogDeltaFromFingerprint(fp1, cat1)).toBeUndefined()
-    expect(buildCodeModeCatalogDeltaFromFingerprint(undefined, cat1)).toBe(
-      buildCodeModeCatalogDelta(undefined, cat1),
+    const initialDelta = buildCodeModeCatalogDeltaFromFingerprint(undefined, cat1)
+    expect(initialDelta).toBe(
+      `The Code Mode tool catalog is now available and supersedes any earlier catalog:\n\n${cat1}`,
     )
-    expect(buildCodeModeCatalogDeltaFromFingerprint(fp1, cat2)).toBe(
-      buildCodeModeCatalogDelta(cat1, cat2),
+    const changeDelta = buildCodeModeCatalogDeltaFromFingerprint(fp1, cat2)
+    expect(changeDelta).toContain("- cloudbase (34 tools, none shown)")
+    expect(changeDelta).toContain("- opencode (7 tools)")
+    expect(changeDelta).toContain(
+      "The following Code Mode namespaces are no longer available: figma. Disregard their previous tool signatures.",
     )
   })
 
@@ -1753,7 +1756,6 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
     expect(fpAlpha.hash).toBe(fpMoved.hash)
     expect(fpAlpha.preambleHash).toBe(fpMoved.preambleHash)
     expect(codeModeCatalogFingerprintsEqual(fpAlpha, fpMoved)).toBe(true)
-    expect(buildCodeModeCatalogDelta(figmaAppendedAtEnd, alphabetical)).toBeUndefined()
     expect(buildCodeModeCatalogDeltaFromFingerprint(fpMoved, alphabetical)).toBeUndefined()
 
     // Legacy persisted v2 fingerprint (pre-canonical hash, no preambleHash)
@@ -1772,7 +1774,6 @@ describe("Code Mode live catalog delta without destroying native ACP sessions", 
     const proseDelta = buildCodeModeCatalogDeltaFromFingerprint(fpAlpha, proseChanged)
     expect(proseDelta).toContain("The Code Mode tool catalog has changed and supersedes the previous catalog:")
     expect(proseDelta).toContain("ONLY inside `execute` (v2)")
-    expect(buildCodeModeCatalogDelta(alphabetical, proseChanged)).toBe(proseDelta)
 
     // Mid-epoch applyCodeModeCatalogUpdates inserts new namespaces in sorted order.
     const baseWithoutFigma = [

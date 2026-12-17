@@ -12,7 +12,6 @@ import {
   apiInstructionHashesEqual,
   apiInstructionsSignature,
   buildApiInstructionsBaseline,
-  buildApiInstructionsDelta,
   buildApiInstructionsDeltaFromHashes,
   buildPostCompactionApiReminder,
   extractApiInstructionsFromSystem,
@@ -241,34 +240,12 @@ describe("host-instructions helpers (api/* extraction, rendering, and diffing)",
     ])
 
     expect(apiInstructionsSignature(fromSystem)).toBe(apiInstructionsSignature(fromEntryList))
-    expect(buildApiInstructionsDelta(fromSystem, fromEntryList)).toBeUndefined()
+    expect(
+      buildApiInstructionsDeltaFromHashes(hashApiInstructionEntries(fromSystem), fromEntryList),
+    ).toBeUndefined()
   })
 
-  test("buildApiInstructionsDelta reports added, updated, and removed keys cleanly", () => {
-    const prev = normalizeApiInstructionEntries([
-      { key: "openchamber.checkout", value: CHECKOUT_V1 },
-      { key: "openchamber.lead", value: LEAD_VALUE },
-      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V1 },
-    ])
-    const next = normalizeApiInstructionEntries([
-      { key: "openchamber.lead", value: LEAD_VALUE },
-      { key: "openchamber.lead-brief", value: LEAD_BRIEF_V2 },
-      { key: "openchamber.memory", value: MEMORY_VALUE },
-    ])
-
-    const delta = buildApiInstructionsDelta(prev, next)
-    expect(delta).toBeDefined()
-    expect(delta).toContain('The context under "openchamber.checkout" no longer applies. Disregard it.')
-    expect(delta).toContain(
-      'The context under "openchamber.lead-brief" changed and supersedes the previous value:',
-    )
-    expect(delta).toContain(LEAD_BRIEF_V2)
-    expect(delta).toContain('<context key="openchamber.memory">')
-    expect(delta).not.toContain("openchamber.lead\"")
-    expect(delta).not.toContain(LEAD_VALUE)
-  })
-
-  test("buildApiInstructionsDeltaFromHashes matches buildApiInstructionsDelta without storing plaintext", () => {
+  test("buildApiInstructionsDeltaFromHashes reports added, updated, and removed keys cleanly without storing plaintext", () => {
     const prev = normalizeApiInstructionEntries([
       { key: "openchamber.checkout", value: CHECKOUT_V1 },
       { key: "openchamber.lead", value: LEAD_VALUE },
@@ -285,9 +262,17 @@ describe("host-instructions helpers (api/* extraction, rendering, and diffing)",
     expect(apiInstructionHashesEqual(prevHashes, hashApiInstructionEntries(prev))).toBe(true)
     expect(apiInstructionHashesEqual(prevHashes, nextHashes)).toBe(false)
     expect(buildApiInstructionsDeltaFromHashes(prevHashes, prev)).toBeUndefined()
-    expect(buildApiInstructionsDeltaFromHashes(prevHashes, next)).toBe(
-      buildApiInstructionsDelta(prev, next),
+
+    const delta = buildApiInstructionsDeltaFromHashes(prevHashes, next)
+    expect(delta).toBeDefined()
+    expect(delta).toContain('The context under "openchamber.checkout" no longer applies. Disregard it.')
+    expect(delta).toContain(
+      'The context under "openchamber.lead-brief" changed and supersedes the previous value:',
     )
+    expect(delta).toContain(LEAD_BRIEF_V2)
+    expect(delta).toContain('<context key="openchamber.memory">')
+    expect(delta).not.toContain('openchamber.lead"')
+    expect(delta).not.toContain(LEAD_VALUE)
   })
 
   test("buildApiInstructionsBaseline renders all current entries once with a restore header", () => {

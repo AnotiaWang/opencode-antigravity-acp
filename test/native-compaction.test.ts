@@ -16,7 +16,7 @@ import {
 } from "../src/agy-usage-db.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
-  hasCompactionCheckpointInPrompt,
+  extractCompactionCheckpointFingerprints,
   hashCompactionSummary,
   isCompactionCheckpointOnlyPrompt,
 } from "../src/history-sanitizer.js"
@@ -1398,7 +1398,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
           ],
         },
       ]
-      expect(hasCompactionCheckpointInPrompt(checkpointPrompt)).toBe(true)
+      expect(extractCompactionCheckpointFingerprints(checkpointPrompt).length).toBeGreaterThan(0)
       expect(isCompactionCheckpointOnlyPrompt(checkpointPrompt)).toBe(true)
 
       const { stream: s2 } = await model.doStream({
@@ -1536,7 +1536,7 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
           content: [{ type: "text" as const, text: "Switch focus to file B" }],
         },
       ]
-      expect(hasCompactionCheckpointInPrompt(steerAfterCheckpointPrompt)).toBe(true)
+      expect(extractCompactionCheckpointFingerprints(steerAfterCheckpointPrompt).length).toBeGreaterThan(0)
       expect(isCompactionCheckpointOnlyPrompt(steerAfterCheckpointPrompt)).toBe(false)
 
       const { stream: s2 } = await model.doStream({

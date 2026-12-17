@@ -18,7 +18,7 @@ export interface CodeModeCatalogFingerprint {
   readonly namespaces: Readonly<Record<string, CodeModeCatalogNamespaceFingerprint>>
 }
 
-function sha256Hex(text: string): string {
+export function sha256Hex(text: string): string {
   return createHash("sha256").update(text).digest("hex")
 }
 
@@ -431,8 +431,40 @@ function isBlankGapBeforeNamespace(
 
 interface DecomposedCodeModeCatalog {
   readonly blocks: Map<string, ParsedCodeModeNamespaceBlock>
+  readonly skeletonLines: readonly string[]
+  readonly insertedSentinel: boolean
+  readonly toolsSectionEndIdx: number
   readonly preamble: string
   readonly canonical: string
+}
+
+function reassembleCodeModeCatalog(
+  skeletonLines: readonly string[],
+  blocks: ReadonlyMap<string, ParsedCodeModeNamespaceBlock>,
+  insertedSentinel: boolean,
+  toolsSectionEndIdx: number,
+): string {
+  const lines = skeletonLines.filter((line) => line !== NAMESPACES_SENTINEL)
+  if (blocks.size > 0) {
+    const sortedLines = [...blocks.entries()]
+      .sort(([a], [b]) => compareCodePoint(a, b))
+      .flatMap(([, block]) => block.text.split(/\r?\n/))
+    if (insertedSentinel) {
+      lines.splice(skeletonLines.indexOf(NAMESPACES_SENTINEL), 0, ...sortedLines)
+    } else if (toolsSectionEndIdx >= 0) {
+      let insertAt = toolsSectionEndIdx
+      while (insertAt > 0 && lines[insertAt - 1].trim() === "") {
+        insertAt--
+      }
+      lines.splice(insertAt, 0, ...sortedLines)
+    } else {
+      while (lines.length > 0 && lines[lines.length - 1].trim() === "") {
+        lines.pop()
+      }
+      lines.push(...sortedLines)
+    }
+  }
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim()
 }
 
 function decomposeCodeModeCatalog(catalog: string): DecomposedCodeModeCatalog {
@@ -443,10 +475,14 @@ function decomposeCodeModeCatalog(catalog: string): DecomposedCodeModeCatalog {
   let inToolsSection = !hasToolsHeading
   const skeletonLines: string[] = []
   let insertedSentinel = false
+  let toolsSectionEndIdx = -1
   let i = 0
   while (i < lines.length) {
     const line = lines[i]
     if (line.startsWith("## ")) {
+      if (inToolsSection && toolsSectionEndIdx < 0) {
+        toolsSectionEndIdx = skeletonLines.length
+      }
       inToolsSection = TOOLS_HEADING_RE.test(line)
       skeletonLines.push(line)
       i++
@@ -481,24 +517,12 @@ function decomposeCodeModeCatalog(catalog: string): DecomposedCodeModeCatalog {
     .replace(/\n{3,}/g, "\n\n")
     .trim()
 
-  if (!insertedSentinel || blocks.size === 0) {
-    return { blocks, preamble, canonical: preamble }
-  }
+  const canonical =
+    !insertedSentinel || blocks.size === 0
+      ? preamble
+      : reassembleCodeModeCatalog(skeletonLines, blocks, insertedSentinel, toolsSectionEndIdx)
 
-  const sortedNamespaceText = [...blocks.entries()]
-    .sort(([a], [b]) => compareCodePoint(a, b))
-    .map(([, block]) => block.text)
-    .join("\n")
-  const canonical = preamble
-    .replace(NAMESPACES_SENTINEL, sortedNamespaceText)
-    .replace(/\n{3,}/g, "\n\n")
-    .trim()
-
-  return { blocks, preamble, canonical }
-}
-
-function parseCodeModeNamespaceBlocks(catalog: string): Map<string, ParsedCodeModeNamespaceBlock> {
-  return decomposeCodeModeCatalog(catalog).blocks
+  return { blocks, skeletonLines, insertedSentinel, toolsSectionEndIdx, preamble, canonical }
 }
 
 function formatCodeModeCatalogDeltaChunks(
@@ -562,53 +586,14 @@ export function codeModeCatalogFingerprintsEqual(
 }
 
 /**
- * Builds a concise mid-session prompt delta when the effective Code Mode
- * catalog changes for a live ACP session. Catalog updates are delivered as
- * prompt text instead of tearing down the native ACP trajectory (which would
- * drop the whole conversation context).
+ * Builds a concise mid-session namespace-level prompt delta when the effective
+ * Code Mode catalog changes for a live ACP session, comparing `current` against
+ * a persisted `CodeModeCatalogFingerprint` so reloads and post-compaction diffs
+ * need not store plaintext catalog bodies.
  *
  * Pure namespace reordering (with identical namespace entries and identical
  * surrounding prose) returns `undefined` so mid-epoch updates and post-compact
  * alphabetical catalogs never trigger spurious full-catalog re-injection.
- */
-export function buildCodeModeCatalogDelta(
-  previous: string | undefined,
-  current: string | undefined,
-): string | undefined {
-  const next = current?.trim()
-  const prev = previous?.trim()
-  if (!next || next === prev) return undefined
-  if (!prev) {
-    return `The Code Mode tool catalog is now available and supersedes any earlier catalog:\n\n${next}`
-  }
-
-  const prevDecomp = decomposeCodeModeCatalog(prev)
-  const nextDecomp = decomposeCodeModeCatalog(next)
-  if (prevDecomp.canonical === nextDecomp.canonical) return undefined
-
-  const added: string[] = []
-  const updated: string[] = []
-  const removed: string[] = []
-  for (const [key, block] of nextDecomp.blocks) {
-    const old = prevDecomp.blocks.get(key)
-    if (!old) added.push(block.text)
-    else if (old.text !== block.text) updated.push(block.text)
-  }
-  for (const [key, block] of prevDecomp.blocks) {
-    if (!nextDecomp.blocks.has(key)) removed.push(block.name)
-  }
-  if (added.length === 0 && updated.length === 0 && removed.length === 0) {
-    if (prevDecomp.preamble === nextDecomp.preamble) return undefined
-  }
-
-  return formatCodeModeCatalogDeltaChunks(added, updated, removed, next)
-}
-
-/**
- * Computes the same namespace-level delta as `buildCodeModeCatalogDelta`
- * (with removed namespace names normalized into sorted order), comparing
- * `current` against a persisted `CodeModeCatalogFingerprint` so reloads and
- * post-compaction diffs need not store plaintext catalog bodies.
  */
 export function buildCodeModeCatalogDeltaFromFingerprint(
   previous: CodeModeCatalogFingerprint | undefined,
@@ -680,89 +665,15 @@ function patchCodeModeCatalogNamespaces(
   removals: ReadonlySet<string>,
 ): string {
   if (upserts.size === 0 && removals.size === 0) return catalog
-
-  const lines = catalog.split(/\r?\n/)
-  const hasToolsHeading = lines.some((line) => TOOLS_HEADING_RE.test(line))
-  let inToolsSection = !hasToolsHeading
-  const remainingUpserts = new Map(upserts)
-  const survivingBlocks = new Map<string, string[]>()
-  const outputLines: string[] = []
-  let namespaceSlotIdx = -1
-  let toolsSectionEndIdx = -1
-
-  let i = 0
-  while (i < lines.length) {
-    const line = lines[i]
-    if (line.startsWith("## ")) {
-      if (inToolsSection && toolsSectionEndIdx < 0) {
-        toolsSectionEndIdx = outputLines.length
-      }
-      inToolsSection = TOOLS_HEADING_RE.test(line)
-      outputLines.push(line)
-      i++
-      continue
-    }
-
-    const ns = parseNamespaceHeader(line, inToolsSection, hasToolsHeading)
-    if (!ns) {
-      if (
-        namespaceSlotIdx >= 0 &&
-        isBlankGapBeforeNamespace(lines, i, inToolsSection, hasToolsHeading)
-      ) {
-        i++
-        continue
-      }
-      outputLines.push(line)
-      i++
-      continue
-    }
-
-    const { children, nextIdx } = collectNamespaceChildren(lines, i, inToolsSection, hasToolsHeading)
-    const blockLines = [line, ...children]
-    i = nextIdx
-
-    if (namespaceSlotIdx < 0) {
-      namespaceSlotIdx = outputLines.length
-    }
-
-    if (removals.has(ns.normalizedName)) {
-      remainingUpserts.delete(ns.normalizedName)
-      continue
-    }
-    const replacement = remainingUpserts.get(ns.normalizedName)
-    if (replacement) {
-      survivingBlocks.set(ns.normalizedName, replacement.text.split(/\r?\n/))
-      remainingUpserts.delete(ns.normalizedName)
-    } else {
-      survivingBlocks.set(ns.normalizedName, blockLines)
-    }
+  const { blocks, skeletonLines, insertedSentinel, toolsSectionEndIdx } =
+    decomposeCodeModeCatalog(catalog)
+  for (const key of removals) {
+    blocks.delete(key)
   }
-
-  for (const [key, block] of remainingUpserts) {
-    survivingBlocks.set(key, block.text.split(/\r?\n/))
+  for (const [key, block] of upserts) {
+    blocks.set(key, block)
   }
-
-  if (survivingBlocks.size > 0) {
-    const sortedLines = [...survivingBlocks.entries()]
-      .sort(([a], [b]) => compareCodePoint(a, b))
-      .flatMap(([, blockLines]) => blockLines)
-    if (namespaceSlotIdx >= 0) {
-      outputLines.splice(namespaceSlotIdx, 0, ...sortedLines)
-    } else if (toolsSectionEndIdx >= 0) {
-      let insertAt = toolsSectionEndIdx
-      while (insertAt > 0 && outputLines[insertAt - 1].trim() === "") {
-        insertAt--
-      }
-      outputLines.splice(insertAt, 0, ...sortedLines)
-    } else {
-      while (outputLines.length > 0 && outputLines[outputLines.length - 1].trim() === "") {
-        outputLines.pop()
-      }
-      outputLines.push(...sortedLines)
-    }
-  }
-
-  return outputLines.join("\n").replace(/\n{3,}/g, "\n\n").trim()
+  return reassembleCodeModeCatalog(skeletonLines, blocks, insertedSentinel, toolsSectionEndIdx)
 }
 
 function extractAddedNamespaceBlocksFromUpdate(chunk: string): Map<string, ParsedCodeModeNamespaceBlock> {
@@ -795,7 +706,7 @@ function extractAddedNamespaceBlocksFromUpdate(chunk: string): Map<string, Parse
       j++
     }
     if (sectionLines.length > 0) {
-      const parsed = parseCodeModeNamespaceBlocks(sectionLines.join("\n"))
+      const parsed = decomposeCodeModeCatalog(sectionLines.join("\n")).blocks
       for (const [key, block] of parsed) {
         added.set(key, block)
       }
