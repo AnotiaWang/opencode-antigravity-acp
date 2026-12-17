@@ -17,7 +17,6 @@ import {
   AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
-  MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION,
   MIN_AGY_FORK_POINT_VERSION,
   buildModelCatalog,
   discoverAcpModels,
@@ -36,7 +35,6 @@ import {
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
   type AcpProcessOptions,
-  type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js"
 import { AcpSessionLeaseManager } from "./acp-session-lease.js"
@@ -53,7 +51,6 @@ import {
   readAgyLatestContextUsage,
   readAgyToolStep,
   readAgyUsageBaselineMaxIdx,
-  readAgyUsageDelta,
   readAgyUsageDeltaWithCursor,
   type AgyUsageDeltaWithCursor,
   type DecodedGenMetadataUsage,
@@ -300,11 +297,7 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly readUsageDbBaselineFn: (acpSessionId: string) => number | undefined
-  private readonly readUsageDbDeltaFn: (
-    acpSessionId: string,
-    baselineMaxIdx: number | undefined,
-  ) => AcpPromptResult["usage"] | undefined
-  private readonly readUsageDbDeltaWithCursorFn?: (
+  private readonly readUsageDbDeltaWithCursorFn: (
     acpSessionId: string,
     baselineMaxIdx: number | undefined,
   ) => AgyUsageDeltaWithCursor | undefined
@@ -349,16 +342,12 @@ export class SessionBridgeManager {
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.readUsageDbBaselineFn =
       options?.readUsageDbBaseline ?? ((sid) => readAgyUsageBaselineMaxIdx(sid))
-    this.readUsageDbDeltaFn =
-      options?.readUsageDbDelta ?? ((sid, baseline) => readAgyUsageDelta(sid, baseline))
     this.readUsageDbDeltaWithCursorFn =
       options?.readUsageDbDeltaWithCursor ??
-      (options?.readUsageDbDelta
-        ? undefined
-        : (sid, baseline) => readAgyUsageDeltaWithCursor(sid, baseline))
+      ((sid, baseline) => readAgyUsageDeltaWithCursor(sid, baseline))
     this.readLatestContextUsageFn =
       options?.readLatestContextUsage ??
-      (options?.readUsageDbDelta
+      (options?.readUsageDbDeltaWithCursor
         ? undefined
         : (sid) => readAgyLatestContextUsage(sid))
     this.readToolStepFn = options?.readToolStep ?? readAgyToolStep
@@ -409,7 +398,6 @@ export class SessionBridgeManager {
     this.usageHost = {
       getCatalog: () => this.catalog,
       pluginConfig: this.pluginConfig,
-      readUsageDbDelta: this.readUsageDbDeltaFn,
       readUsageDbDeltaWithCursor: this.readUsageDbDeltaWithCursorFn,
       readLatestContextUsage: this.readLatestContextUsageFn,
       readToolStep: this.readToolStepFn,
@@ -472,7 +460,7 @@ export class SessionBridgeManager {
       capturePlanTier: (res) => this.capturePlanTier(res),
       applyAcpModelTarget: (proc, sid, target) => this.applyAcpModelTarget(proc, sid, target),
       readUsageDbBaseline: this.readUsageDbBaselineFn,
-      readUsageDbDelta: this.readUsageDbDeltaFn,
+      readUsageDbDeltaWithCursor: this.readUsageDbDeltaWithCursorFn,
     }
     this.compactionHost = {
       isDisposed: () => this.disposed,
@@ -1500,14 +1488,6 @@ export class SessionBridgeManager {
     if (this.disposed) throw new PluginDisposedError()
   }
 
-  private supportsProcFamilyDefaultEffort(proc: AcpProcess): boolean {
-    if (typeof (proc as any).supportsFamilyDefaultEffort === "function") {
-      return Boolean((proc as any).supportsFamilyDefaultEffort())
-    }
-    const ver = (proc as any).agentVersion
-    return typeof ver === "string" && isAgyVersionAtLeast(ver, MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION)
-  }
-
   private resolveAppliedModelId(
     proc: AcpProcess,
     target: ReturnType<typeof resolveAcpModelTarget>,
@@ -1515,7 +1495,7 @@ export class SessionBridgeManager {
     if (
       !target.explicitVariant &&
       target.baseModelId !== target.acpModelId &&
-      this.supportsProcFamilyDefaultEffort(proc)
+      proc.supportsFamilyDefaultEffort()
     ) {
       return target.baseModelId
     }
@@ -1536,7 +1516,7 @@ export class SessionBridgeManager {
     if (
       !target.explicitVariant &&
       target.baseModelId !== target.acpModelId &&
-      this.supportsProcFamilyDefaultEffort(proc)
+      proc.supportsFamilyDefaultEffort()
     ) {
       try {
         await proc.setModel(acpSessionId, target.baseModelId)
@@ -1743,7 +1723,7 @@ export class SessionBridgeManager {
         }
         if ((s.compactingNative || s.nativeUsageCapture) && s.proc && !s.proc.isClosed && s.acpSessionId) {
           try {
-            s.proc.notifyCancel(s.acpSessionId)
+            s.proc.cancel(s.acpSessionId)
           } catch {}
         }
         for (const pendingOp of [s.compactingPromise, s.nativeUsagePromise]) {
@@ -2051,7 +2031,7 @@ export class SessionBridgeManager {
 
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
         try {
-          await s.proc.cancel(s.acpSessionId)
+          s.proc.cancel(s.acpSessionId)
         } catch {}
       }
 
@@ -2108,7 +2088,7 @@ export class SessionBridgeManager {
     if (s.proc && !s.proc.isClosed && s.acpSessionId &&
       (turn.acpSessionId === undefined || s.acpSessionId === turn.acpSessionId)) {
       try {
-        await s.proc.cancel(s.acpSessionId)
+        s.proc.cancel(s.acpSessionId)
       } catch {}
     }
     this.finishControllerWithError(turn, new Error(reason))
@@ -2217,7 +2197,11 @@ export class SessionBridgeManager {
       await this.disposeSupersededProc(spare.proc)
     }
     const snapshot = [...this.sessions.values()]
+    const hadInFlightWork = new Set<BridgeSession>()
     for (const s of snapshot) {
+      if (s.activeTurn || s.compactingNative || s.nativeUsageCapture) {
+        hadInFlightWork.add(s)
+      }
       if (s.activeTurn) {
         this.finishTurnCleanStop(
           s,
@@ -2237,9 +2221,9 @@ export class SessionBridgeManager {
         this.intentionallyDisposed.add(proc)
         s.proc = undefined
         s.acpSessionId = undefined
-        if (!proc.isClosed && acpSid) {
+        if (hadInFlightWork.has(s) && !proc.isClosed && acpSid) {
           try {
-            proc.notifyCancel(acpSid)
+            proc.cancel(acpSid)
           } catch {}
         }
         this.activeProcs.delete(proc)
@@ -2931,7 +2915,7 @@ export class SessionBridgeManager {
           !storedId &&
           ((s.forkPending && !s.forkResolved) || s.pendingRevertFork) &&
           opts?.forkPrompt &&
-          proc.supportsSessionFork?.()
+          proc.supportsSessionFork()
         ) {
           const source =
             s.forkPending && !s.forkResolved
@@ -3818,7 +3802,7 @@ export class SessionBridgeManager {
       }
       if (proc && !proc.isClosed) {
         if (opts.fromStreamChunk && (tornDownSid ?? acpSessionId)) {
-          proc.notifyCancel((tornDownSid ?? acpSessionId)!)
+          proc.cancel((tornDownSid ?? acpSessionId)!)
         }
         proc.killImmediate()
       } else if (proc && !opts.fromStreamChunk) {
@@ -3837,7 +3821,7 @@ export class SessionBridgeManager {
       const rec = this.tripCircuitBreaker(errorText, bucket)
       s.lastError = rec.reason
       if (proc && !proc.isClosed && acpSessionId) {
-        proc.notifyCancel(acpSessionId)
+        proc.cancel(acpSessionId)
       }
       const msg = opts.fromStreamChunk
         ? `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${errorText}`
@@ -4474,7 +4458,7 @@ export class SessionBridgeManager {
 
             if (!existingTurn.promptSettled && s.proc && !s.proc.isClosed && s.acpSessionId) {
               try {
-                await s.proc.cancel(s.acpSessionId)
+                s.proc.cancel(s.acpSessionId)
               } catch {}
             }
             if (s.activeTurn === existingTurn) {

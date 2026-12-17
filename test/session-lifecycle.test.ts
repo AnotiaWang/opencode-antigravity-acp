@@ -119,7 +119,7 @@ function setup(
     discoverAgyMcps: () => [],
     readPreamble: () => undefined,
     readUsageDbBaseline: () => undefined,
-    readUsageDbDelta: () => undefined,
+    readUsageDbDeltaWithCursor: () => undefined,
     createProc: (callbacks) => {
       const proc = fakeProc(procs.length, callbacks)
       configureProc?.(proc, procs.length)

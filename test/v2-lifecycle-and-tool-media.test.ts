@@ -79,9 +79,6 @@ function makeFakeProc(opts?: {
     onCancel: (sessionId) => {
       cancelCalls.push(sessionId)
     },
-    onNotifyCancel: (sessionId) => {
-      cancelCalls.push(sessionId)
-    },
     onCloseSession: (sessionId) => {
       state.closeSessionCalls.push(sessionId)
     },

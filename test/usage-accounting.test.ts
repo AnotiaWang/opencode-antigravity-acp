@@ -15,7 +15,6 @@ import { createMockCtx } from "./_helpers/mock-ctx.js"
 import { encodeGenMetadataBlob } from "./_helpers/protobuf.js"
 import {
   readAgyUsageBaselineMaxIdx,
-  readAgyUsageDelta,
   readAgyUsageDeltaWithCursor,
 } from "../src/agy-usage-db.js"
 import { resetSharedCatalogForTests, SessionBridgeManager } from "../src/session-bridge.js"
@@ -70,7 +69,6 @@ function createBridge(
     readPreamble: () => undefined,
     discoverAgyMcps: () => [],
     readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, db.options),
-    readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, db.options),
     readUsageDbDeltaWithCursor: (sid, baseline) => readAgyUsageDeltaWithCursor(sid, baseline, db.options),
     createProc: (opts) => {
       let relayServer: AcpMcpServerHttp | undefined
@@ -324,7 +322,7 @@ test("404 after an intermediate relay step bills the SQLite cursor tail exactly 
   })
 
   if (!intermediate || !final) throw new Error("Expected both finish events")
-  const dbTotal = readAgyUsageDelta(db.sid, 0, db.options)
+  const dbTotal = readAgyUsageDeltaWithCursor(db.sid, 0, db.options)?.usage
   expect(dbTotal).toEqual({
     inputTokens: 5_000,
     cachedReadTokens: 95_000,

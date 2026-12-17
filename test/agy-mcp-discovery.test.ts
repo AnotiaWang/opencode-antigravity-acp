@@ -566,11 +566,9 @@ describe("discoverAgyMcpServers filesystem discovery", () => {
     expect(serialized).not.toContain("must-not-leak")
     expect(serialized).not.toContain("secret-stdio-token")
 
-    const combined = [...discovered.active, ...discovered.disabled]
-
     // Disabled matches by name, URL, stdio command, and workspace name-only override carry disabledInAgy: true
     expect(
-      findDuplicateAgyMcp("disabled-http", { type: "remote", url: "https://other.example.com/mcp" }, combined),
+      findDuplicateAgyMcp("disabled-http", { type: "remote", url: "https://other.example.com/mcp" }, discovered.active, discovered.disabled),
     ).toEqual({
       agyName: "disabled_http",
       matchBy: "name",
@@ -578,7 +576,7 @@ describe("discoverAgyMcpServers filesystem discovery", () => {
       disabledInAgy: true,
     })
     expect(
-      findDuplicateAgyMcp("renamed_ws_srv", { type: "remote", url: "https://ws-disabled.example.com/mcp" }, combined),
+      findDuplicateAgyMcp("renamed_ws_srv", { type: "remote", url: "https://ws-disabled.example.com/mcp" }, discovered.active, discovered.disabled),
     ).toEqual({
       agyName: "ws_disabled_global",
       matchBy: "url",
@@ -586,7 +584,7 @@ describe("discoverAgyMcpServers filesystem discovery", () => {
       disabledInAgy: true,
     })
     expect(
-      findDuplicateAgyMcp("renamed_stdio", { type: "local", command: ["npx", "@org/gongfeng-mcp"] }, combined),
+      findDuplicateAgyMcp("renamed_stdio", { type: "local", command: ["npx", "@org/gongfeng-mcp"] }, discovered.active, discovered.disabled),
     ).toEqual({
       agyName: "disabled_stdio",
       matchBy: "command",
@@ -594,7 +592,7 @@ describe("discoverAgyMcpServers filesystem discovery", () => {
       disabledInAgy: true,
     })
     expect(
-      findDuplicateAgyMcp("ws-name-only-disabled", { type: "remote", url: "https://any.example.com/mcp" }, combined),
+      findDuplicateAgyMcp("ws-name-only-disabled", { type: "remote", url: "https://any.example.com/mcp" }, discovered.active, discovered.disabled),
     ).toEqual({
       agyName: "ws_name_only_disabled",
       matchBy: "name",
@@ -604,7 +602,7 @@ describe("discoverAgyMcpServers filesystem discovery", () => {
 
     // Active match ALWAYS beats disabled match even when disabled entry matches by name and active matches by URL
     expect(
-      findDuplicateAgyMcp("legacy_active_alias", { type: "remote", url: "https://active.example.com/mcp" }, combined),
+      findDuplicateAgyMcp("legacy_active_alias", { type: "remote", url: "https://active.example.com/mcp" }, discovered.active, discovered.disabled),
     ).toEqual({
       agyName: "active_srv",
       matchBy: "url",

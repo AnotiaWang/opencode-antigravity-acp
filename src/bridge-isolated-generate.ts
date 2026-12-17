@@ -14,6 +14,7 @@ import {
   type AcpProcessOptions,
   type AcpPromptResult,
 } from "./acp-client.js"
+import type { AgyUsageDeltaWithCursor } from "./agy-usage-db.js"
 import {
   acpFinishReason,
   closeStreamReasoningBlock,
@@ -64,10 +65,10 @@ export interface BridgeIsolatedGenerateHost {
     target: ReturnType<typeof resolveAcpModelTarget>,
   ) => Promise<string>
   readonly readUsageDbBaseline: (acpSessionId: string) => number | undefined
-  readonly readUsageDbDelta: (
+  readonly readUsageDbDeltaWithCursor: (
     acpSessionId: string,
     baselineMaxIdx: number | undefined,
-  ) => AcpPromptResult["usage"] | undefined
+  ) => AgyUsageDeltaWithCursor | undefined
 }
 
 export function createImmediateTextStream(
@@ -208,7 +209,7 @@ export async function runIsolatedGenerateStream(
           const rec = host.tripCircuitBreaker(apiErrorText, bucket)
           if (acpSessionId && !proc.isClosed) {
             try {
-              proc.notifyCancel(acpSessionId)
+              proc.cancel(acpSessionId)
             } catch {}
           }
           closeOpen()
@@ -261,7 +262,7 @@ export async function runIsolatedGenerateStream(
     startupAborted = true
     if (acpSessionId && !proc.isClosed) {
       try {
-        proc.notifyCancel(acpSessionId)
+        proc.cancel(acpSessionId)
       } catch {}
     }
     void runCleanup()
@@ -326,7 +327,9 @@ export async function runIsolatedGenerateStream(
         if (finished) return
         finished = true
         if (acpSessionId && !proc.isClosed) {
-          void proc.cancel(acpSessionId).catch(() => {})
+          try {
+            proc.cancel(acpSessionId)
+          } catch {}
         }
         closeOpen()
         try {
@@ -365,7 +368,7 @@ export async function runIsolatedGenerateStream(
             : undefined
           if (!resolvedRawUsage && isolatedUsageBaseline !== undefined) {
             try {
-              const dbDelta = host.readUsageDbDelta(activeSid, isolatedUsageBaseline)
+              const dbDelta = host.readUsageDbDeltaWithCursor(activeSid, isolatedUsageBaseline)?.usage
               if (hasPromptUsageMetrics(dbDelta)) {
                 resolvedRawUsage = dbDelta
               }
@@ -411,7 +414,9 @@ export async function runIsolatedGenerateStream(
       if (!finished) {
         finished = true
         if (acpSessionId && !proc.isClosed) {
-          void proc.cancel(acpSessionId).catch(() => {})
+          try {
+            proc.cancel(acpSessionId)
+          } catch {}
         }
       }
       streamController = undefined

@@ -182,7 +182,7 @@ export function safeReadCheckpointStepBaseline(
   }
 }
 
-export function parseApiInstructionHashes(raw: unknown): ApiInstructionHashes | undefined {
+function parseApiInstructionHashes(raw: unknown): ApiInstructionHashes | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
   const out: Record<string, string> = {}
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
@@ -193,7 +193,7 @@ export function parseApiInstructionHashes(raw: unknown): ApiInstructionHashes | 
   return out
 }
 
-export function parseCodeModeCatalogFingerprint(raw: unknown): CodeModeCatalogFingerprint | undefined {
+function parseCodeModeCatalogFingerprint(raw: unknown): CodeModeCatalogFingerprint | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
   const rec = raw as {
     readonly hash?: unknown
@@ -222,7 +222,7 @@ export function parseCodeModeCatalogFingerprint(raw: unknown): CodeModeCatalogFi
   }
 }
 
-export function hasPersistableContextSyncState(s: BridgeSession): boolean {
+function hasPersistableContextSyncState(s: BridgeSession): boolean {
   return (
     s.baselineApiHashes !== undefined ||
     s.baselineCodeModeCatalog !== undefined ||
@@ -234,7 +234,7 @@ export function hasPersistableContextSyncState(s: BridgeSession): boolean {
   )
 }
 
-export function contextSyncState(s: BridgeSession, acpSessionId: string): PersistedContextSyncState {
+function contextSyncState(s: BridgeSession, acpSessionId: string): PersistedContextSyncState {
   return {
     version: 2,
     acpSessionId,
@@ -410,7 +410,7 @@ export function installFreshContextBaseline(
  * `baseline*` must track the source's true `S0` (or remain `undefined` when
  * unknown so future compactions conservatively re-baseline).
  */
-export function installForkedContextBaseline(
+function installForkedContextBaseline(
   host: BridgeContextSyncHost,
   s: BridgeSession,
   launch: ContextLaunchBaselineInput,

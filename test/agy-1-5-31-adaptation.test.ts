@@ -6,15 +6,14 @@ import { readAllParts } from "./_helpers/stream.js"
 import {
   buildModelCatalog,
   resolveAcpModelTarget,
+  setModelDiscovererForTests,
   type AcpContentBlock,
   type AcpProcessOptions,
   type AcpPromptResult,
 } from "../src/acp-client.js"
 import { resolvePluginConfig } from "../src/config.js"
 import { isNonRetryableAcpError } from "../src/history-sanitizer.js"
-import pluginDef, {
-  setModelDiscovererForTests,
-} from "../src/index.js"
+import pluginDef from "../src/index.js"
 import {
   AgyQuotaError,
   parseAgyUsageOutput,
@@ -78,9 +77,6 @@ function makeFakeProc(
         content: { type: "text", text: "ok" },
       })
       return { stopReason: "end_turn" }
-    },
-    onNotifyCancel: (sid) => {
-      proc.cancelCalls.push(sid)
     },
   })
   proc.setConfigCalls = proc.setConfigOptionCalls

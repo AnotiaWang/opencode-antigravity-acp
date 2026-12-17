@@ -901,15 +901,13 @@ describe("History sanitizer & cross-model context handoff", () => {
       return origSoftReset(sid)
     }
     let capturedPrompt: any[] | undefined
-    ;(bridge as any).ensureAcpSession = async (s: any) => {
-      const fakeProc = {
-        setModel: async () => {},
-        setConfigOption: async () => {},
-        prompt: async (_sid: string, prompt: any[]) => {
-          capturedPrompt = prompt
+    ;(bridge as any).ensureAcpSession = async () => {
+      const fakeProc = createFakeProc({
+        prompt: async (_sid, prompt) => {
+          capturedPrompt = [...prompt]
           return { stopReason: "end_turn" }
         },
-      }
+      })
       return { proc: fakeProc, acpSessionId: "acp-fresh", freshSession: true }
     }
 
@@ -1140,15 +1138,13 @@ describe("History sanitizer & cross-model context handoff", () => {
     async function runWithFresh(freshSession: boolean) {
       const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
       let capturedPrompt: any[] | undefined
-      ;(bridge as any).ensureAcpSession = async (s: any) => {
-        const fakeProc = {
-          setModel: async () => {},
-          setConfigOption: async () => {},
-          prompt: async (_sid: string, prompt: any[]) => {
-            capturedPrompt = prompt
+      ;(bridge as any).ensureAcpSession = async () => {
+        const fakeProc = createFakeProc({
+          prompt: async (_sid, prompt) => {
+            capturedPrompt = [...prompt]
             return { stopReason: "end_turn" }
           },
-        }
+        })
         return { proc: fakeProc, acpSessionId: "acp-fresh", freshSession }
       }
       const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -1174,15 +1170,13 @@ describe("History sanitizer & cross-model context handoff", () => {
     const thinOnly = await (async () => {
       const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir")
       let capturedPrompt: any[] | undefined
-      ;(bridge as any).ensureAcpSession = async (s: any) => {
-        const fakeProc = {
-          setModel: async () => {},
-          setConfigOption: async () => {},
-          prompt: async (_sid: string, prompt: any[]) => {
-            capturedPrompt = prompt
+      ;(bridge as any).ensureAcpSession = async () => {
+        const fakeProc = createFakeProc({
+          prompt: async (_sid, prompt) => {
+            capturedPrompt = [...prompt]
             return { stopReason: "end_turn" }
           },
-        }
+        })
         return { proc: fakeProc, acpSessionId: "acp-new", freshSession: true }
       }
       const lm = bridge.createLanguageModel("gemini-4-neon")

@@ -34,14 +34,14 @@ async function startTurn(options: {
   const cancelledForms: string[] = []
   const prompt = deferred<AcpPromptResult>()
   const cancelEntered = deferred<void>()
-  const cancelGate = deferred<void>()
+  let onCancelHook: (() => void) | undefined
   let callbacks!: AcpProcessOptions
   const proc = createFakeProc({
     sessionId: acpSessionID,
     prompt: () => prompt.promise,
     cancel: () => {
       cancelEntered.resolve()
-      return cancelGate.promise.then(() => true)
+      onCancelHook?.()
     },
   })
   const { ctx, storage } = createMockCtx({
@@ -70,7 +70,6 @@ async function startTurn(options: {
       : {}),
   })
   async function cleanup() {
-    cancelGate.resolve()
     prompt.resolve({ stopReason: "end_turn" })
     await bridge.disposeAll()
   }
@@ -92,7 +91,8 @@ async function startTurn(options: {
     const session = bridge["sessions"].get(sessionID)!
     return {
       bridge, sessionID, session, turn: session.activeTurn!, proc, storage, approvals, approvalInputs, cancelledForms,
-      stream, model, headers, user, prompt, cancelEntered, cancelGate, cleanup,
+      stream, model, headers, user, prompt, cancelEntered, cleanup,
+      setOnCancel: (fn?: () => void) => { onCancelHook = fn },
       emit: (update: AcpSessionUpdate) => callbacks.onUpdate!(acpSessionID, update),
       permission: (
         name: string,
@@ -184,11 +184,11 @@ test("interrupt errors and closes the old stream without clearing a replacement 
       controller: undefined,
       controllerCleanup: undefined,
     }
-    const interrupt = run.bridge.handleInterrupt(run.sessionID, "Cancelled for replacement")
+    run.setOnCancel(() => {
+      run.session.activeTurn = replacement
+    })
+    await run.bridge.handleInterrupt(run.sessionID, "Cancelled for replacement")
     await run.cancelEntered.promise
-    run.session.activeTurn = replacement
-    run.cancelGate.resolve()
-    await interrupt
 
     expect(await readParts(run.stream)).toContainEqual({
       type: "error", error: new Error("Cancelled for replacement"),
@@ -204,22 +204,30 @@ test("interrupt errors and closes the old stream without clearing a replacement 
 test.each(["interrupt", "steer"] as const)("%s rejects late MCP and elicitation before registering them", async (stop) => {
   const run = await startTurn({ mode: stop === "interrupt" ? "auto" : "turbo" })
   try {
+    let relay!: ReturnType<typeof run.relay>
+    let elicitation!: ReturnType<typeof run.elicit>
+    let permExecute!: ReturnType<typeof run.permission>
+    let permDrop!: ReturnType<typeof run.permission>
+    run.setOnCancel(() => {
+      relay = run.relay()
+      elicitation = run.elicit()
+      permExecute = run.permission("mcp_oc_execute")
+      permDrop = run.permission("mcp_oc_db_drop")
+      expect(run.turn.pendingMcpCalls.size).toBe(0)
+      expect(run.turn.flushTimer).toBeUndefined()
+    })
     const stopping = stop === "interrupt"
       ? run.bridge.handleInterrupt(run.sessionID)
       : run.bridge.handleSteer(run.sessionID)
     await run.cancelEntered.promise
+    if (stop === "steer") run.prompt.resolve({ stopReason: "cancelled" })
 
-    const relay = run.relay()
-    const elicitation = run.elicit()
-    expect(run.turn.pendingMcpCalls.size).toBe(0)
-    expect(run.turn.flushTimer).toBeUndefined()
     expect(await relay).toMatchObject({ isError: true })
     expect(await elicitation).toEqual({ action: "cancel" })
-    expect(await run.permission("mcp_oc_execute")).toEqual({ outcome: "cancelled" })
-    expect(await run.permission("mcp_oc_db_drop")).toEqual({ outcome: "cancelled" })
+    expect(await permExecute).toEqual({ outcome: "cancelled" })
+    expect(await permDrop).toEqual({ outcome: "cancelled" })
     expect(run.approvals).toEqual([])
 
-    run.cancelGate.resolve()
     await stopping
     expect((await readParts(run.stream)).filter((part) => part.type.startsWith("tool-"))).toEqual([])
   } finally {
@@ -245,9 +253,7 @@ test("a terminal flush rejects only unsent relay calls even with no controller",
       content: [{ type: "text", text: "Turn ended before OpenCode tool dispatch." }],
       isError: true,
     })
-    const stopping = run.bridge.handleInterrupt(run.sessionID)
-    run.cancelGate.resolve()
-    await stopping
+    await run.bridge.handleInterrupt(run.sessionID)
     expect(await dispatched).toMatchObject({ isError: true })
   } finally {
     await run.cleanup()
@@ -285,7 +291,6 @@ test("trailing steer returns the matched tool result before draining queued call
     expect(run.turn.pendingMcpCalls.size).toBe(0)
     expect(await queued).toEqual({ content: [{ type: "text", text: "Turn steered by user." }], isError: true })
     run.prompt.resolve({ stopReason: "end_turn" })
-    run.cancelGate.resolve()
     await readParts((await followup).stream)
   } finally {
     await run.cleanup()
@@ -340,7 +345,6 @@ test.each(["deny", "dismiss", "interrupt", "steer", "dispose", "late create"] as
     try {
       const response = run.elicit()
       const id = stop === "deny" ? undefined : await started.promise
-      run.cancelGate.resolve()
       if (stop === "dismiss") run.bridge.handleFormSettled(run.sessionID, id!)
       if (stop === "interrupt" || stop === "late create") await run.bridge.handleInterrupt(run.sessionID)
       if (stop === "dispose") await run.bridge.disposeAll()

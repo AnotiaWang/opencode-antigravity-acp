@@ -7,6 +7,7 @@ import { createMockCtx } from "./_helpers/mock-ctx.js"
 import { readAllParts } from "./_helpers/stream.js"
 import {
   buildAgySpawnArgs,
+  setModelDiscovererForTests,
   type AcpProcessOptions,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
@@ -33,7 +34,6 @@ import pluginDef, {
   ACP_NOTICE_METADATA_SOURCE,
   formatMcpStatusNotice,
   formatMcpStatusSummary,
-  setModelDiscovererForTests,
 } from "../src/index.js"
 import {
   SessionBridgeManager,

@@ -40,7 +40,6 @@ function createFakeProcFactory(options: {
     sessionIdPrefix: "acp-steer-sess-",
     initializeCapabilities: { loadSession: true },
     autoSettleOnCancel: options.autoSettleOnCancel !== false,
-    notifyCancelCountsAsCancel: true,
     onAuthenticate: options.onAuthenticate,
     onCancel: options.onCancel,
     onPrompt: options.onPromptStart

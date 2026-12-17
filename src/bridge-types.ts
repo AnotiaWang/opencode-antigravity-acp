@@ -9,9 +9,6 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import type { Effect } from "effect"
 import {
   needsAcpProcessPerSessionFallback,
-  supportsAcpAudioPrompt,
-  supportsAcpMultimodalResourcePrompt,
-  supportsAcpSystemPromptAppend,
   type AcpDiscoveredModel,
   type AcpProcess,
   type AcpProcessOptions,
@@ -213,12 +210,7 @@ export interface SessionBridgeOptions {
   readonly sessionLease?: AcpSessionLeaseManager
   /** Injectable `agy` SQLite `gen_metadata` baseline reader for tests. */
   readonly readUsageDbBaseline?: (acpSessionId: string) => number | undefined
-  /** Injectable `agy` SQLite `gen_metadata` delta reader for tests. */
-  readonly readUsageDbDelta?: (
-    acpSessionId: string,
-    baselineMaxIdx: number | undefined,
-  ) => AcpPromptResult["usage"] | undefined
-  /** Injectable cursor-advancing `gen_metadata` reader for intermediate relay steps. */
+  /** Injectable cursor-advancing `gen_metadata` delta reader for tests. */
   readonly readUsageDbDeltaWithCursor?: (
     acpSessionId: string,
     baselineMaxIdx: number | undefined,
@@ -658,7 +650,7 @@ export const RELAYED_TOOL_DRAIN_TIMEOUT_MS = 500
  * How long a plugin reload waits for active turns (including in-flight tool
  * calls) to finish naturally before force-cancelling them.
  */
-export const PLUGIN_RELOAD_GRACE_MS_DEFAULT = 30_000
+const PLUGIN_RELOAD_GRACE_MS_DEFAULT = 30_000
 
 export function resolvePluginReloadGraceMs(): number {
   const raw = process.env.ANTIGRAVITY_ACP_RELOAD_GRACE_MS
@@ -880,40 +872,19 @@ export function extractToolContentText(update: AcpSessionUpdate, displayName: st
   return { status: update.status ?? "completed", title: update.title }
 }
 
-type ProcCapabilityProbe = AcpProcess & {
-  readonly supportsSystemPromptAppend?: () => boolean
-  readonly supportsAudioPrompt?: () => boolean
-  readonly supportsMultimodalResourcePrompt?: () => boolean
-  readonly agentCapabilities?: Record<string, unknown>
-  readonly agentVersion?: string
-}
-
 export function procSupportsSystemPromptAppend(proc: AcpProcess | undefined): boolean {
-  if (!proc) return false
-  const probe = proc as ProcCapabilityProbe
-  if (typeof probe.supportsSystemPromptAppend === "function") {
-    return Boolean(probe.supportsSystemPromptAppend())
-  }
-  return supportsAcpSystemPromptAppend(probe.agentCapabilities)
+  return Boolean(proc?.supportsSystemPromptAppend())
 }
 
 export function procNeedsProcessPerSessionFallback(proc: AcpProcess | undefined): boolean {
   if (!proc) return false
-  const probe = proc as ProcCapabilityProbe
-  return needsAcpProcessPerSessionFallback(probe.agentCapabilities, probe.agentVersion)
+  return needsAcpProcessPerSessionFallback(proc.agentCapabilities, proc.agentVersion)
 }
 
 export function procPromptMediaCapabilities(proc: AcpProcess | undefined): AcpPromptMediaCapabilities {
   if (!proc) return {}
-  const probe = proc as ProcCapabilityProbe
-  const audio =
-    typeof probe.supportsAudioPrompt === "function"
-      ? Boolean(probe.supportsAudioPrompt())
-      : supportsAcpAudioPrompt(probe.agentCapabilities)
-  const multimodalResource =
-    typeof probe.supportsMultimodalResourcePrompt === "function"
-      ? Boolean(probe.supportsMultimodalResourcePrompt())
-      : supportsAcpMultimodalResourcePrompt(probe.agentCapabilities, probe.agentVersion)
+  const audio = proc.supportsAudioPrompt()
+  const multimodalResource = proc.supportsMultimodalResourcePrompt()
   return {
     audio,
     video: multimodalResource,

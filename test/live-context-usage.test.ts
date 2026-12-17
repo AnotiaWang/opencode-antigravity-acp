@@ -11,7 +11,6 @@ import {
   readAgyLatestContextUsage,
   readAgyToolStep,
   readAgyUsageBaselineMaxIdx,
-  readAgyUsageDelta,
   readAgyUsageDeltaWithCursor,
 } from "../src/agy-usage-db.js"
 import {
@@ -97,7 +96,7 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
       if (usage?.generationIndex !== undefined) history.push([usage.generationIndex, usage.used])
     }, {
       readUsageDbBaseline: (id) => readAgyUsageBaselineMaxIdx(id, options),
-      readUsageDbDelta: (id, start) => readAgyUsageDelta(id, start, options),
+      readUsageDbDeltaWithCursor: (id, start) => readAgyUsageDeltaWithCursor(id, start, options),
       readToolStep: (id, callId) => readAgyToolStep(id, callId, options),
       readPreamble: () => undefined,
       createProc: (opts) =>
@@ -164,7 +163,6 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
       {
         readPreamble: () => undefined,
         readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
-        readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
         readUsageDbDeltaWithCursor: (sid, baseline) =>
           readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
         readLatestContextUsage: (sid) => readAgyLatestContextUsage(sid, { conversationsDir: dir }),
@@ -264,7 +262,7 @@ describe("A1 + A2: multi-step context semantics & live usage_update telemetry", 
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/agy-dbless-cap", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: () => -1,
-      readUsageDbDelta: () => undefined,
+      readUsageDbDeltaWithCursor: () => undefined,
       createProc: (opts) =>
         createFakeProc({
           opts,

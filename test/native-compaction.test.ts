@@ -115,10 +115,8 @@ function createFakeProc(
         usage: { inputTokens: 1200, cachedReadTokens: 0, outputTokens: 20, thoughtTokens: 0 },
       }
     },
-    onNotifyCancel: (sid) => cancelled.push(sid),
     onCancel: (sid) => {
       cancelled.push(sid)
-      return true
     },
   })
   ;(harness as any).proc = proc
@@ -312,25 +310,17 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       readUsageDbBaseline: () => 0,
       readUsageDbDeltaWithCursor: (_sid, cursor) => {
         if (dbStep <= (cursor ?? 0)) return undefined
+        const outputTokens = dbStep === 3 ? 150 : 200
+        const thoughtTokens = dbStep === 3 ? 30 : 50
         return {
           maxIdx: dbStep,
           usage: {
             inputTokens: 3_000,
             cachedReadTokens: 468_000 + dbStep * 2_000,
-            outputTokens: 200,
-            thoughtTokens: 50,
-            totalTokens: 471_200 + dbStep * 2_000,
+            outputTokens,
+            thoughtTokens,
+            totalTokens: 471_000 + outputTokens + dbStep * 2_000,
           },
-        }
-      },
-      readUsageDbDelta: (_sid, cursor) => {
-        if (dbStep <= (cursor ?? 0)) return undefined
-        return {
-          inputTokens: 3_000,
-          cachedReadTokens: 468_000 + dbStep * 2_000,
-          outputTokens: 150,
-          thoughtTokens: 30,
-          totalTokens: 471_150 + dbStep * 2_000,
         }
       },
       createProc: (opts) => {
@@ -716,26 +706,27 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       readUsageDbBaseline: () => 0,
       readUsageDbDeltaWithCursor: (_sid, cursor) => {
         if (dbStep <= (cursor ?? 0)) return undefined
-        return {
-          maxIdx: dbStep,
-          usage: {
-            inputTokens: 3_000,
-            cachedReadTokens: 470_000,
-            outputTokens: 100,
-            thoughtTokens: 20,
-            totalTokens: 473_100,
-          },
-        }
-      },
-      readUsageDbDelta: (_sid, cursor) => {
-        if (dbStep <= (cursor ?? 0)) return undefined
-        return {
-          inputTokens: 3_000,
-          cachedReadTokens: 472_000,
-          outputTokens: 80,
-          thoughtTokens: 10,
-          totalTokens: 475_080,
-        }
+        return dbStep === 1
+          ? {
+              maxIdx: dbStep,
+              usage: {
+                inputTokens: 3_000,
+                cachedReadTokens: 470_000,
+                outputTokens: 100,
+                thoughtTokens: 20,
+                totalTokens: 473_100,
+              },
+            }
+          : {
+              maxIdx: dbStep,
+              usage: {
+                inputTokens: 3_000,
+                cachedReadTokens: 472_000,
+                outputTokens: 80,
+                thoughtTokens: 10,
+                totalTokens: 475_080,
+              },
+            }
       },
       createProc: (opts) => {
         harness = createFakeProc(opts, {
@@ -866,7 +857,6 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
         maxIdx: generation,
         usage: { inputTokens: 2_000, cachedReadTokens: occupancy[generation - 1] - 2_000, outputTokens: 100, thoughtTokens: 30 },
       } : undefined,
-      readUsageDbDelta: () => undefined,
       createProc: (opts) => {
         harness = createFakeProc(opts, {
           agentVersion: "1.5.28",
@@ -948,27 +938,28 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
         minIdx === 5 ? "Real native /compact checkpoint summary" : undefined,
       readUsageDbDeltaWithCursor: (_sid, cursor) => {
         if (dbStep <= (cursor ?? 0)) return undefined
-        return {
-          maxIdx: dbStep,
-          usage: {
-            inputTokens: 485_687,
-            cachedReadTokens: 0,
-            cachedWriteTokens: 0,
-            outputTokens: 2_514,
-            thoughtTokens: 432,
-            totalTokens: 488_201,
-          },
-        }
-      },
-      readUsageDbDelta: (_sid, cursor) => {
-        if (dbStep <= (cursor ?? 0)) return undefined
-        return {
-          inputTokens: 3_200,
-          cachedReadTokens: 486_000,
-          outputTokens: 320,
-          thoughtTokens: 90,
-          totalTokens: 489_520,
-        }
+        return dbStep === 1
+          ? {
+              maxIdx: dbStep,
+              usage: {
+                inputTokens: 485_687,
+                cachedReadTokens: 0,
+                cachedWriteTokens: 0,
+                outputTokens: 2_514,
+                thoughtTokens: 432,
+                totalTokens: 488_201,
+              },
+            }
+          : {
+              maxIdx: dbStep,
+              usage: {
+                inputTokens: 3_200,
+                cachedReadTokens: 486_000,
+                outputTokens: 320,
+                thoughtTokens: 90,
+                totalTokens: 489_520,
+              },
+            }
       },
       createProc: (opts) => {
         harness = createFakeProc(opts, {
@@ -1106,8 +1097,6 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
           },
         }
       },
-      // Simulate no new gen_metadata row after cursor=1
-      readUsageDbDelta: () => undefined,
       createProc: (opts) => {
         harness = createFakeProc(opts, {
           agentVersion: "1.5.23",

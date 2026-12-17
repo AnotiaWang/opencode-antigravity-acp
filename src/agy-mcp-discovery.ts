@@ -858,8 +858,9 @@ function matchAgyMcpTiered(
 
 /**
  * Tiered deduplication matcher checking whether an OpenCode MCP server
- * matches any `agy` MCP server (active servers always take priority over
- * explicitly disabled entries):
+ * matches any `agy` MCP server (when `disabledAgyServers` is provided, active
+ * servers always take priority over explicitly disabled entries without
+ * normalizing the candidate twice):
  * 1. Normalized server name
  * 2. Normalized remote URL (including cross-transport `mcp-remote <url>`)
  * 3. Normalized stdio command + args
@@ -868,8 +869,11 @@ export function findDuplicateAgyMcp(
   serverName: string,
   config: OpenCodeMcpServerConfig,
   agyServers: readonly AgyMcpServerDescriptor[],
+  disabledAgyServers?: readonly AgyMcpServerDescriptor[],
 ): AgyMcpDuplicateMatch | undefined {
-  if (!serverName || !config || agyServers.length === 0) return undefined
+  if (!serverName || !config || (agyServers.length === 0 && !disabledAgyServers?.length)) {
+    return undefined
+  }
 
   const normalizedName = normalizeMcpServerName(serverName)
   const ocUrl =
@@ -883,22 +887,12 @@ export function findDuplicateAgyMcp(
       ? normalizeStdioSignature(config.command)
       : undefined
 
-  let hasActive = false
-  let hasDisabled = false
-  for (const srv of agyServers) {
-    if (srv.disabled) hasDisabled = true
-    else hasActive = true
-    if (hasActive && hasDisabled) break
-  }
-
-  if (hasActive && hasDisabled) {
-    const active = agyServers.filter((s) => !s.disabled)
-    const disabled = agyServers.filter((s) => s.disabled)
-    return (
-      matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, active) ??
-      matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, disabled)
-    )
-  }
-
-  return matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, agyServers)
+  return (
+    (agyServers.length > 0
+      ? matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, agyServers)
+      : undefined) ??
+    (disabledAgyServers && disabledAgyServers.length > 0
+      ? matchAgyMcpTiered(serverName, normalizedName, ocUrl, ocCmd, disabledAgyServers)
+      : undefined)
+  )
 }

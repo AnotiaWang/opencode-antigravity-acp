@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Cause, Effect, Stream } from "effect"
-import { discoverAcpModels, type AcpDiscoveredModel } from "./acp-client.js"
+import type { AcpDiscoveredModel } from "./acp-client.js"
 import { applyCodeModeCatalogUpdates, extractCoreCodeModeCatalog } from "./codemode-catalog.js"
 import {
   extractApiInstructionsFromSystem,
@@ -27,20 +27,6 @@ import { AgyQuotaService, formatQuotaMarkdown, formatQuotaSummary } from "./quot
 import { SessionBridgeManager } from "./session-bridge.js"
 
 export { ACP_NOTICE_METADATA_SOURCE }
-
-let testModelDiscovererOverride:
-  | ((cwd: string) => Promise<readonly AcpDiscoveredModel[]>)
-  | undefined
-
-/**
- * Test-only hook allowing `src/index.ts` integration tests to supply a
- * deterministic model discoverer for `/agy-reload` without spawning live `agy`.
- */
-export function setModelDiscovererForTests(
-  discoverer: ((cwd: string) => Promise<readonly AcpDiscoveredModel[]>) | undefined,
-): void {
-  testModelDiscovererOverride = discoverer
-}
 
 /**
  * Strips synthetic notice messages emitted by `/agy-*` commands from a request's
@@ -256,10 +242,6 @@ export default Plugin.define({
           onCatalogChanged: () => {
             Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
           },
-          discoverModels: (cwd) =>
-            testModelDiscovererOverride
-              ? testModelDiscovererOverride(cwd)
-              : discoverAcpModels(cwd),
         },
       )
       const quotaService = new AgyQuotaService({

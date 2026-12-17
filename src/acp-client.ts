@@ -1307,7 +1307,7 @@ export class AcpProcess {
     })
   }
 
-  notify(method: string, params: unknown): void {
+  private notify(method: string, params: unknown): void {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
@@ -1448,13 +1448,8 @@ export class AcpProcess {
     return this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal)
   }
 
-  notifyCancel(sessionId: string): void {
+  cancel(sessionId: string): void {
     this.notify("session/cancel", { sessionId })
-  }
-
-  cancel(sessionId: string): Promise<boolean> {
-    const ok = this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })
-    return Promise.resolve(ok)
   }
 
   killImmediate(): void {
@@ -1503,10 +1498,27 @@ export class AcpProcess {
   }
 }
 
+let testModelDiscovererOverride:
+  | ((cwd: string) => Promise<readonly AcpDiscoveredModel[]>)
+  | undefined
+
+/**
+ * Test-only hook allowing integration tests to supply a deterministic model
+ * discoverer (e.g. for `/agy-reload`) without spawning live `agy`.
+ */
+export function setModelDiscovererForTests(
+  discoverer: ((cwd: string) => Promise<readonly AcpDiscoveredModel[]>) | undefined,
+): void {
+  testModelDiscovererOverride = discoverer
+}
+
 export async function discoverAcpModels(
   cwd: string,
   options?: { readonly binaryPath?: string },
 ): Promise<readonly AcpDiscoveredModel[]> {
+  if (testModelDiscovererOverride && !options?.binaryPath) {
+    return testModelDiscovererOverride(cwd)
+  }
   const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath })
   try {
     await proc.initialize()

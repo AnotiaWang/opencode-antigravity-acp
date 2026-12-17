@@ -31,11 +31,7 @@ import { ACP_PROVIDER_ID } from "./history-sanitizer.js"
 export interface BridgeUsageHost {
   readonly getCatalog: () => readonly AcpDiscoveredModel[]
   readonly pluginConfig: ResolvedPluginConfig
-  readonly readUsageDbDelta: (
-    acpSessionId: string,
-    baselineMaxIdx: number | undefined,
-  ) => AcpPromptResult["usage"] | undefined
-  readonly readUsageDbDeltaWithCursor?: (
+  readonly readUsageDbDeltaWithCursor: (
     acpSessionId: string,
     baselineMaxIdx: number | undefined,
   ) => AgyUsageDeltaWithCursor | undefined
@@ -96,7 +92,7 @@ export function mergePromptUsage(
  * Pure additive sum across two ACP usage payloads (used only to track
  * cumulative intermediate usage for DB-less fallback subtraction).
  */
-export function sumPromptUsage(
+function sumPromptUsage(
   prev?: AcpPromptResult["usage"],
   next?: AcpPromptResult["usage"],
 ): AcpPromptResult["usage"] {
@@ -125,7 +121,7 @@ export function sumPromptUsage(
  * occupancy when SQLite `gen_metadata` is unavailable, preserving the
  * noCache / cacheRead / cacheWrite ratio and exact output/reasoning totals.
  */
-export function capInputUsageToContextOccupancy(
+function capInputUsageToContextOccupancy(
   raw: NonNullable<AcpPromptResult["usage"]>,
   contextUsed: number,
 ): NonNullable<AcpPromptResult["usage"]> {
@@ -160,7 +156,7 @@ export function capInputUsageToContextOccupancy(
  * - and the final `finish=stop` message only carries the remaining tail step(s)
  *   rather than inflating OpenCode's context-window check with earlier steps.
  */
-export function subtractPromptUsage(
+function subtractPromptUsage(
   total: NonNullable<AcpPromptResult["usage"]>,
   emitted: NonNullable<AcpPromptResult["usage"]>,
 ): NonNullable<AcpPromptResult["usage"]> {
@@ -306,7 +302,7 @@ export function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage
   }
 }
 
-export function suppressInputOccupancy(usage: LanguageModelV3Usage): LanguageModelV3Usage {
+function suppressInputOccupancy(usage: LanguageModelV3Usage): LanguageModelV3Usage {
   return {
     inputTokens: {
       total: 0,
@@ -318,7 +314,7 @@ export function suppressInputOccupancy(usage: LanguageModelV3Usage): LanguageMod
   }
 }
 
-export function resolveContextWindowLimit(
+function resolveContextWindowLimit(
   host: Pick<BridgeUsageHost, "getCatalog" | "pluginConfig">,
   s: BridgeSession,
 ): number {
@@ -373,7 +369,7 @@ export function handleUsageUpdate(
   host.notifyChanged(s.sessionID)
 }
 
-export function updateSessionContextFromGenMetadata(
+function updateSessionContextFromGenMetadata(
   host: BridgeUsageHost,
   s: BridgeSession,
   usage: AcpPromptResult["usage"] | DecodedGenMetadataUsage | undefined,
@@ -467,7 +463,7 @@ export function consumeIntermediateStepUsage(
   let delta: AgyUsageDeltaWithCursor | undefined
   if (!stream?.relayed && acpSid && cursor !== undefined) {
     try {
-      delta = host.readUsageDbDeltaWithCursor?.(acpSid, cursor)
+      delta = host.readUsageDbDeltaWithCursor(acpSid, cursor)
     } catch {}
   }
   if (!delta || !hasPromptUsageMetrics(delta.usage)) {
@@ -515,7 +511,7 @@ export function resolveTurnUsage(
   if (acpSid && cursor !== undefined) {
     let dbDelta: AcpPromptResult["usage"] | undefined
     try {
-      dbDelta = host.readUsageDbDelta(acpSid, cursor)
+      dbDelta = host.readUsageDbDeltaWithCursor(acpSid, cursor)?.usage
     } catch {
       dbDelta = undefined
     }

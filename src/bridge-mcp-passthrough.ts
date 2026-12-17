@@ -64,7 +64,7 @@ export interface BridgeMcpPassthroughHost {
   readonly setPassthroughLoadPromise: (p: Promise<void> | null | undefined) => void
 }
 
-export function sanitizeMcpToolName(name: string, used: Set<string>): string {
+function sanitizeMcpToolName(name: string, used: Set<string>): string {
   let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
   if (!base) base = "tool"
   let candidate = base
@@ -94,7 +94,7 @@ export function enrichMcpToolDescription(
   return base
 }
 
-export function isExcludedByMcpPrefix(
+function isExcludedByMcpPrefix(
   toolName: string,
   excludedPrefixes?: ReadonlySet<string>,
 ): boolean {
@@ -106,7 +106,7 @@ export function isExcludedByMcpPrefix(
   return false
 }
 
-export function buildDescriptors(
+function buildDescriptors(
   tools: Record<string, { readonly description: string; readonly input: any }>,
   excludedMcpPrefixes?: ReadonlySet<string>,
   excludeCodeModeOnly = false,
@@ -136,7 +136,7 @@ export function buildDescriptors(
   return { mcpDescriptors, mcpSafeToOriginal }
 }
 
-export function descriptorSignature(descriptors: readonly McpToolDescriptor[]): string {
+function descriptorSignature(descriptors: readonly McpToolDescriptor[]): string {
   return descriptors
     .map((d) => {
       let schema: string
@@ -160,7 +160,7 @@ export function descriptorSignature(descriptors: readonly McpToolDescriptor[]): 
  * Code Mode fingerprints the live snapshot so a warmed empty-list session or a
  * mid-session tool change is detectable.
  */
-export function acpToolsSignatureFor(s: BridgeSession): string {
+function acpToolsSignatureFor(s: BridgeSession): string {
   const snap = s.contextSnapshot
   if (!s.codeModeEnabled) {
     if (!snap || snap.mcpDescriptors.length === 0) return "pure"
@@ -179,7 +179,7 @@ export function shouldMountOcRelay(s: BridgeSession): boolean {
   return (s.contextSnapshot?.mcpDescriptors.length ?? 0) > 0
 }
 
-export function isOcRelayToolName(s: BridgeSession, toolName: string): boolean {
+function isOcRelayToolName(s: BridgeSession, toolName: string): boolean {
   const prefix = "mcp_oc_"
   return toolName.startsWith(prefix) &&
     shouldMountOcRelay(s) &&
@@ -224,7 +224,7 @@ export function hasActiveHttpPassthrough(resolved: ResolvedPassthroughMcps): boo
   return resolved.activeAcpServers.some((srv) => "type" in srv && srv.type === "http")
 }
 
-export function safeDiscoverAgyMcps(
+function safeDiscoverAgyMcps(
   discoverAgyMcpsOverride: ((cwd: string) => readonly AgyMcpServerDescriptor[]) | undefined,
   cwd: string,
 ): DiscoveredAgyMcpServers {
@@ -246,7 +246,7 @@ export function safeDiscoverAgyMcps(
   }
 }
 
-export function buildExcludedMcpPrefixes(
+function buildExcludedMcpPrefixes(
   host: Pick<BridgeMcpPassthroughHost, "getAvailableMcpConfigs" | "mcpRelay">,
   codeModeEnabled: boolean,
   resolved: ResolvedPassthroughMcps,
@@ -320,9 +320,7 @@ export function resolveEffectivePassthroughMcps(
     a.localeCompare(b),
   )) {
     const disabled = config.disabled === true
-    const duplicateOf =
-      findDuplicateAgyMcp(name, config, agyServers) ??
-      findDuplicateAgyMcp(name, config, agyDisabledServers)
+    const duplicateOf = findDuplicateAgyMcp(name, config, agyServers, agyDisabledServers)
     // Only exclude servers actively running in `agy` from Code Mode / `oc`
     // relay; servers explicitly disabled in `agy` are skipped from direct
     // passthrough in `dedup` mode (preventing backflow/budget blowup) while

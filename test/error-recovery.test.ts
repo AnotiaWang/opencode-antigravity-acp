@@ -36,7 +36,6 @@ function createFakeProcFactory(options: {
 } = {}) {
   return createDeferredProcFactory({
     autoSettleOnCancel: options.autoSettleOnCancel,
-    autoSettleOnNotifyCancel: options.autoSettleOnCancel,
     onPrompt: options.onPrompt,
   })
 }

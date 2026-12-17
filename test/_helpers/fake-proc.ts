@@ -51,9 +51,7 @@ export interface FakeProcExtras {
   }>
   readonly promptCalls: FakeProcPromptCall[]
   readonly cancelCalls: string[]
-  readonly notifyCancelCalls: string[]
   readonly closeSessionCalls: string[]
-  readonly notifyCalls: Array<{ readonly method: string; readonly params: unknown }>
   readonly requestCalls: Array<{
     readonly method: string
     readonly params: unknown
@@ -89,7 +87,6 @@ export interface FakeProcOverrides {
     timeoutMs?: number,
     signal?: AbortSignal,
   ) => Promise<T>
-  readonly notify?: (method: string, params: unknown) => void
   readonly initialize?: () => Promise<any>
   readonly authenticate?: () => Promise<any | undefined>
   readonly newSession?: (params: AcpSessionLaunchParams) => Promise<any>
@@ -103,8 +100,7 @@ export interface FakeProcOverrides {
     blocks: readonly AcpContentBlock[],
     options?: AcpPromptOptions,
   ) => Promise<AcpPromptResult>
-  readonly notifyCancel?: (sessionId: string) => void
-  readonly cancel?: (sessionId: string) => Promise<boolean>
+  readonly cancel?: (sessionId: string) => void
   readonly killImmediate?: () => void
   readonly closeSession?: (sessionId: string) => Promise<any>
   readonly dispose?: () => Promise<void>
@@ -122,8 +118,7 @@ export interface FakeProcOverrides {
     blocks: readonly AcpContentBlock[],
     options?: AcpPromptOptions,
   ) => Promise<AcpPromptResult> | AcpPromptResult
-  readonly onCancel?: (sessionId: string) => Promise<boolean | void> | boolean | void
-  readonly onNotifyCancel?: (sessionId: string) => void
+  readonly onCancel?: (sessionId: string) => void
   readonly onCloseSession?: (sessionId: string) => Promise<any> | any
   readonly onDispose?: () => Promise<void> | void
 }
@@ -141,9 +136,7 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
   const setConfigOptionCalls: FakeProcExtras["setConfigOptionCalls"] = []
   const promptCalls: FakeProcPromptCall[] = []
   const cancelCalls: string[] = []
-  const notifyCancelCalls: string[] = []
   const closeSessionCalls: string[] = []
-  const notifyCalls: FakeProcExtras["notifyCalls"] = []
   const requestCalls: FakeProcExtras["requestCalls"] = []
 
   let seq = 0
@@ -181,9 +174,7 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
     setConfigOptionCalls,
     promptCalls,
     cancelCalls,
-    notifyCancelCalls,
     closeSessionCalls,
-    notifyCalls,
     requestCalls,
 
     supportsSystemPromptAppend(): boolean {
@@ -237,14 +228,6 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
       if (overrides.request) return overrides.request<T>(method, params, timeoutMs, signal)
       requestCalls.push({ method, params, timeoutMs, signal })
       return {} as T
-    },
-
-    notify(method: string, params: unknown): void {
-      if (overrides.notify) {
-        overrides.notify(method, params)
-        return
-      }
-      notifyCalls.push({ method, params })
     },
 
     async initialize(): Promise<any> {
@@ -343,23 +326,13 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
       return { stopReason: "end_turn" }
     },
 
-    notifyCancel(sessionId: string): void {
-      if (overrides.notifyCancel) {
-        overrides.notifyCancel(sessionId)
+    cancel(sessionId: string): void {
+      if (overrides.cancel) {
+        overrides.cancel(sessionId)
         return
       }
-      notifyCancelCalls.push(sessionId)
-      overrides.onNotifyCancel?.(sessionId)
-    },
-
-    async cancel(sessionId: string): Promise<boolean> {
-      if (overrides.cancel) return overrides.cancel(sessionId)
       cancelCalls.push(sessionId)
-      if (overrides.onCancel) {
-        const res = await overrides.onCancel(sessionId)
-        if (typeof res === "boolean") return res
-      }
-      return true
+      overrides.onCancel?.(sessionId)
     },
 
     killImmediate(): void {
@@ -399,7 +372,6 @@ export interface DeferredProcHandle {
   readonly opts: AcpProcessOptions
   readonly promptCalls: DeferredProcPromptCall[]
   readonly cancelCalls: string[]
-  readonly notifyCancelCalls: string[]
   readonly closeSessionCalls: string[]
   readonly newSessionCalls: AcpSessionLaunchParams[]
   readonly newSessionIds: string[]
@@ -411,8 +383,6 @@ export interface DeferredProcHandle {
 export interface DeferredProcFactoryOptions {
   readonly sessionIdPrefix?: string
   readonly autoSettleOnCancel?: boolean
-  readonly autoSettleOnNotifyCancel?: boolean
-  readonly notifyCancelCountsAsCancel?: boolean
   readonly initializeCapabilities?: AcpAgentCapabilities
   readonly onAuthenticate?: () => Promise<void> | void
   readonly onCancel?: (handle: DeferredProcHandle, sid: string) => void
@@ -437,7 +407,6 @@ export function createDeferredProcFactory(options: DeferredProcFactoryOptions = 
   const createProc = (opts: AcpProcessOptions): AcpProcess => {
     const promptCalls: DeferredProcPromptCall[] = []
     const cancelCalls: string[] = []
-    const notifyCancelCalls: string[] = []
     const closeSessionCalls: string[] = []
     const newSessionCalls: AcpSessionLaunchParams[] = []
     const newSessionIds: string[] = []
@@ -470,20 +439,12 @@ export function createDeferredProcFactory(options: DeferredProcFactoryOptions = 
         options.onPrompt?.(handle, callIndex, sid, blocks, settle)
         return settle.promise
       },
-      notifyCancel: (sid) => {
-        notifyCancelCalls.push(sid)
-        if (options.notifyCancelCountsAsCancel) cancelCalls.push(sid)
-        if (options.autoSettleOnNotifyCancel) {
-          promptCalls.at(-1)?.settle.resolve({ stopReason: "cancelled" })
-        }
-      },
-      cancel: async (sid) => {
+      cancel: (sid) => {
         cancelCalls.push(sid)
         options.onCancel?.(handle, sid)
         if (options.autoSettleOnCancel) {
           promptCalls.at(-1)?.settle.resolve({ stopReason: "cancelled" })
         }
-        return true
       },
       closeSession: async (sid) => {
         closeSessionCalls.push(sid)
@@ -500,7 +461,6 @@ export function createDeferredProcFactory(options: DeferredProcFactoryOptions = 
       opts,
       promptCalls,
       cancelCalls,
-      notifyCancelCalls,
       closeSessionCalls,
       newSessionCalls,
       newSessionIds,

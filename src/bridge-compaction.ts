@@ -1,8 +1,5 @@
 import {
   isAcpSessionNotFound,
-  isAgyVersionAtLeast,
-  MIN_AGY_NATIVE_COMPACT_VERSION,
-  MIN_AGY_NATIVE_USAGE_VERSION,
   resolveAcpModelTarget,
   type AcpDiscoveredModel,
   type AcpProcess,
@@ -66,12 +63,6 @@ export interface BridgeCompactionHost {
   ) => Promise<void>
 }
 
-type ProcCommandVersionProbe = AcpProcess & {
-  readonly supportsNativeCompactVersion?: () => boolean
-  readonly supportsNativeUsageVersion?: () => boolean
-  readonly agentVersion?: string
-}
-
 export function clearNativeCompactState(s: BridgeSession): void {
   s.nativeCompactSupported = undefined
   s.nativeUsageSupported = undefined
@@ -115,7 +106,7 @@ export function recordProcAvailableCompact(
   bySession.set(acpSessionId, names)
 }
 
-export function canRunNativeCompact(
+function canRunNativeCompact(
   procAvailableCommandsBySession: WeakMap<AcpProcess, Map<string, ReadonlySet<string>>>,
   s: BridgeSession,
   proc: AcpProcess | undefined,
@@ -127,14 +118,10 @@ export function canRunNativeCompact(
     if (observed) return observed.has("compact")
   }
   if (!proc) return false
-  const probe = proc as ProcCommandVersionProbe
-  if (typeof probe.supportsNativeCompactVersion === "function") {
-    return Boolean(probe.supportsNativeCompactVersion())
-  }
-  return typeof probe.agentVersion === "string" && isAgyVersionAtLeast(probe.agentVersion, MIN_AGY_NATIVE_COMPACT_VERSION)
+  return proc.supportsNativeCompactVersion()
 }
 
-export function canRunNativeUsage(
+function canRunNativeUsage(
   procAvailableCommandsBySession: WeakMap<AcpProcess, Map<string, ReadonlySet<string>>>,
   s: BridgeSession,
   proc: AcpProcess | undefined,
@@ -146,11 +133,7 @@ export function canRunNativeUsage(
     if (observed) return observed.has("usage")
   }
   if (!proc) return false
-  const probe = proc as ProcCommandVersionProbe
-  if (typeof probe.supportsNativeUsageVersion === "function") {
-    return Boolean(probe.supportsNativeUsageVersion())
-  }
-  return typeof probe.agentVersion === "string" && isAgyVersionAtLeast(probe.agentVersion, MIN_AGY_NATIVE_USAGE_VERSION)
+  return proc.supportsNativeUsageVersion()
 }
 
 /**
@@ -201,7 +184,7 @@ export async function queryNativeUsage(
   } catch (err) {
     if ((err as { readonly acpTimeout?: unknown })?.acpTimeout && !proc.isClosed) {
       try {
-        proc.notifyCancel(acpSessionId)
+        proc.cancel(acpSessionId)
       } catch {}
     }
     if (isAcpSessionNotFound(err)) {
@@ -216,7 +199,7 @@ export async function queryNativeUsage(
   }
 }
 
-export function isNativeCompactInFailureBackoff(
+function isNativeCompactInFailureBackoff(
   nativeCompactRetryCooldownMs: number,
   s: BridgeSession,
 ): boolean {
@@ -376,7 +359,7 @@ export async function runNativeCompact(
     } catch (err) {
       if ((err as { readonly acpTimeout?: unknown })?.acpTimeout && !proc.isClosed) {
         try {
-          proc.notifyCancel(acpSessionId)
+          proc.cancel(acpSessionId)
         } catch {}
       }
       if (isAcpSessionNotFound(err)) {

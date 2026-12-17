@@ -10,7 +10,6 @@ import { createTempDirRegistry } from "./_helpers/temp.js"
 import {
   decodeAgyGenMetadataUsage,
   readAgyUsageBaselineMaxIdx,
-  readAgyUsageDelta,
   readAgyUsageDeltaWithCursor,
 } from "../src/agy-usage-db.js"
 import {
@@ -158,7 +157,7 @@ describe("agy-usage-db SQLite + protobuf reader", () => {
 
     // Before DB exists: baseline is -1 (brand-new session)
     expect(readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir })).toBe(-1)
-    expect(readAgyUsageDelta(sid, -1, { conversationsDir: dir })).toBeUndefined()
+    expect(readAgyUsageDeltaWithCursor(sid, -1, { conversationsDir: dir })).toBeUndefined()
 
     const writer = new Database(dbPath)
     writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
@@ -189,7 +188,7 @@ describe("agy-usage-db SQLite + protobuf reader", () => {
 
     // Turn 1 delta from baseline -1: latest-step input/cacheRead (idx=1: 4k + 20k),
     // cumulative output/thought across idx=0..1 (450 / 250).
-    expect(readAgyUsageDelta(sid, -1, { conversationsDir: dir })).toEqual({
+    expect(readAgyUsageDeltaWithCursor(sid, -1, { conversationsDir: dir })?.usage).toEqual({
       inputTokens: 4_000,
       outputTokens: 450,
       cachedReadTokens: 20_000,
@@ -215,7 +214,7 @@ describe("agy-usage-db SQLite + protobuf reader", () => {
     )
 
     // Turn 2 delta only counts idx=2 (never double-counts idx=0..1)
-    expect(readAgyUsageDelta(sid, baseline2, { conversationsDir: dir })).toEqual({
+    expect(readAgyUsageDeltaWithCursor(sid, baseline2, { conversationsDir: dir })?.usage).toEqual({
       inputTokens: 1_500,
       outputTokens: 90,
       cachedReadTokens: 24_000,
@@ -235,7 +234,7 @@ describe("agy-usage-db SQLite + protobuf reader", () => {
 
     // Closed WAL without -shm still reads via immutable=1 fallback
     expect(readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir })).toBe(2)
-    expect(readAgyUsageDelta(sid, 1, { conversationsDir: dir })).toEqual({
+    expect(readAgyUsageDeltaWithCursor(sid, 1, { conversationsDir: dir })?.usage).toEqual({
       inputTokens: 1_500,
       outputTokens: 90,
       cachedReadTokens: 24_000,
@@ -251,10 +250,10 @@ describe("agy-usage-db SQLite + protobuf reader", () => {
     writeFileSync(join(dir, `${badSid}.db`), "not a valid sqlite file")
 
     expect(readAgyUsageBaselineMaxIdx(badSid, { conversationsDir: dir })).toBeUndefined()
-    expect(readAgyUsageDelta(badSid, -1, { conversationsDir: dir })).toBeUndefined()
-    expect(readAgyUsageDelta(badSid, undefined, { conversationsDir: dir })).toBeUndefined()
+    expect(readAgyUsageDeltaWithCursor(badSid, -1, { conversationsDir: dir })).toBeUndefined()
+    expect(readAgyUsageDeltaWithCursor(badSid, undefined, { conversationsDir: dir })).toBeUndefined()
     expect(readAgyUsageBaselineMaxIdx("../escape", { conversationsDir: dir })).toBeUndefined()
-    expect(readAgyUsageDelta("../escape", -1, { conversationsDir: dir })).toBeUndefined()
+    expect(readAgyUsageDeltaWithCursor("../escape", -1, { conversationsDir: dir })).toBeUndefined()
   })
 })
 
@@ -283,18 +282,17 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-usage-steer", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
-      readUsageDbDelta: (sid, baseline) => {
+      readUsageDbDeltaWithCursor: (sid, baseline) => {
         deltaCalls++
-        return readAgyUsageDelta(sid, baseline, { conversationsDir: dir })
+        return readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir })
       },
       createProc: (opts) => {
         onUpdateRef = opts.onUpdate
         return createFakeProc({
           opts,
           sessionId: acpSid,
-          cancel: async () => {
+          cancel: () => {
             resolvePrompt({ stopReason: "cancelled" })
-            return true
           },
           prompt: () =>
             new Promise((resolve) => {
@@ -364,7 +362,8 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-usage-dispose", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
-      readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
+      readUsageDbDeltaWithCursor: (sid, baseline) =>
+        readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
       createProc: () =>
         createFakeProc({
           sessionId: acpSid,
@@ -410,7 +409,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
     const bridgeFail = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-usage-fail", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: () => 0,
-      readUsageDbDelta: () => {
+      readUsageDbDeltaWithCursor: () => {
         throw new Error("sqlite locked")
       },
       createProc: () =>
@@ -440,7 +439,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-usage-normal", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: () => 5,
-      readUsageDbDelta: () => {
+      readUsageDbDeltaWithCursor: () => {
         deltaCalls++
         return undefined
       },
@@ -486,7 +485,7 @@ describe("SessionBridgeManager interrupted-turn SQLite fallback & normal turn fa
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-usage-404", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: () => -1,
-      readUsageDbDelta: () => undefined,
+      readUsageDbDeltaWithCursor: () => undefined,
       createProc: (opts) => {
         onUpdateRef = opts.onUpdate
         return createFakeProc({
@@ -765,7 +764,7 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-checkpoint-strip", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: () => -1,
-      readUsageDbDelta: () => undefined,
+      readUsageDbDeltaWithCursor: () => undefined,
       createProc: () =>
         createFakeProc({
           sessionId: "acp-cp-1",
@@ -823,7 +822,6 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-relay-split", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
-      readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
       readUsageDbDeltaWithCursor: (sid, baseline) =>
         readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
       createProc: () =>
@@ -1041,7 +1039,6 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-relay-steer-cursor", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
-      readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
       readUsageDbDeltaWithCursor: (sid, baseline) =>
         readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
       createProc: () =>
@@ -1056,9 +1053,8 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
             relayToken = String(authHeader?.value ?? "").replace(/^Bearer\s+/i, "")
             return { sessionId: acpSid }
           },
-          cancel: async () => {
+          cancel: () => {
             resolvePrompt({ stopReason: "cancelled" })
-            return true
           },
           prompt: () =>
             new Promise((resolve) => {
@@ -1171,7 +1167,8 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
     const bridge = new SessionBridgeManager(createFakeCtx(), "/tmp/acp-steer-async-usage", undefined, {
       readPreamble: () => undefined,
       readUsageDbBaseline: (sid) => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
-      readUsageDbDelta: (sid, baseline) => readAgyUsageDelta(sid, baseline, { conversationsDir: dir }),
+      readUsageDbDeltaWithCursor: (sid, baseline) =>
+        readAgyUsageDeltaWithCursor(sid, baseline, { conversationsDir: dir }),
       createProc: (opts) =>
         createFakeProc({
           opts,
@@ -1191,7 +1188,6 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
               )
               settlePrompt({ stopReason: "cancelled" })
             }, 25)
-            return Promise.resolve(true)
           },
           prompt: () =>
             new Promise((resolve) => {

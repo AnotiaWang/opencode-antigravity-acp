@@ -574,22 +574,6 @@ export function readAgyToolStep(
   })
 }
 
-/**
- * Reads token usage from `gen_metadata` rows written after `baselineMaxIdx`
- * (`WHERE idx > baselineMaxIdx`) using latest-step input/cacheRead and
- * cumulative output/thought semantics.
- *
- * Returns `undefined` on any read/decode failure or when no new steps with
- * usage data were recorded (caller records 0 usage).
- */
-export function readAgyUsageDelta(
-  acpSessionId: string,
-  baselineMaxIdx: number | undefined,
-  options?: AgyDbPathOptions,
-): AcpPromptResult["usage"] | undefined {
-  return readAgyUsageDeltaWithCursor(acpSessionId, baselineMaxIdx, options)?.usage
-}
-
 const AGY_CHECKPOINT_STEP_TYPE = 23
 const SUMMARY_TAG_RE = /<summary>([\s\S]*?)<\/summary>/i
 
