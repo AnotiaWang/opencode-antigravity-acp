@@ -28,6 +28,7 @@ const SAMPLE_PNG_B64 = Buffer.from(SAMPLE_PNG_BYTES).toString("base64")
 
 function makeFakeProc(opts?: {
   readonly cwd?: string
+  readonly agentVersion?: string
   readonly dangerouslySkipPermissions?: boolean
   readonly resumeSucceeds?: boolean
   readonly onPrompt?: (
@@ -51,6 +52,7 @@ function makeFakeProc(opts?: {
   }
 
   const proc: any = createFakeProc({
+    agentVersion: opts?.agentVersion,
     supportsAppend: true,
     failResume: opts?.resumeSucceeds ? false : "resume unsupported in mock",
     onNewSession: (params) => {
@@ -656,6 +658,107 @@ describe("Item 1 & 2: session.revert.committed and session.moved lifecycle align
     expect(storage.has("antigravity-acp:session:ses-cold-move")).toBe(false)
 
     await bridge.disposeAll()
+  })
+
+  test("handleSessionMoved on agy >= 1.6.1 preserves acpSessionId and resumes directly in the new worktree cwd", async () => {
+    const sessionInfos = new Map<string, { location: { directory: string } }>([
+      ["ses-move-161", { location: { directory: "/tmp/repo-main" } }],
+    ])
+    const { ctx, storage } = makeMockCtx({ directory: "/tmp/repo-main", sessionInfos })
+    const procs: any[] = []
+    let resumeSucceeds = true
+    const bridge = new SessionBridgeManager(
+      ctx,
+      "/tmp/repo-main",
+      resolvePluginConfig(undefined, {}),
+      {
+        discoverAgyMcps: () => [],
+        createProc: (procOpts) => {
+          const p = makeFakeProc({
+            cwd: procOpts.cwd,
+            agentVersion: "1.6.1",
+            resumeSucceeds,
+            onUpdate: procOpts.onUpdate,
+          })
+          procs.push(p)
+          return p
+        },
+      },
+    )
+
+    const sid = "ses-move-161"
+    try {
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const r1 = await lm.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Init in main" }] }],
+        headers: { "x-opencode-session-id": sid },
+      } as any)
+      await readAllParts(r1.stream)
+      expect(procs.length).toBe(1)
+      expect(storage.get(`antigravity-acp:session:${sid}`)).toBe("acp-sess-1")
+
+      // Move to worktree: disposes old proc, keeps persisted acpSessionId
+      sessionInfos.set(sid, { location: { directory: "/tmp/repo-wt-1" } })
+      await bridge.handleSessionMoved(sid, "/tmp/repo-wt-1")
+      expect(procs[0].state.disposed).toBe(true)
+      expect(storage.get(`antigravity-acp:session:${sid}`)).toBe("acp-sess-1")
+
+      // Next turn spawns proc in new cwd and uses session/resume (thin prompt, no text handoff)
+      const r2 = await lm.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Init in main" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Done in main" }],
+            providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          },
+          { role: "user", content: [{ type: "text", text: "Continue in worktree" }] },
+        ],
+        headers: { "x-opencode-session-id": sid },
+      } as any)
+      await readAllParts(r2.stream)
+
+      expect(procs.length).toBe(2)
+      expect(procs[1].state.cwd).toBe("/tmp/repo-wt-1")
+      expect(procs[1].state.resumeSessionCalls.length).toBe(1)
+      expect(procs[1].state.resumeSessionCalls[0].sessionId).toBe("acp-sess-1")
+      expect(procs[1].state.resumeSessionCalls[0].cwd).toBe("/tmp/repo-wt-1")
+      expect(procs[1].state.newSessionCalls.length).toBe(0)
+      expect(procs[1].state.promptCalls[0].blocks.map((b: any) => b.text)).toEqual([
+        "Continue in worktree",
+      ])
+
+      // Cold session moved after agy 1.6.1 has been observed also keeps its stored acpSessionId
+      storage.set("antigravity-acp:session:ses-cold-161", "acp-cold-keep")
+      await bridge.handleSessionMoved("ses-cold-161", "/tmp/repo-wt-cold")
+      expect(storage.get("antigravity-acp:session:ses-cold-161")).toBe("acp-cold-keep")
+
+      // If resume fails after a move, ensureAcpSession falls back cleanly to session/new + handoff
+      resumeSucceeds = false
+      sessionInfos.set(sid, { location: { directory: "/tmp/repo-wt-2" } })
+      await bridge.handleSessionMoved(sid, "/tmp/repo-wt-2")
+      const r3 = await lm.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Init in main" }] },
+          {
+            role: "assistant",
+            content: [{ type: "text", text: "Done in main" }],
+            providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          },
+          { role: "user", content: [{ type: "text", text: "Fallback in wt-2" }] },
+        ],
+        headers: { "x-opencode-session-id": sid },
+      } as any)
+      await readAllParts(r3.stream)
+
+      expect(procs.length).toBe(3)
+      expect(procs[2].state.cwd).toBe("/tmp/repo-wt-2")
+      expect(procs[2].state.newSessionCalls[0].cwd).toBe("/tmp/repo-wt-2")
+      expect(procs[2].state.promptCalls[0].blocks[0].text).toContain(TEXT_ONLY_HANDOFF_HEADER)
+      expect(procs[2].state.promptCalls[0].blocks[1].text).toBe("Fallback in wt-2")
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 })
 

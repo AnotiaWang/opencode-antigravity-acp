@@ -257,6 +257,18 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
     ],
   },
   {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    family: "gemini-helium",
+    defaultAcpModelId: "gemini-helium-high",
+    variants: [
+      { id: "low", acpModelId: "gemini-helium-low", thoughtLevel: "low" },
+      { id: "medium", acpModelId: "gemini-helium-medium", thoughtLevel: "medium" },
+      { id: "high", acpModelId: "gemini-helium-high", thoughtLevel: "high" },
+      { id: "xhigh", acpModelId: "gemini-helium-xhigh", thoughtLevel: "xhigh" },
+    ],
+  },
+  {
     id: "gemini-4-hydrogen",
     name: "Gemini 4 Hydrogen",
     family: "gemini-4-hydrogen",
@@ -277,16 +289,9 @@ export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
   },
   {
     id: "gemini-pro-orchestrator",
-    name: "Orchestrator",
+    name: "Orchestrator (Carbon)",
     family: "gemini-pro-orchestrator",
     defaultAcpModelId: "gemini-pro-orchestrator",
-    variants: [],
-  },
-  {
-    id: "gemini-pro-orchestrator-argon",
-    name: "Orchestrator (Argon)",
-    family: "gemini-pro-orchestrator-argon",
-    defaultAcpModelId: "gemini-pro-orchestrator-argon",
     variants: [],
   },
   {
@@ -790,6 +795,7 @@ export const MIN_AGY_MULTIMODAL_MEDIA_VERSION = "1.5.27"
 export const MIN_AGY_FORK_POINT_VERSION = "1.5.28"
 export const MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION = "1.5.31"
 export const MIN_AGY_NATIVE_USAGE_VERSION = "1.5.31"
+export const MIN_AGY_RESUME_CWD_VERSION = "1.6.1"
 
 /**
  * Returns true when `agentCapabilities` advertises `mcpCapabilities.http: true`
@@ -1030,6 +1036,10 @@ export class AcpProcess {
 
   supportsNativeUsageVersion(): boolean {
     return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_NATIVE_USAGE_VERSION)
+  }
+
+  supportsResumeCwdChange(): boolean {
+    return isAgyVersionAtLeast(this._agentVersion, MIN_AGY_RESUME_CWD_VERSION)
   }
 
   supportsAudioPrompt(): boolean {

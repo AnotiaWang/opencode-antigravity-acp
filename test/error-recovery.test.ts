@@ -1136,6 +1136,46 @@ describe("streaming agent_message_chunk error false-positive protection", () => 
     await bridge.disposeAll()
   })
 
+  test("third-party quota reached errors (agy >= 1.5.32) trip only the claude-gpt pool, block outer retry, and ignore prose", async () => {
+    expect(API_ERROR_ABORT_PATTERN.test("Third-party quota reached. Try again later.")).toBe(true)
+    expect(API_ERROR_ABORT_PATTERN.test("third party quota reached")).toBe(true)
+    expect(isNonRetryableAcpError(new Error("Third-party quota reached"))).toBe(true)
+    expect(
+      extractUpstreamApiErrorChunk("\n⚠ Third-party quota reached. Switch to a Gemini model.\n"),
+    ).toBe("⚠ Third-party quota reached. Switch to a Gemini model.")
+    expect(
+      extractUpstreamApiErrorChunk('1.5.32 treats "third-party quota reached" as hard quota exhaustion.'),
+    ).toBeUndefined()
+
+    const { ctx } = makeMockCtx()
+    const { handles, createProc } = createFakeProcFactory({ autoSettleOnCancel: true })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-recovery-test", undefined, {
+      createProc,
+      readPreamble: () => undefined,
+    })
+
+    const lm = bridge.createLanguageModel("claude-opus-5-5")
+    const res = await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Run task" }] }],
+      headers: { "x-opencode-session-id": "ses-3p-quota" },
+    } as any)
+
+    const readerPromise = readAllParts(res.stream)
+    await waitUntil(() => handles[0]?.promptCalls.length === 1)
+    handles[0].promptCalls[0].settle.reject(new Error("Third-party quota reached"))
+
+    const parts = await readerPromise
+    expect(parts.find((p) => p.type === "finish")?.finishReason?.raw).toBe("quota_cooldown")
+    expect(collectText(parts)).toContain("Third-party quota reached")
+    // Only claude-gpt pool is tripped; Gemini models (including Gemini Helium) remain available.
+    expect(bridge.isCircuitOpenForModel("claude-opus-5-5")).toBe(true)
+    expect(bridge.isCircuitOpenForModel("claude-sonnet-5-5")).toBe(true)
+    expect(bridge.isCircuitOpenForModel("gemini-helium")).toBe(false)
+    expect(bridge.isCircuitOpenForModel("gemini-4-neon")).toBe(false)
+    expect(handles[0].proc.isClosed).toBe(false)
+    await bridge.disposeAll()
+  })
+
   test("P1-5: disposing teardown skips redundant proc.cancel before dispose/killImmediate, while live-proc cancel paths keep proc.cancel", async () => {
     const { ctx } = makeMockCtx()
     const { handles, createProc } = createFakeProcFactory()

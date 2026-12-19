@@ -18,6 +18,7 @@ import {
   AgyNotFoundError,
   FALLBACK_MODELS,
   MIN_AGY_FORK_POINT_VERSION,
+  MIN_AGY_RESUME_CWD_VERSION,
   buildModelCatalog,
   discoverAcpModels,
   extractAcpAutoReview,
@@ -327,6 +328,7 @@ export class SessionBridgeManager {
   private passthroughMcpNames = new Set<string>()
   private passthroughLoadPromise?: Promise<void> | null
   private planTier: string | null = null
+  private lastKnownAgentVersion?: string
   private readonly usageHost: BridgeUsageHost
   private readonly finalizeTurnHost: FinalizeTurnStopHost
   private readonly contextSyncHost: BridgeContextSyncHost
@@ -1086,12 +1088,36 @@ export class SessionBridgeManager {
     })
   }
 
+  private recordProcAgentVersion(proc: AcpProcess): void {
+    const version = proc.agentVersion?.trim()
+    if (version) {
+      this.lastKnownAgentVersion = version
+    }
+  }
+
+  private supportsResumeCwdChange(proc?: AcpProcess): boolean {
+    if (proc) {
+      if (typeof proc.supportsResumeCwdChange === "function") {
+        return proc.supportsResumeCwdChange()
+      }
+      return isAgyVersionAtLeast(proc.agentVersion, MIN_AGY_RESUME_CWD_VERSION)
+    }
+    return isAgyVersionAtLeast(this.lastKnownAgentVersion, MIN_AGY_RESUME_CWD_VERSION)
+  }
+
   /**
    * Handles OpenCode `session.moved` (e.g. moving a session into a git worktree):
    * `agy acp` binds process cwd, `--add-dir` (`extraDirs`), and cwd-scoped MCP
-   * discovery at spawn time, so a directory change updates `s.cwd`, tears down
-   * the old process + persisted `acpSessionId`, and marks `pendingFreshHandoff`
-   * so the next turn spawns in the new directory with conversation handoff.
+   * discovery at spawn time, so a directory change always updates `s.cwd` and
+   * tears down the old process.
+   *
+   * - On `agy >= 1.6.1`, `session/resume` updates shell/workspace execution to
+   *   the new `cwd`, so we preserve the persisted `acpSessionId` and native
+   *   context-sync state to resume directly in the new directory (falling back
+   *   to text handoff automatically if `session/resume` fails).
+   * - On older `agy` (or unknown version), we also drop the stored
+   *   `acpSessionId` and mark `pendingFreshHandoff` so the next turn starts a
+   *   fresh session in the new directory with plain-text handoff.
    */
   async handleSessionMoved(sessionID: string, nextDirectory?: string): Promise<void> {
     if (!sessionID || this.disposed) return
@@ -1109,20 +1135,40 @@ export class SessionBridgeManager {
 
     const s = this.sessions.get(sessionID)
     if (!s) {
-      // Session not active in memory: cold sessions don't store their previous
-      // cwd, so drop any stored ACP session id to guarantee the next turn
-      // spawns cleanly in the new directory (history recovers via text handoff).
-      await this.runStorageRemove(sessionID)
+      // Cold sessions can keep their stored ACP session id on `agy >= 1.6.1`
+      // so the next turn resumes directly in the new directory. Older/unknown
+      // builds drop the stored id to guarantee a fresh session in the new cwd.
+      if (!this.supportsResumeCwdChange()) {
+        await this.runStorageRemove(sessionID)
+      }
       return
     }
     if (s.cwd === dir) return
 
+    const canPreserveNative =
+      this.supportsResumeCwdChange(s.proc) &&
+      !s.deferHandoffStorage &&
+      !s.pendingFreshHandoff &&
+      !(s.forkPending && !s.forkResolved) &&
+      !s.pendingRevertFork
+
     s.cwd = dir
-    await this.resetSession(sessionID)
+    if (canPreserveNative) {
+      await this.teardownSession(sessionID, {
+        disposeProc: true,
+        preserveAcpSession: true,
+        interruptReason: "Session directory moved",
+        postReset: { pendingFreshHandoff: true },
+      })
+    } else {
+      await this.resetSession(sessionID)
+    }
     const cur = this.sessions.get(sessionID)
     if (cur) {
       cur.cwd = dir
-      cur.pendingFreshHandoff = true
+      if (!canPreserveNative) {
+        cur.pendingFreshHandoff = true
+      }
       ensureFreshDescriptors(this.mcpPassthroughHost, cur)
       this.notifyChanged(sessionID)
     }
@@ -1470,6 +1516,7 @@ export class SessionBridgeManager {
         this.activeProcs.add(proc)
         try {
           await proc.initialize()
+          this.recordProcAgentVersion(proc)
           if (this.disposed) throw new PluginDisposedError()
           if (!processPerSession && procNeedsProcessPerSessionFallback(proc)) {
             this.legacyHttpMcpFallback = true
@@ -1513,6 +1560,7 @@ export class SessionBridgeManager {
 
   private async initAndAuthProc(proc: AcpProcess): Promise<void> {
     await proc.initialize()
+    this.recordProcAgentVersion(proc)
     if (this.disposed) throw new PluginDisposedError()
     await this.authenticateProc(proc)
     if (this.disposed) throw new PluginDisposedError()
@@ -1712,6 +1760,7 @@ export class SessionBridgeManager {
     sessionID: string,
     opts: {
       readonly disposeProc: boolean
+      readonly preserveAcpSession?: boolean
       readonly interruptReason: string
       readonly postReset?: {
         readonly pendingFreshHandoff?: boolean
@@ -1740,8 +1789,10 @@ export class SessionBridgeManager {
           } catch {}
         }
         s.startGeneration++
-        s.completedAcpTurn = undefined
-        if (opts.disposeProc && s.forkPending) s.forkResolved = true
+        if (!opts.preserveAcpSession) {
+          s.completedAcpTurn = undefined
+          if (opts.disposeProc && s.forkPending) s.forkResolved = true
+        }
         const inFlight = s.startLock
         if (inFlight) {
           try {
@@ -1754,9 +1805,12 @@ export class SessionBridgeManager {
           })
         }
         const prevAcpSid = s.acpSessionId
+        const prevLostAcpSid = s.lostAcpSessionId
         if (opts.disposeProc) {
           const proc = s.proc
-          s.acpSessionId = undefined
+          if (!opts.preserveAcpSession) {
+            s.acpSessionId = undefined
+          }
           if (proc) {
             await this.disposeProcWithoutCancel(proc, { owner: s })
           }
@@ -1787,20 +1841,45 @@ export class SessionBridgeManager {
             } catch {}
           }
         }
-        this.clearBoundAcpState(s)
-        this.releaseSessionLease(prevAcpSid, s)
-        s.lastError = null
-        s.pendingFreshHandoff = opts.postReset?.pendingFreshHandoff ? true : undefined
-        s.pendingRevertFork = opts.postReset?.pendingRevertFork ? true : undefined
-        s.revertForkBaseline = opts.postReset?.revertForkBaseline
-        s.deferHandoffStorage = undefined
-        s.pendingDesyncReset = undefined
-        s.pendingPreambleSessionId = undefined
-        s.settlingPrompt = undefined
-        s.contextUsage = undefined
-        clearNativeCompactState(s)
-        this.untrackWarmedIdle(sessionID)
-        await this.runStorageRemove(sessionID)
+        const preservedId =
+          opts.preserveAcpSession &&
+          !s.deferHandoffStorage &&
+          !s.pendingFreshHandoff &&
+          !(s.forkPending && !s.forkResolved) &&
+          !s.pendingRevertFork
+            ? (prevAcpSid ?? (await this.runStorageGet(sessionID)))
+            : undefined
+        if (preservedId && preservedId !== prevLostAcpSid) {
+          this.releaseSessionLease(prevAcpSid, s)
+          s.acpSessionId = prevAcpSid
+          s.acpToolsSignature = undefined
+          s.systemPromptAppendSupported = undefined
+          s.acpAttachedServerNames = undefined
+          s.nativeCompactSupported = undefined
+          s.nativeUsageSupported = undefined
+          s.lastModelId = undefined
+          s.lastError = null
+          s.pendingDesyncReset = undefined
+          s.settlingPrompt = undefined
+          this.untrackWarmedIdle(sessionID)
+        } else {
+          s.completedAcpTurn = undefined
+          if (opts.disposeProc && s.forkPending) s.forkResolved = true
+          this.clearBoundAcpState(s)
+          this.releaseSessionLease(prevAcpSid, s)
+          s.lastError = null
+          s.pendingFreshHandoff = opts.postReset?.pendingFreshHandoff ? true : undefined
+          s.pendingRevertFork = opts.postReset?.pendingRevertFork ? true : undefined
+          s.revertForkBaseline = opts.postReset?.revertForkBaseline
+          s.deferHandoffStorage = undefined
+          s.pendingDesyncReset = undefined
+          s.pendingPreambleSessionId = undefined
+          s.settlingPrompt = undefined
+          s.contextUsage = undefined
+          clearNativeCompactState(s)
+          this.untrackWarmedIdle(sessionID)
+          await this.runStorageRemove(sessionID)
+        }
       } finally {
         if (s.resetLock === resetGate) s.resetLock = undefined
         releaseReset()

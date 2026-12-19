@@ -2,6 +2,7 @@ import {
   MIN_AGY_FAMILY_DEFAULT_EFFORT_VERSION,
   MIN_AGY_NATIVE_COMPACT_VERSION,
   MIN_AGY_NATIVE_USAGE_VERSION,
+  MIN_AGY_RESUME_CWD_VERSION,
   isAgyVersionAtLeast,
   supportsAcpAudioPrompt,
   supportsAcpMultimodalResourcePrompt,
@@ -78,6 +79,7 @@ export interface FakeProcOverrides {
   readonly supportsNativeCompactVersion?: () => boolean
   readonly supportsFamilyDefaultEffort?: () => boolean
   readonly supportsNativeUsageVersion?: () => boolean
+  readonly supportsResumeCwdChange?: () => boolean
   readonly supportsAudioPrompt?: () => boolean
   readonly supportsMultimodalResourcePrompt?: () => boolean
   // Direct RPC method overrides
@@ -205,6 +207,11 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
     supportsNativeUsageVersion(): boolean {
       if (overrides.supportsNativeUsageVersion) return overrides.supportsNativeUsageVersion()
       return isAgyVersionAtLeast(impl.agentVersion, MIN_AGY_NATIVE_USAGE_VERSION)
+    },
+
+    supportsResumeCwdChange(): boolean {
+      if (overrides.supportsResumeCwdChange) return overrides.supportsResumeCwdChange()
+      return isAgyVersionAtLeast(impl.agentVersion, MIN_AGY_RESUME_CWD_VERSION)
     },
 
     supportsAudioPrompt(): boolean {

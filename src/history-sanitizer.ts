@@ -22,7 +22,7 @@ export const OPENCODE_TOOL_MEDIA_PLACEHOLDER = "Media attached in the following 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
 export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|5-hour usage limit|\busage limit reached\b|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
+  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|(?:Individual|Third[- ]party) quota reached|5-hour usage limit|\busage limit reached\b|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 
 export const TRANSIENT_NOT_FOUND_404_PATTERN =
   /NOT_FOUND\s*\(code\s*404\):\s*Requested entity was not found/i

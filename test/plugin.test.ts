@@ -610,14 +610,14 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
-  test("FALLBACK_MODELS has the 8 agy 1.5.23 families and 20 targets", () => {
+  test("FALLBACK_MODELS has the 8 agy 1.6.1 families and 23 targets (including Gemini Helium)", () => {
     expect(FALLBACK_MODELS.map((model) => model.id)).toEqual([
       "gemini-4-neon",
       "gemini-4-carbon",
+      "gemini-helium",
       "gemini-4-hydrogen",
       "gemini-pro-orchestrator-neon",
       "gemini-pro-orchestrator",
-      "gemini-pro-orchestrator-argon",
       "claude-opus-5-5",
       "claude-sonnet-5-5",
     ])
@@ -630,12 +630,16 @@ describe("Model catalog & family visibility", () => {
       families.add(m.family!)
       totalTargets += m.variants.length > 0 ? m.variants.length : 1
     }
-    expect(totalTargets).toBe(20)
+    expect(totalTargets).toBe(23)
+    const helium = FALLBACK_MODELS.find((m) => m.id === "gemini-helium")
+    expect(helium?.name).toBe("Gemini Helium")
+    expect(helium?.defaultAcpModelId).toBe("gemini-helium-high")
+    expect(helium?.variants.map((v) => v.id)).toEqual(["low", "medium", "high", "xhigh"])
     expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")?.name).toBe(
       "Orchestrator (Neon)",
     )
-    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-argon")?.name).toBe(
-      "Orchestrator (Argon)",
+    expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator")?.name).toBe(
+      "Orchestrator (Carbon)",
     )
   })
 
