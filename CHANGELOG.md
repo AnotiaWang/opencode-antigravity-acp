@@ -5,6 +5,24 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.7.3 - 2026-12-19
+
+### 更新内容
+
+- **同步 `agy 1.6.1` 兜底模型目录（新增 Gemini Helium）**：在 `FALLBACK_MODELS` 中新增 `gemini-helium`（默认 `gemini-helium-high`，支持 `low / medium / high / xhigh`），将 `gemini-pro-orchestrator` 显示名更新为 `Orchestrator (Carbon)`，并移除已下线的 `gemini-pro-orchestrator-argon`；同步更新中英文 README 至 `agy CLI 1.6.1`。
+- **补齐第三方模型配额耗尽拦截（`agy >= 1.5.32`）**：在 `API_ERROR_ABORT_PATTERN` 中补充识别 `Third-party quota reached`（即使缺少结构化错误元数据或 `429` 状态码），首轮即停并阻断外层重试循环，且仅熔断当前第三方模型池（`claude-gpt`），不影响 Gemini（含 Gemini Helium）池继续使用。
+- **跨目录 / worktree 迁移保留原生 ACP 会话（`agy >= 1.6.1`）**：在观测到 `agy >= 1.6.1` 时，`handleSessionMoved()` 销毁旧目录子进程但保留持久化的 `acpSessionId` 与上下文同步基线（冷会话同样保留存储），下一轮在新 `cwd` 启动子进程并通过 `session/resume` 直接续接原生上下文；若 `session/resume` 失败或在旧版 / 未知版本 `agy` 上，自动平滑回退到 `session/new` 与纯文本衔接。
+
+### What's Changed
+
+- **Sync fallback model catalog for `agy 1.6.1` (Gemini Helium):** Add `gemini-helium` (`gemini-helium-high` default with `low / medium / high / xhigh` variants) to `FALLBACK_MODELS`, rename `gemini-pro-orchestrator` to `Orchestrator (Carbon)`, drop retired `gemini-pro-orchestrator-argon`, and update the English/Chinese README badges and docs to `agy CLI 1.6.1`.
+- **Catch third-party quota exhaustion (`agy >= 1.5.32`):** Extend `API_ERROR_ABORT_PATTERN` to match `Third-party quota reached` even when structured error metadata or HTTP `429` codes are absent—halting on attempt #1, preventing outer retries, and tripping cooldown only for the affected `claude-gpt` pool while keeping Gemini (including Gemini Helium) pools available.
+- **Preserve native ACP sessions across directory/worktree moves (`agy >= 1.6.1`):** Track the observed `agy` version so `handleSessionMoved()` tears down the old-directory process while preserving the persisted `acpSessionId` and context-sync baselines (including for cold sessions) on `agy >= 1.6.1`, resuming directly in the new `cwd` via `session/resume` and automatically falling back to `session/new` + plain-text handoff on resume failure or older `agy` versions.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.7.2...v0.7.3
+
+---
+
 ## v0.7.2 - 2026-12-17
 
 ### 更新内容
