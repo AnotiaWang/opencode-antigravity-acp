@@ -1,0 +1,8 @@
+id = "antigravity-acp"
+name = "Antigravity ACP"
+version = "0.7.3"
+contract = "1.22"
+description = "ACP status pill and quota popover for the Antigravity ACP bridge on OpenCode Desktop"
+entry = "init.js"
+capabilities = ["server-rpc"]
+license = "MIT"

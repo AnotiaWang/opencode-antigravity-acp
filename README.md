@@ -13,14 +13,14 @@ Use your **Antigravity subscription models** in **OpenCode v2** (Desktop, TUI, a
 
 ## Quick Start
 
-**Prerequisites:** **OpenCode** `>= 2.3.2` and a signed-in **Antigravity CLI** (`agy --version`). If OpenCode Desktop launches without `~/.local/bin` or `/opt/homebrew/bin` in `PATH`, the plugin probes common paths automatically (or set `AGY_BIN=/path/to/agy`).
+**Prerequisites:** **OpenCode** `>= 2.3.2` (OpenCode Desktop `>= 2.6` for the ACP pill & popover) and a signed-in **Antigravity CLI** (`agy --version`). If OpenCode Desktop launches without `~/.local/bin` or `/opt/homebrew/bin` in `PATH`, the plugin probes common paths automatically (or set `AGY_BIN=/path/to/agy`).
 
 ```bash
 opencode plugin add opencode-antigravity-plugin
 opencode service restart
 ```
 
-Or install from GitHub (`opencode plugin add github:AnotiaWang/opencode-antigravity-acp`) or clone into OpenCode's auto-discovered plugins folder (`dist/gui-experimental.cjs` is pre-bundled):
+Or install from GitHub (`opencode plugin add github:AnotiaWang/opencode-antigravity-acp`) or clone into OpenCode's auto-discovered plugins folder (`gui/plugin.toml` is a Psychoscript GUI plugin loaded directly by OpenCode Desktop 2.6+):
 
 ```bash
 git clone https://github.com/AnotiaWang/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-plugin
@@ -90,7 +90,7 @@ Inspect live subscription limits at **0 turns and 0 tokens**: on `agy >= 1.5.31`
 
 ### Desktop GUI, Native Tools & Safety
 
-- **`ACP` pill & popover:** Pre-warms `agy acp` on model selection (`Standby` → `Starting...` → `Connected`), exposing approval/ACP/MCP controls, lazy quota bars, and model reload via OpenCode v2's `gui-experimental` API without affecting other providers.
+- **`ACP` pill & popover:** Pre-warms `agy acp` on model selection (`Standby` → `Starting...` → `Connected`), exposing approval/ACP/MCP controls, lazy quota bars, and model reload via OpenCode Desktop's Psychoscript GUI API (`gui/plugin.toml`, Desktop 2.6+) without affecting other providers.
 - **Dynamic models, multimodal input & thinking variants:** Discovers live models and per-model reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) from `agy acp` (6h cache; `/agy-reload` forces refresh). Forwards image attachments natively on all versions plus inline audio (`audio/*`) and embedded video (`video/*`) / PDF (`application/pdf`) attachments on `agy >= 1.5.27` (with graceful text fallback on older `agy` and non-retryable handling for `-32602`, `INVALID_ARGUMENT`, empty/zero-duration video, or unsupported/oversized media errors).
 - **Native tool cards & prompts:** Maps known `agy` tools (`run_command`, `read_file`, `write_to_file`, `edit_file`, `grep_search`, `find_by_name`, `list_dir`, `read_url_content`, `search_web`, etc.) to native OpenCode cards (`bash`, `read`, `write`, `edit`, `grep`, `glob`, `list`, `webfetch`; disable with `ANTIGRAVITY_ACP_NATIVE_TOOLS=off`). Bridges `ask_question` and approvals to OpenCode's native UI.
 - **Multi-edit (agy 1.5.22+):** One edit card retains every replacement and the final patch. OpenChamber and Desktop approvals include all proposed changes under the existing `antigravity.edit` permission. OpenCode TUI's permission prompt does not render diffs for namespaced actions.
@@ -177,8 +177,9 @@ Example per-model context limits in `opencode.json`:
 bun install
 bun run typecheck
 bun test
-bun run build
 ```
+
+The Desktop GUI part in [`gui/`](./gui) is loaded directly by OpenCode Desktop 2.6+ with no build step; edit `gui/*.js` and reload the plugin in OpenCode Desktop.
 
 To map another `agy` tool to a native OpenCode card, add an entry to `toolMappings` in [`src/native-tool-map.ts`](./src/native-tool-map.ts) and a matching test in [`test/native-tool-map.test.ts`](./test/native-tool-map.test.ts).
 
