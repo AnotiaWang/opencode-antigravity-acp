@@ -1983,3 +1983,35 @@ test("compaction hook still runs native compaction side effect when another hook
     await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
   }
 })
+
+test("compaction hook exits via Effect.interrupt (Cause.hasInterruptsOnly) without setting input.result when background precompute aborts", async () => {
+  const { Cause, Exit } = await import("effect")
+  const orig = SessionBridgeManager.prototype.compactSession
+  let receivedInputMessages: readonly unknown[] | undefined
+  SessionBridgeManager.prototype.compactSession = async function (_sessionID: string, opts: any) {
+    receivedInputMessages = opts.inputMessages
+    return { summary: "", compactedNative: false, abortedBackground: true }
+  }
+  const mock = makeMockCtx()
+  const scope = Effect.runSync(Scope.make())
+  try {
+    await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Scope.provide(scope)))
+    const compactionInput: any = {
+      sessionID: "ses-bg-abort",
+      model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+      messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "first turn" }] }],
+    }
+    const [cb] = mock.hooks.get("compaction") ?? []
+    expect(cb).toBeDefined()
+    const exit = await Effect.runPromiseExit(cb!(compactionInput))
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) {
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+    }
+    expect(compactionInput.result).toBeUndefined()
+    expect(receivedInputMessages).toEqual(compactionInput.messages)
+  } finally {
+    SessionBridgeManager.prototype.compactSession = orig
+    await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+  }
+})

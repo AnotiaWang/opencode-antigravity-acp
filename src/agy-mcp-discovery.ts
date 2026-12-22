@@ -312,19 +312,206 @@ export function extractMcpRemoteUrl(commandParts: readonly string[]): string | u
   return undefined
 }
 
-function statFingerprint(targetPath: string): string {
+function canonicalizePath(targetPath: string): string | undefined {
   try {
-    const st = fs.statSync(targetPath)
-    return `${st.isDirectory() ? "d" : "f"}:${st.mtimeMs}:${st.size}`
+    return typeof fs.realpathSync.native === "function"
+      ? fs.realpathSync.native(targetPath)
+      : fs.realpathSync(targetPath)
+  } catch {
+    return undefined
+  }
+}
+
+function stripWindowsExtendedPrefix(filePath: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(filePath)) {
+    return `\\\\${filePath.slice(8)}`
+  }
+  if (filePath.startsWith("\\\\?\\")) {
+    return filePath.slice(4)
+  }
+  return filePath
+}
+
+export function isPathInsideRoot(
+  targetReal: string,
+  rootReal: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (platform === "win32") {
+    const normRoot = stripWindowsExtendedPrefix(rootReal).toLowerCase()
+    const normTarget = stripWindowsExtendedPrefix(targetReal).toLowerCase()
+    const rel = path.win32.relative(normRoot, normTarget)
+    if (rel === "") return true
+    return (
+      rel !== ".." &&
+      !rel.startsWith("..\\") &&
+      !rel.startsWith("../") &&
+      !path.win32.isAbsolute(rel)
+    )
+  }
+  const rel = path.posix.relative(rootReal, targetReal)
+  if (rel === "") return true
+  return rel !== ".." && !rel.startsWith("../") && !path.posix.isAbsolute(rel)
+}
+
+function isWithinAllowedRoot(
+  targetPath: string,
+  canonicalAllowedRoot: string | undefined,
+): boolean {
+  if (!canonicalAllowedRoot) return true
+  const real = canonicalizePath(targetPath)
+  if (!real) return false
+  return isPathInsideRoot(real, canonicalAllowedRoot)
+}
+
+function pathExistsOrSymlink(targetPath: string): boolean {
+  try {
+    fs.lstatSync(targetPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function statFingerprint(targetPath: string): string {
+  let lst: fs.Stats
+  try {
+    lst = fs.lstatSync(targetPath)
   } catch {
     return "missing"
   }
+  const real = canonicalizePath(targetPath)
+  if (lst.isSymbolicLink()) {
+    let targetPart = "dangling"
+    try {
+      const st = fs.statSync(targetPath)
+      targetPart = `${st.isDirectory() ? "d" : "f"}:${st.mtimeMs}:${st.size}`
+    } catch {}
+    return `l:${lst.mtimeMs}:${lst.size}->${real ?? "dangling"}:${targetPart}`
+  }
+  return `${lst.isDirectory() ? "d" : "f"}:${lst.mtimeMs}:${lst.size}:${real ?? ""}`
+}
+
+/**
+ * Parses JSON or JSONC (UTF-8 BOM, `//` line comments, `/* *\/` block
+ * comments, and trailing commas before `}` / `]`) without breaking string
+ * literals containing URLs (`https://`) or comment-like markers. Rejects
+ * unclosed block comments and malformed empty/double commas such as `[,]` or
+ * `[1,,]`.
+ */
+export function parseJsonc(raw: string): unknown {
+  const input = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw
+  const len = input.length
+
+  // Helper to scan past whitespace and comments starting at `start`.
+  // Returns the index of the next significant token (or `len` at EOF).
+  // Throws on an unclosed block comment.
+  const skipWsAndComments = (start: number): number => {
+    let idx = start
+    while (idx < len) {
+      const ch = input[idx]
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        idx++
+        continue
+      }
+      if (ch === "/" && idx + 1 < len) {
+        const next = input[idx + 1]
+        if (next === "/") {
+          idx += 2
+          while (idx < len && input[idx] !== "\n" && input[idx] !== "\r") idx++
+          continue
+        }
+        if (next === "*") {
+          const end = input.indexOf("*/", idx + 2)
+          if (end === -1) throw new SyntaxError("Unterminated block comment in JSONC")
+          idx = end + 2
+          continue
+        }
+      }
+      break
+    }
+    return idx
+  }
+
+  let out = ""
+  let inString = false
+  let escaped = false
+  let lastNonWs = ""
+
+  for (let i = 0; i < len; ) {
+    const ch = input[i]
+    if (inString) {
+      out += ch
+      if (escaped) {
+        escaped = false
+      } else if (ch === "\\") {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+        lastNonWs = '"'
+      }
+      i++
+      continue
+    }
+
+    if (ch === '"') {
+      inString = true
+      out += ch
+      i++
+      continue
+    }
+
+    if (ch === "/" && i + 1 < len) {
+      const next = input[i + 1]
+      if (next === "/") {
+        i += 2
+        while (i < len && input[i] !== "\n" && input[i] !== "\r") i++
+        out += " "
+        continue
+      }
+      if (next === "*") {
+        const end = input.indexOf("*/", i + 2)
+        if (end === -1) throw new SyntaxError("Unterminated block comment in JSONC")
+        // Preserve line structure loosely with a separating space so tokens never glue together.
+        out += " "
+        i = end + 2
+        continue
+      }
+    }
+
+    if (ch === ",") {
+      const canStripTrailing =
+        lastNonWs !== "" && lastNonWs !== "[" && lastNonWs !== "{" && lastNonWs !== ","
+      if (canStripTrailing) {
+        const lookahead = skipWsAndComments(i + 1)
+        if (lookahead < len && (input[lookahead] === "}" || input[lookahead] === "]")) {
+          // Drop single trailing comma; do not update lastNonWs so any preceding
+          // comma (e.g. `[1,,]`) stays visible and fails JSON.parse().
+          out += " "
+          i++
+          continue
+        }
+      }
+      out += ch
+      lastNonWs = ","
+      i++
+      continue
+    }
+
+    out += ch
+    if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+      lastNonWs = ch
+    }
+    i++
+  }
+
+  return JSON.parse(out)
 }
 
 function safeReadJson(filePath: string): unknown {
   try {
     const text = fs.readFileSync(filePath, "utf8")
-    return JSON.parse(text)
+    return parseJsonc(text)
   } catch {
     return undefined
   }
@@ -369,6 +556,7 @@ function expandConfigPath(
   homeDir: string,
   baseDir: string,
   fallbackRepoRoot?: string,
+  watched?: Set<string>,
 ): string {
   const trimmed = rawPath.trim()
   if (trimmed === "~") return homeDir
@@ -377,9 +565,13 @@ function expandConfigPath(
   }
   if (path.isAbsolute(trimmed)) return path.resolve(trimmed)
   const primary = path.resolve(baseDir, trimmed)
-  if (fs.existsSync(primary)) return primary
   if (fallbackRepoRoot) {
     const fallback = path.resolve(fallbackRepoRoot, trimmed)
+    if (fallback !== primary) {
+      watched?.add(primary)
+      watched?.add(fallback)
+    }
+    if (fs.existsSync(primary)) return primary
     if (fs.existsSync(fallback)) return fallback
   }
   return primary
@@ -388,9 +580,11 @@ function expandConfigPath(
 function readPluginEnabledOverrides(
   configPath: string,
   watched: Set<string>,
+  canonicalAllowedRoot?: string,
 ): Map<string, boolean> {
   watched.add(configPath)
   const map = new Map<string, boolean>()
+  if (!isWithinAllowedRoot(configPath, canonicalAllowedRoot)) return map
   const parsed = safeReadJson(configPath)
   if (!parsed || typeof parsed !== "object") return map
   const plugins = (parsed as Record<string, unknown>).plugins
@@ -403,33 +597,106 @@ function readPluginEnabledOverrides(
   return map
 }
 
-function isPluginEnabled(
+type AgentPluginsSchemaClassification =
+  | { readonly kind: "none" }
+  | { readonly kind: "other" }
+  | {
+      readonly kind: "supported"
+      readonly version: "1.0.0" | "1.1.0"
+      readonly docType: "plugin" | "mcp"
+    }
+  | { readonly kind: "unsupported" }
+
+const AGENT_PLUGINS_SCHEMA_PATH_RE = /^\/schemas\/(1\.0\.0|1\.1\.0)\/(plugin|mcp)\.schema\.json$/
+
+function classifyAgentPluginsSchema(rawSchema: unknown): AgentPluginsSchemaClassification {
+  if (typeof rawSchema !== "string") return { kind: "none" }
+  const trimmed = rawSchema.trim()
+  if (!trimmed) return { kind: "none" }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return { kind: "other" }
+  }
+  if (parsed.hostname.toLowerCase() !== "agent-plugins.org") {
+    return { kind: "other" }
+  }
+  if (parsed.protocol !== "https:") {
+    return { kind: "unsupported" }
+  }
+  const match = AGENT_PLUGINS_SCHEMA_PATH_RE.exec(parsed.pathname)
+  if (!match) return { kind: "unsupported" }
+  return {
+    kind: "supported",
+    version: match[1] as "1.0.0" | "1.1.0",
+    docType: match[2] as "plugin" | "mcp",
+  }
+}
+
+interface InspectedPluginManifest {
+  readonly loadable: boolean
+  readonly enabled: boolean
+  readonly agentPluginVersion?: "1.0.0" | "1.1.0"
+}
+
+function inspectPluginManifest(
   pluginDir: string,
   dirName: string,
   overrides: ReadonlyMap<string, boolean>,
   watched: Set<string>,
-): boolean {
+  canonicalAllowedRoot?: string,
+): InspectedPluginManifest {
+  // `.antigravity-plugin/plugin.json` takes precedence over root `plugin.json` per Antigravity docs.
   const manifestCandidates = [
-    path.join(pluginDir, "plugin.json"),
     path.join(pluginDir, ".antigravity-plugin", "plugin.json"),
+    path.join(pluginDir, "plugin.json"),
     path.join(pluginDir, ".gemini-plugin", "plugin.json"),
   ]
   for (const candidate of manifestCandidates) {
     watched.add(candidate)
   }
 
-  const override = overrides.get(dirName)
-  if (typeof override === "boolean") return override
-
+  let manifest: Record<string, unknown> | undefined
   for (const candidate of manifestCandidates) {
-    const manifest = safeReadJson(candidate)
-    if (manifest && typeof manifest === "object") {
-      if ((manifest as Record<string, unknown>).disabled === true) return false
-      if ((manifest as Record<string, unknown>).enabled === false) return false
-      return true
+    if (!pathExistsOrSymlink(candidate)) continue
+    if (!isWithinAllowedRoot(candidate, canonicalAllowedRoot)) {
+      return { loadable: false, enabled: false }
+    }
+    const parsed = safeReadJson(candidate)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      // Do not fall through past a corrupt higher-precedence manifest.
+      return { loadable: false, enabled: false }
+    }
+    manifest = parsed as Record<string, unknown>
+    break
+  }
+
+  let agentPluginVersion: "1.0.0" | "1.1.0" | undefined
+  if (manifest) {
+    const schemaInfo = classifyAgentPluginsSchema(manifest.$schema)
+    if (schemaInfo.kind === "unsupported") {
+      return { loadable: false, enabled: false }
+    }
+    if (schemaInfo.kind === "supported") {
+      if (schemaInfo.docType !== "plugin") {
+        return { loadable: false, enabled: false }
+      }
+      agentPluginVersion = schemaInfo.version
     }
   }
-  return true
+
+  const override = overrides.get(dirName)
+  if (typeof override === "boolean") {
+    return { loadable: true, enabled: override, agentPluginVersion }
+  }
+
+  if (manifest) {
+    if (manifest.disabled === true || manifest.enabled === false) {
+      return { loadable: true, enabled: false, agentPluginVersion }
+    }
+  }
+  return { loadable: true, enabled: true, agentPluginVersion }
 }
 
 function readMcpConfigEntries(
@@ -438,8 +705,10 @@ function readMcpConfigEntries(
   watched: Set<string>,
   merged: Map<string, MergedEntry>,
   pluginName?: string,
+  canonicalAllowedRoot?: string,
 ): void {
   watched.add(filePath)
+  if (!isWithinAllowedRoot(filePath, canonicalAllowedRoot)) return
   const parsed = safeReadJson(filePath)
   if (!parsed || typeof parsed !== "object") return
   const rawServers = (parsed as Record<string, unknown>).mcpServers
@@ -464,7 +733,9 @@ function readMcpConfigEntries(
             disabled: rec.disabled !== undefined
               ? rec.disabled
               : rec.enabled === true ? false : prev.raw.disabled,
-            enabled: rec.enabled !== undefined ? rec.enabled : prev.raw.enabled,
+            enabled: rec.enabled !== undefined
+              ? rec.enabled
+              : rec.disabled === false ? true : prev.raw.enabled,
           }
         : {
             command: rec.command,
@@ -484,6 +755,142 @@ function readMcpConfigEntries(
   }
 }
 
+function expandPluginRootToken(value: string, canonicalPluginDir: string): string {
+  return value.includes("${PLUGIN_ROOT}")
+    ? value.replaceAll("${PLUGIN_ROOT}", () => canonicalPluginDir)
+    : value
+}
+
+function isRelativePathCommand(command: string): boolean {
+  if (path.isAbsolute(command)) return false
+  return command.includes("/") || command.includes("\\")
+}
+
+function readPortablePluginMcpEntries(
+  pluginDir: string,
+  canonicalPluginDir: string,
+  dirName: string,
+  expectedAgentPluginVersion: "1.0.0" | "1.1.0" | undefined,
+  watched: Set<string>,
+  merged: Map<string, MergedEntry>,
+  canonicalAllowedRoot?: string,
+): void {
+  const mcpJsonPath = path.join(pluginDir, "mcp.json")
+  const overlayPath = path.join(pluginDir, "com.google.antigravity", "mcp_config.json")
+  watched.add(mcpJsonPath)
+  watched.add(overlayPath)
+
+  if (!pathExistsOrSymlink(mcpJsonPath)) return
+  if (!isWithinAllowedRoot(mcpJsonPath, canonicalAllowedRoot)) return
+
+  const parsed = safeReadJson(mcpJsonPath)
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return
+  const doc = parsed as Record<string, unknown>
+
+  const schemaInfo = classifyAgentPluginsSchema(doc.$schema)
+  if (schemaInfo.kind === "unsupported") return
+  if (schemaInfo.kind === "supported") {
+    if (schemaInfo.docType !== "mcp") return
+    if (expectedAgentPluginVersion && schemaInfo.version !== expectedAgentPluginVersion) return
+  } else if (expectedAgentPluginVersion) {
+    // Agent Plugins spec requires mcp.json to declare the matching release schema version.
+    return
+  }
+
+  const rawServers = doc.mcpServers
+  if (!rawServers || typeof rawServers !== "object" || Array.isArray(rawServers)) return
+
+  // Parse into a plugin-local map first so the Antigravity overlay can NEVER
+  // mutate or disable servers declared by other plugins or global configs.
+  const pluginLocal = new Map<string, MergedEntry>()
+  for (const [name, value] of Object.entries(rawServers as Record<string, unknown>)) {
+    if (!name || !value || typeof value !== "object" || Array.isArray(value)) continue
+    const rec = value as Record<string, unknown>
+    const transportType = typeof rec.type === "string" ? rec.type.trim().toLowerCase() : ""
+
+    if (transportType === "stdio") {
+      if (typeof rec.command !== "string" || !rec.command.trim()) continue
+      const rawCmd = rec.command.trim()
+      const usesPluginRoot = rawCmd.includes("${PLUGIN_ROOT}")
+      let expandedCmd = expandPluginRootToken(rawCmd, canonicalPluginDir)
+      if (usesPluginRoot || isRelativePathCommand(rawCmd)) {
+        const resolvedCmd = path.resolve(canonicalPluginDir, expandedCmd)
+        watched.add(resolvedCmd)
+        if (canonicalAllowedRoot) {
+          const canonicalCmd = canonicalizePath(resolvedCmd)
+          if (canonicalCmd) {
+            if (!isPathInsideRoot(canonicalCmd, canonicalAllowedRoot)) continue
+            expandedCmd = canonicalCmd
+          } else if (!isPathInsideRoot(resolvedCmd, canonicalAllowedRoot)) {
+            continue
+          } else {
+            expandedCmd = resolvedCmd
+          }
+        } else {
+          expandedCmd = resolvedCmd
+        }
+      }
+      const expandedArgs = Array.isArray(rec.args)
+        ? rec.args
+            .filter((a): a is string => typeof a === "string")
+            .map((a) => expandPluginRootToken(a, canonicalPluginDir))
+        : undefined
+      pluginLocal.set(name, {
+        name,
+        raw: {
+          command: expandedCmd,
+          ...(expandedArgs ? { args: expandedArgs } : {}),
+        },
+        source: "plugin",
+        sourcePath: mcpJsonPath,
+        pluginName: dirName,
+      })
+    } else if (transportType === "streamable-http" || transportType === "sse") {
+      if (typeof rec.url !== "string" || !rec.url.trim()) continue
+      pluginLocal.set(name, {
+        name,
+        raw: { url: rec.url.trim() },
+        source: "plugin",
+        sourcePath: mcpJsonPath,
+        pluginName: dirName,
+      })
+    }
+  }
+
+  if (pluginLocal.size === 0) return
+
+  // Apply Antigravity-only overlay (`com.google.antigravity/mcp_config.json`) strictly
+  // to servers declared in this plugin's `mcp.json`, without overriding transport fields.
+  if (pathExistsOrSymlink(overlayPath) && isWithinAllowedRoot(overlayPath, canonicalAllowedRoot)) {
+    const overlayParsed = safeReadJson(overlayPath)
+    const overlayServers =
+      overlayParsed && typeof overlayParsed === "object" && !Array.isArray(overlayParsed)
+        ? (overlayParsed as Record<string, unknown>).mcpServers
+        : undefined
+    if (overlayServers && typeof overlayServers === "object" && !Array.isArray(overlayServers)) {
+      for (const [name, value] of Object.entries(overlayServers as Record<string, unknown>)) {
+        const existing = pluginLocal.get(name)
+        if (!existing || !value || typeof value !== "object" || Array.isArray(value)) continue
+        const rec = value as Record<string, unknown>
+        if (rec.disabled !== undefined || rec.enabled !== undefined) {
+          pluginLocal.set(name, {
+            ...existing,
+            raw: {
+              ...existing.raw,
+              ...(rec.disabled !== undefined ? { disabled: rec.disabled } : {}),
+              ...(rec.enabled !== undefined ? { enabled: rec.enabled } : {}),
+            },
+          })
+        }
+      }
+    }
+  }
+
+  for (const [name, entry] of pluginLocal) {
+    merged.set(name, entry)
+  }
+}
+
 function scanPluginsDirectory(
   pluginsDir: string,
   overrides: ReadonlyMap<string, boolean>,
@@ -491,26 +898,72 @@ function scanPluginsDirectory(
   merged: Map<string, MergedEntry>,
   includeOnlyGroups?: readonly (readonly string[])[],
   exclude?: readonly string[],
+  canonicalAllowedRoot?: string,
 ): void {
   watched.add(pluginsDir)
+  if (!isWithinAllowedRoot(pluginsDir, canonicalAllowedRoot)) return
   for (const entry of safeReadDirEntries(pluginsDir)) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
     const dirName = entry.name
     if (!matchesFilter(dirName, includeOnlyGroups, exclude)) continue
     const pluginDir = path.join(pluginsDir, dirName)
+    watched.add(pluginDir)
+    const canonicalPluginDir = canonicalizePath(pluginDir)
+    if (!canonicalPluginDir) continue
+    if (canonicalAllowedRoot && !isPathInsideRoot(canonicalPluginDir, canonicalAllowedRoot)) {
+      continue
+    }
     try {
-      if (!fs.statSync(pluginDir).isDirectory()) continue
+      if (!fs.statSync(canonicalPluginDir).isDirectory()) continue
     } catch {
       continue
     }
-    if (!isPluginEnabled(pluginDir, dirName, overrides, watched)) continue
-    readMcpConfigEntries(
-      path.join(pluginDir, "mcp_config.json"),
-      "plugin",
-      watched,
-      merged,
+    const inspected = inspectPluginManifest(
+      pluginDir,
       dirName,
+      overrides,
+      watched,
+      canonicalAllowedRoot,
     )
+    if (!inspected.loadable || !inspected.enabled) continue
+
+    const nativeMcpConfigPath = path.join(pluginDir, "mcp_config.json")
+    const portableMcpPath = path.join(pluginDir, "mcp.json")
+    const overlayPath = path.join(pluginDir, "com.google.antigravity", "mcp_config.json")
+    watched.add(nativeMcpConfigPath)
+    watched.add(portableMcpPath)
+    watched.add(overlayPath)
+
+    if (inspected.agentPluginVersion) {
+      readPortablePluginMcpEntries(
+        pluginDir,
+        canonicalPluginDir,
+        dirName,
+        inspected.agentPluginVersion,
+        watched,
+        merged,
+        canonicalAllowedRoot,
+      )
+    } else if (pathExistsOrSymlink(nativeMcpConfigPath)) {
+      readMcpConfigEntries(
+        nativeMcpConfigPath,
+        "plugin",
+        watched,
+        merged,
+        dirName,
+        canonicalAllowedRoot,
+      )
+    } else if (pathExistsOrSymlink(portableMcpPath)) {
+      readPortablePluginMcpEntries(
+        pluginDir,
+        canonicalPluginDir,
+        dirName,
+        undefined,
+        watched,
+        merged,
+        canonicalAllowedRoot,
+      )
+    }
   }
 }
 
@@ -532,14 +985,14 @@ function scanPluginsJson(
   depth: number,
   inheritedIncludeGroups?: readonly (readonly string[])[],
   inheritedExclude?: readonly string[],
+  canonicalAllowedRoot?: string,
 ): void {
   if (depth > MAX_PLUGINS_JSON_DEPTH) return
   const resolvedJsonPath = path.resolve(pluginsJsonPath)
   watched.add(resolvedJsonPath)
-  let canonicalPath = resolvedJsonPath
-  try {
-    canonicalPath = fs.realpathSync(resolvedJsonPath)
-  } catch {}
+  const canonicalPath = canonicalizePath(resolvedJsonPath)
+  if (!canonicalPath) return
+  if (canonicalAllowedRoot && !isPathInsideRoot(canonicalPath, canonicalAllowedRoot)) return
   if (activePaths.has(canonicalPath)) return
 
   const parsed = safeReadJson(resolvedJsonPath)
@@ -564,7 +1017,7 @@ function scanPluginsJson(
         if (!item || typeof item !== "object") continue
         const rec = item as Record<string, unknown>
         if (typeof rec.path !== "string" || !rec.path.trim()) continue
-        const childPath = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot)
+        const childPath = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot, watched)
         scanPluginsJson(
           childPath,
           homeDir,
@@ -577,6 +1030,7 @@ function scanPluginsJson(
           depth + 1,
           combineInclude(parseStringArrayField(rec.include_only)),
           combineExclude(parseStringArrayField(rec.exclude)),
+          canonicalAllowedRoot,
         )
       }
     }
@@ -586,7 +1040,7 @@ function scanPluginsJson(
         if (!item || typeof item !== "object") continue
         const rec = item as Record<string, unknown>
         if (typeof rec.path !== "string" || !rec.path.trim()) continue
-        const entryDir = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot)
+        const entryDir = expandConfigPath(rec.path, homeDir, baseDir, fallbackRepoRoot, watched)
         scanPluginsDirectory(
           entryDir,
           overrides,
@@ -594,6 +1048,7 @@ function scanPluginsJson(
           merged,
           combineInclude(parseStringArrayField(rec.include_only)),
           combineExclude(parseStringArrayField(rec.exclude)),
+          canonicalAllowedRoot,
         )
       }
     }
@@ -610,10 +1065,12 @@ function findWorkspaceChain(cwd: string, watched: Set<string>): { readonly repoR
     ancestors.push(cur)
     // A Git worktree may have a .git file. Non-colocated Jujutsu and
     // secondary workspaces have a .jj directory and no top-level .git.
+    const gitPath = path.join(cur, ".git")
     const jjPath = path.join(cur, ".jj")
+    watched.add(gitPath)
     watched.add(jjPath)
     try {
-      if (fs.existsSync(path.join(cur, ".git")) || fs.statSync(jjPath, { throwIfNoEntry: false })?.isDirectory()) {
+      if (fs.existsSync(gitPath) || fs.statSync(jjPath, { throwIfNoEntry: false })?.isDirectory()) {
         return { repoRoot: cur, chain: ancestors.reverse() }
       }
     } catch {}
@@ -745,39 +1202,69 @@ export function discoverAgyMcpServers(
   // 3. Ancestor-to-cwd workspace plugins & mcp_config.json
   if (cwd) {
     const { repoRoot, chain } = findWorkspaceChain(cwd, watched)
-    for (const dir of chain) {
-      for (const dotDir of WORKSPACE_DOT_DIRS) {
-        const wsRoot = path.join(dir, dotDir)
-        watched.add(wsRoot)
-        // Check if workspace root exists before scanning nested paths, while still watching wsRoot
-        let wsExists = false
-        try {
-          wsExists = fs.statSync(wsRoot).isDirectory()
-        } catch {
-          wsExists = false
-        }
-        if (!wsExists) continue
+    const workspaceRoot = repoRoot ?? cwd
+    watched.add(workspaceRoot)
+    const canonicalAllowedRoot = canonicalizePath(workspaceRoot)
+    if (canonicalAllowedRoot) {
+      for (const dir of chain) {
+        for (const dotDir of WORKSPACE_DOT_DIRS) {
+          const wsRoot = path.join(dir, dotDir)
+          watched.add(wsRoot)
+          // Check if workspace root exists and stays confined within the canonical
+          // workspace root before scanning nested paths, while still watching wsRoot.
+          let wsExists = false
+          try {
+            wsExists =
+              fs.statSync(wsRoot).isDirectory() &&
+              isWithinAllowedRoot(wsRoot, canonicalAllowedRoot)
+          } catch {
+            wsExists = false
+          }
+          if (!wsExists) continue
 
-        // Merge optional workspace config.json plugin overrides over global overrides
-        const wsConfigPath = path.join(wsRoot, "config.json")
-        const wsOverrides = new Map(globalOverrides)
-        for (const [k, v] of readPluginEnabledOverrides(wsConfigPath, watched)) {
-          wsOverrides.set(k, v)
-        }
+          // Merge optional workspace config.json plugin overrides over global overrides
+          const wsConfigPath = path.join(wsRoot, "config.json")
+          const wsOverrides = new Map(globalOverrides)
+          for (const [k, v] of readPluginEnabledOverrides(
+            wsConfigPath,
+            watched,
+            canonicalAllowedRoot,
+          )) {
+            wsOverrides.set(k, v)
+          }
 
-        scanPluginsDirectory(path.join(wsRoot, "plugins"), wsOverrides, watched, merged)
-        scanPluginsJson(
-          path.join(wsRoot, "plugins.json"),
-          homeDir,
-          dir,
-          repoRoot,
-          wsOverrides,
-          watched,
-          merged,
-          new Set(),
-          0,
-        )
-        readMcpConfigEntries(path.join(wsRoot, "mcp_config.json"), "workspace", watched, merged)
+          scanPluginsDirectory(
+            path.join(wsRoot, "plugins"),
+            wsOverrides,
+            watched,
+            merged,
+            undefined,
+            undefined,
+            canonicalAllowedRoot,
+          )
+          scanPluginsJson(
+            path.join(wsRoot, "plugins.json"),
+            homeDir,
+            dir,
+            repoRoot,
+            wsOverrides,
+            watched,
+            merged,
+            new Set(),
+            0,
+            undefined,
+            undefined,
+            canonicalAllowedRoot,
+          )
+          readMcpConfigEntries(
+            path.join(wsRoot, "mcp_config.json"),
+            "workspace",
+            watched,
+            merged,
+            undefined,
+            canonicalAllowedRoot,
+          )
+        }
       }
     }
   }

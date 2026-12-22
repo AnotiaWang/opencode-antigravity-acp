@@ -18,6 +18,10 @@ import {
   readAgyCheckpointStepBaseline,
   readAgyLatestCheckpointSummary,
 } from "../src/agy-usage-db.js"
+import {
+  classifyCompactionInvocation,
+  extractToolResultsFromCompactionMessages,
+} from "../src/bridge-compaction.js"
 import { consumeIntermediateStepUsage } from "../src/bridge-usage.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
@@ -2372,6 +2376,1390 @@ describe("SessionBridgeManager native /compact integration and anti-loop protect
       expect(harness.prompts.map((p) => p.text)).toEqual(["Turn 1", "Turn 2", "/compact"])
     } finally {
       await bridge.disposeAll()
+    }
+  })
+})
+
+describe("Plan A + Plan B: background precompute anti-poisoning & foreground relay drain compaction", () => {
+  const mkAssistant = (
+    id: string,
+    opts?: {
+      readonly text?: string
+      readonly reasoning?: string
+      readonly toolStatus?: "completed" | "error" | "running"
+      readonly executed?: boolean
+      readonly tokens?: {
+        readonly input?: number
+        readonly output?: number
+        readonly reasoning?: number
+        readonly cache?: { readonly read?: number; readonly write?: number }
+      }
+      readonly error?: unknown
+      readonly providerID?: string
+      readonly localStatus?: boolean
+    },
+  ): any => ({
+    id,
+    type: "assistant",
+    model: { providerID: opts?.providerID ?? "antigravity-acp", id: "gemini-4-neon" },
+    ...(opts?.error ? { error: opts.error } : {}),
+    ...(opts?.localStatus ? { native: { "antigravity-acp": { localStatus: true } } } : {}),
+    tokens: {
+      input: opts?.tokens?.input ?? 4_000,
+      output: opts?.tokens?.output ?? 200,
+      reasoning: opts?.tokens?.reasoning ?? 50,
+      cache: {
+        read: opts?.tokens?.cache?.read ?? 430_000,
+        write: opts?.tokens?.cache?.write ?? 0,
+      },
+    },
+    content: [
+      ...(opts?.reasoning ? [{ type: "reasoning", text: opts.reasoning }] : []),
+      ...(opts?.text ? [{ type: "text", text: opts.text }] : []),
+      ...(opts?.toolStatus || opts?.executed
+        ? [
+            {
+              type: "tool",
+              id: `tc_${id}`,
+              name: "execute",
+              executed: opts?.executed ?? false,
+              state: { status: opts?.toolStatus ?? "completed", input: {}, content: [{ type: "text", text: "ok" }] },
+            },
+          ]
+        : []),
+    ],
+  })
+
+  test("classifyCompactionInvocation distinguishes background precompute, single-assistant compaction #2, running race, foreground, and unknown", () => {
+    // 1. Multi-assistant mid-turn background precompute (omits latest measured assistant)
+    const ctxMulti = [
+      { id: "msg_u1", type: "user" },
+      mkAssistant("msg_a1", { text: "first" }),
+      mkAssistant("msg_a2", { toolStatus: "completed" }),
+    ] as any[]
+    expect(
+      classifyCompactionInvocation(ctxMulti, [
+        { id: "msg_u1", role: "user", content: [] },
+        { id: "msg_a1", role: "assistant", content: [] },
+      ]),
+    ).toBe("background")
+
+    // 2. Compaction #2 single-assistant window: precompute slices before first assistant,
+    //    leaving only a synthetic user checkpoint without id -> still "background"
+    const ctxSecondCompact = [
+      { id: "msg_old_asst", type: "assistant", model: { providerID: "antigravity-acp", id: "gemini-4-neon" }, content: [{ type: "text", text: "old" }], tokens: { input: 5000, output: 100, reasoning: 0, cache: { read: 0, write: 0 } } },
+      { id: "msg_comp_1", type: "compaction", status: "completed" },
+      { id: "msg_u2", type: "user" },
+      mkAssistant("msg_a_after_c1", { toolStatus: "completed" }),
+    ] as any[]
+    expect(
+      classifyCompactionInvocation(ctxSecondCompact, [
+        { role: "user", content: [{ type: "text", text: "<conversation-checkpoint>...</conversation-checkpoint>" }] },
+      ]),
+    ).toBe("background")
+
+    // 3. Race where foreground B() wrote status="running" while awaiting a stale forked precompute fiber
+    const ctxRaceMulti = [
+      ...ctxMulti,
+      { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+    ] as any[]
+    expect(
+      classifyCompactionInvocation(ctxRaceMulti, [
+        { id: "msg_u1", role: "user", content: [] },
+        { id: "msg_a1", role: "assistant", content: [] },
+      ]),
+    ).toBe("background")
+
+    const ctxRaceSingle = [
+      ...ctxSecondCompact,
+      { id: "msg_comp_run2", type: "compaction", status: "running", reason: "auto" },
+    ] as any[]
+    expect(
+      classifyCompactionInvocation(ctxRaceSingle, [
+        { role: "system", content: [] },
+        { id: "msg_comp_1", role: "user", content: [] },
+        { id: "msg_u2", role: "user", content: [] },
+      ]),
+    ).toBe("background")
+
+    // 3b. Race with synthetic `<conversation-checkpoint>` user message lacking `id`
+    expect(
+      classifyCompactionInvocation(ctxRaceSingle, [
+        { role: "user", content: [{ type: "text", text: "<conversation-checkpoint><summary>old</summary></conversation-checkpoint>" }] },
+      ]),
+    ).toBe("background")
+
+    // 3c. Code Mode assistant with ONLY a `running` tool call (no text preamble) + `!hasRunningCompaction`:
+    //     MUST classify as "background" so mid-tool `precompute` cannot poison cache O!
+    const ctxMidRunningTool = [
+      { id: "msg_u1", type: "user" },
+      mkAssistant("msg_a_running_only", { toolStatus: "running" }),
+    ] as any[]
+    expect(
+      classifyCompactionInvocation(ctxMidRunningTool, [
+        { id: "msg_u1", role: "user", content: [] },
+      ]),
+    ).toBe("background")
+
+    // 4. Foreground compaction with reasoning-only / localStatus / running-tool assistant after last visible assistant
+    //    MUST classify as "foreground" (zero false-positive interrupt!)
+    const ctxFgWithReasoning = [
+      { id: "msg_u1", type: "user" },
+      mkAssistant("msg_a1", { text: "visible", tokens: { input: 0, output: 150, reasoning: 0, cache: { read: 0, write: 0 } } }),
+      mkAssistant("msg_a_reasoning_only", { reasoning: "internal thought only" }),
+      mkAssistant("msg_a_running_tool", { toolStatus: "running" }),
+      mkAssistant("msg_a_local", { text: "cooldown", localStatus: true }),
+      { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+    ] as any[]
+    expect(
+      classifyCompactionInvocation(ctxFgWithReasoning, [
+        { id: "msg_u1", role: "user", content: [] },
+        { id: "msg_a1", role: "assistant", content: [] },
+      ]),
+    ).toBe("foreground")
+
+    // 5. Fail-safe "unknown" cases: empty context, missing assistant ids, or no running marker + full messages
+    expect(classifyCompactionInvocation(undefined, [])).toBe("unknown")
+    expect(classifyCompactionInvocation([], [])).toBe("unknown")
+    expect(
+      classifyCompactionInvocation(ctxRaceMulti, [
+        { role: "assistant", content: [] }, // omitted id -> fail-safe "unknown"
+      ]),
+    ).toBe("unknown")
+    expect(
+      classifyCompactionInvocation(ctxMulti, [
+        { id: "msg_u1", role: "user", content: [] },
+        { id: "msg_a1", role: "assistant", content: [] },
+        { id: "msg_a2", role: "assistant", content: [] },
+      ]),
+    ).toBe("unknown")
+  })
+
+  test("extractToolResultsFromCompactionMessages decodes @opencode/ai ToolResultPart shapes", () => {
+    const msgs = [
+      {
+        role: "tool",
+        content: [
+          { type: "tool-result", id: "c_text", name: "execute", result: { type: "text", value: "hello" } },
+          { type: "tool-result", id: "c_json", name: "execute", result: { type: "json", value: { ok: true } } },
+          {
+            type: "tool-result",
+            id: "c_err",
+            name: "execute",
+            result: { type: "error", value: { error: { message: "boom" }, content: [] } },
+          },
+          {
+            type: "tool-result",
+            id: "c_content",
+            name: "execute",
+            result: {
+              type: "content",
+              value: [
+                { type: "text", text: "caption" },
+                { type: "file", uri: "media:abc", mime: "image/png", name: "shot.png" },
+              ],
+            },
+          },
+        ],
+      },
+    ]
+    const out = extractToolResultsFromCompactionMessages(
+      msgs,
+      new Set(["c_text", "c_json", "c_err", "c_content"]),
+    )
+    expect(out.get("c_text")).toEqual({ content: [{ type: "text", text: "hello" }], isError: false })
+    expect(out.get("c_json")).toEqual({ content: [{ type: "text", text: '{"ok":true}' }], isError: false })
+    expect(out.get("c_err")).toEqual({ content: [{ type: "text", text: "boom" }], isError: true })
+    expect(out.get("c_content")).toEqual({
+      content: [
+        { type: "text", text: "caption" },
+        { type: "text", text: "[Attached shot.png (image/png)]" },
+      ],
+      isError: false,
+    })
+  })
+
+  test("Plan A: speculative background precompute while activeTurn or fresh doStream startup aborts without poisoning cache, while idle precompute runs native /compact", async () => {
+    const fake = createFakeCtx()
+    let contextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    let harness!: FakeProcHarness
+    let finishMainPrompt!: () => void
+    let releaseStartEnsure: (() => void) | undefined
+    const blockSecondStart = { active: false }
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readCheckpointStepBaseline: () => 10,
+      readLatestCheckpointSummary: (_sid, minIdx) =>
+        minIdx === 10 ? "## 1. Task Overview\nNative AGY summary" : undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (sid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") return { stopReason: "end_turn" }
+            if (text === "Turn 1") {
+              await new Promise((r) => setTimeout(r, 5))
+              await (bridge as any).handleIncomingMcpCall(
+                "ses-plan-a",
+                "execute",
+                { code: "1" },
+                new AbortController().signal,
+              )
+              await new Promise<void>((r) => {
+                finishMainPrompt = r
+              })
+              h.emitUpdate(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "done-1" },
+              })
+              return { stopReason: "end_turn" }
+            }
+            return { stopReason: "end_turn" }
+          },
+        })
+        const origNewSession = harness.proc.newSession
+        harness.proc.newSession = async (...args: any[]) => {
+          if (blockSecondStart.active) {
+            await new Promise<void>((r) => {
+              releaseStartEnsure = r
+            })
+          }
+          return origNewSession(...args)
+        }
+        const origResumeSession = harness.proc.resumeSession
+        harness.proc.resumeSession = async (...args: any[]) => {
+          if (blockSecondStart.active) {
+            await new Promise<void>((r) => {
+              releaseStartEnsure = r
+            })
+          }
+          return origResumeSession(...args)
+        }
+        return harness.proc
+      },
+    })
+
+    try {
+      const sid = "ses-plan-a"
+      await bridge.setCodeMode(sid, true)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": sid }
+
+      // Start Turn 1 -> pauses on relayed execute tool call
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Turn 1" }] }],
+        headers,
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")
+      expect(tc1?.toolName).toBe("execute")
+
+      contextMessages = [
+        { id: "msg_u1", type: "user" },
+        mkAssistant("msg_a1", { toolStatus: "completed" }),
+      ]
+
+      // Speculative background precompute fires while activeTurn is live (omits msg_a1)
+      const bgRes = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "local fallback should not be used",
+        inputMessages: [{ id: "msg_u1", role: "user", content: [] }],
+      })
+      expect(bgRes.abortedBackground).toBe(true)
+      expect(bgRes.compactedNative).toBe(false)
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Turn 1"])
+      const sess = (bridge as any).sessions.get(sid)
+      expect(sess.unobservedCompactionSummaryFp).toBeUndefined()
+      expect(sess.activeTurn).toBeDefined()
+
+      // If another plugin already provided adoptedSummary, do NOT abort — keep deferred observation
+      const externalRes = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "local fallback",
+        adoptedSummary: "External Lead summary",
+        inputMessages: [{ id: "msg_u1", role: "user", content: [] }],
+      })
+      expect(externalRes.abortedBackground).toBeUndefined()
+      expect(externalRes.deferred).toBe(true)
+      expect(sess.unobservedCompactionSummaryFp).toBe(hashCompactionSummary("External Lead summary"))
+
+      // Finish Turn 1 -> session becomes idle
+      const { stream: s2 } = await model.doStream({
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Turn 1" }] },
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: tc1.toolCallId,
+                toolName: "execute",
+                input: {},
+                providerOptions: { "antigravity-acp": { acp: true } },
+              },
+            ],
+          },
+          { role: "tool", content: [{ type: "tool-result", toolCallId: tc1.toolCallId, toolName: "execute", output: { type: "text", value: "ok" } }] },
+        ],
+        headers,
+      } as any)
+      await new Promise((r) => setTimeout(r, 15))
+      finishMainPrompt()
+      await readAllParts(s2)
+      expect(sess.activeTurn).toBeUndefined()
+      expect(sess.foregroundTurnCount).toBe(0)
+
+      // Now idle background precompute runs native /compact and returns AGY's real summary!
+      const idleBgRes = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "local fallback",
+        inputMessages: [{ id: "msg_u1", role: "user", content: [] }],
+      })
+      expect(idleBgRes.abortedBackground).toBeUndefined()
+      expect(idleBgRes.compactedNative).toBe(true)
+      expect(idleBgRes.summary).toBe("## 1. Task Overview\nNative AGY summary")
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Turn 1", "/compact"])
+
+      // Fresh turn startup (foregroundTurnCount > 0 before activeTurn exists):
+      // background precompute aborts cleanly instead of stalling doStream
+      sess.hasPromptSinceLastCompact = true
+      sess.acpSessionId = undefined
+      blockSecondStart.active = true
+      const turn2Promise = model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Turn 2" }] }],
+        headers,
+      } as any)
+      for (let i = 0; i < 100 && !releaseStartEnsure; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(sess.activeTurn).toBeUndefined()
+      expect(sess.foregroundTurnCount).toBe(1)
+      const bgDuringStartup = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "local fallback",
+        inputMessages: [{ id: "msg_u1", role: "user", content: [] }],
+      })
+      expect(bgDuringStartup.abortedBackground).toBe(true)
+
+      // Unknown classification or empty-summary external result during fresh doStream
+      // startup (`foregroundTurnCount > 0 && !activeTurn`) must defer instead of
+      // falling into the idle `/compact` or `softResetForHandoff` path!
+      const unknownDuringStartup = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "startup unknown fallback",
+      })
+      expect(unknownDuringStartup.deferred).toBe(true)
+      expect(unknownDuringStartup.abortedBackground).toBeUndefined()
+      expect(unknownDuringStartup.compactedNative).toBe(false)
+
+      const emptyExtDuringStartup = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "startup ext fallback",
+        adoptedSummary: "",
+        hasExistingResult: true,
+        inputMessages: [{ id: "msg_u1", role: "user", content: [] }],
+      })
+      expect(emptyExtDuringStartup.deferred).toBe(true)
+      expect(emptyExtDuringStartup.abortedBackground).toBeUndefined()
+      expect(harness.prompts.filter((p) => p.text === "/compact")).toHaveLength(1)
+
+      releaseStartEnsure!()
+      const { stream: s3 } = await turn2Promise
+      await readAllParts(s3)
+      expect(sess.foregroundTurnCount).toBe(0)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Plan B: foreground compaction at paused Code Mode relay delivers tool result, drains relayed tools (ignoring late noise), cancels prompt, runs native /compact synchronously, and next doStream sends Continue.", async () => {
+    const fake = createFakeCtx()
+    let contextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    let harness!: FakeProcHarness
+    let receivedMcpResult: any
+    let releaseCancelledPrompt: (() => void) | undefined
+    let deliveredApiVersionBeforeCompact = 0
+    const sid = "ses-plan-b-happy"
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readCheckpointStepBaseline: () => 20,
+      readLatestCheckpointSummary: (_sid, minIdx) =>
+        minIdx === 20 ? "## 1. Task Overview\nFresh Plan B native summary" : undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") return { stopReason: "end_turn" }
+            if (text === "Run big task") {
+              await new Promise((r) => setTimeout(r, 5))
+              h.emitUpdate(acpSid, {
+                sessionUpdate: "tool_call",
+                toolCallId: "acp_relay_1",
+                name: "mcp_oc_execute",
+                status: "in_progress",
+                rawInput: { code: "return 42" },
+              })
+              receivedMcpResult = await (bridge as any).handleIncomingMcpCall(
+                sid,
+                "execute",
+                { code: "return 42" },
+                new AbortController().signal,
+              )
+              // Emit late noise + a new native tool while handingOffSteer is true:
+              // must be ignored while relayedUpdateIds terminal status still drains!
+              h.emitUpdate(acpSid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "late-noise-must-be-dropped" },
+              })
+              h.emitUpdate(acpSid, {
+                sessionUpdate: "tool_call",
+                toolCallId: "native_late_1",
+                name: "run_command",
+                status: "in_progress",
+                rawInput: { CommandLine: "echo late" },
+              })
+              h.emitUpdate(acpSid, {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "acp_relay_1",
+                status: "completed",
+              })
+              await new Promise<void>((r) => {
+                releaseCancelledPrompt = r
+              })
+              return { stopReason: "cancelled" }
+            }
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `resumed:${text}` },
+            })
+            return { stopReason: "end_turn" }
+          },
+        })
+        const origCancel = harness.proc.cancel
+        harness.proc.cancel = async (acpSid: string) => {
+          const ok = await origCancel(acpSid)
+          releaseCancelledPrompt?.()
+          return ok
+        }
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode(sid, true)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": sid }
+
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Run big task" }] }],
+        headers,
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")
+      expect(tc1?.toolName).toBe("execute")
+
+      const sess = (bridge as any).sessions.get(sid)
+      deliveredApiVersionBeforeCompact = sess.apiInstructionsVersion
+
+      // Authoritative context now has completed tool result + running foreground compaction
+      contextMessages = [
+        { id: "msg_u1", type: "user" },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          tokens: { input: 5_000, output: 200, reasoning: 0, cache: { read: 468_000, write: 0 } },
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "execute",
+              executed: false,
+              state: {
+                status: "completed",
+                input: { code: "return 42" },
+                content: [{ type: "text", text: "result=42" }],
+              },
+            },
+          ],
+        },
+        { id: "msg_comp_running", type: "compaction", status: "running", reason: "auto" },
+      ]
+
+      const res = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "local fallback",
+        inputMessages: [
+          { id: "msg_u1", role: "user", content: [{ type: "text", text: "Run big task" }] },
+          { id: "msg_a1", role: "assistant", content: [] },
+        ],
+      })
+
+      expect(res.compactedNative).toBe(true)
+      expect(res.deferred).toBeUndefined()
+      expect(res.abortedBackground).toBeUndefined()
+      expect(res.summary).toBe("## 1. Task Overview\nFresh Plan B native summary")
+      expect(receivedMcpResult).toEqual({
+        content: [{ type: "text", text: "result=42" }],
+        isError: false,
+      })
+      expect(harness.cancelled.length).toBe(1)
+      expect(sess.activeTurn).toBeUndefined()
+      expect(sess.hasPromptSinceLastCompact).toBe(false)
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Run big task", "/compact"])
+
+      // OpenCode emits session.compaction.ended -> must NOT double-compact!
+      const apiVerAfterCompact = sess.apiInstructionsVersion
+      expect(apiVerAfterCompact).toBeGreaterThan(deliveredApiVersionBeforeCompact)
+      bridge.handleCompactionEnded(sid, res.summary, {
+        providerID: "antigravity-acp",
+        id: "gemini-4-neon",
+      })
+      expect(sess.apiInstructionsVersion).toBe(apiVerAfterCompact + 1)
+      await new Promise((r) => setTimeout(r, 20))
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Run big task", "/compact"])
+
+      // Next doStream with retained [checkpoint, old user, assistant(tool-call), tool(tool-result)]
+      // must send "Continue." (NOT replay "Run big task"!) and NOT double-compact.
+      const { stream: s2 } = await model.doStream({
+        prompt: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `<conversation-checkpoint>\n<summary>\n${res.summary}\n</summary>\n<recent-context>\n[User]: Run big task\n</recent-context>\n</conversation-checkpoint>`,
+              },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "Run big task" }] },
+          {
+            role: "assistant",
+            content: [
+              {
+                type: "tool-call",
+                toolCallId: tc1.toolCallId,
+                toolName: "execute",
+                input: {},
+                providerOptions: { "antigravity-acp": { acp: true } },
+              },
+            ],
+          },
+          { role: "tool", content: [{ type: "tool-result", toolCallId: tc1.toolCallId, toolName: "execute", output: { type: "text", value: "result=42" } }] },
+        ],
+        headers,
+      } as any)
+      const parts2 = await readAllParts(s2)
+      expect(parts2.some((p) => p.type === "text-delta" && p.delta === "resumed:Continue.")).toBe(true)
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Run big task", "/compact", "Continue."])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Plan B pre-flight guards fall back to deferred compaction without mutating activeTurn (userQuestion, native tools, permissions, forms, missing result, deferHandoffStorage, onAbort mismatch, < 1.3.5)", async () => {
+    const fake = createFakeCtx()
+    let contextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    let harness!: FakeProcHarness
+    const sid = "ses-plan-b-guards"
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async () => {
+            await new Promise((r) => setTimeout(r, 5))
+            await (bridge as any).handleIncomingMcpCall(
+              sid,
+              "execute",
+              { code: "1" },
+              new AbortController().signal,
+            )
+            return { stopReason: "end_turn" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode(sid, true)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Guard test" }] }],
+        headers: { "x-opencode-session-id": sid },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")!
+      const sess = (bridge as any).sessions.get(sid)
+      const turn = sess.activeTurn
+      const inputMessages = [
+        { id: "msg_u1", role: "user", content: [] },
+        { id: "msg_a1", role: "assistant", content: [] },
+      ]
+      const makeContext = (toolStatus: "completed" | "running") => [
+        { id: "msg_u1", type: "user" },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          tokens: { input: 5_000, output: 100, reasoning: 0, cache: { read: 465_000, write: 0 } },
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "execute",
+              executed: false,
+              state: { status: toolStatus, input: {}, content: [{ type: "text", text: "done" }] },
+            },
+          ],
+        },
+        { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+      ]
+
+      const expectDeferred = async (label: string) => {
+        const res = await bridge.compactSession(sid, {
+          modelID: "gemini-4-neon",
+          fallbackSummary: `fallback:${label}`,
+          inputMessages,
+        })
+        expect(res.deferred).toBe(true)
+        expect(res.compactedNative).toBe(false)
+        expect(sess.activeTurn).toBe(turn)
+        expect(harness.cancelled).toEqual([])
+      }
+
+      // 1. Missing completed tool result (still running)
+      contextMessages = makeContext("running")
+      await expectDeferred("missing-result")
+
+      // Completed result for subsequent guard checks
+      contextMessages = makeContext("completed")
+
+      // 2. Open activeNativeTools
+      turn.activeNativeTools.set("nt_1", "bash")
+      await expectDeferred("native-tool")
+      turn.activeNativeTools.clear()
+
+      // 3. Open pendingPermissionCancels
+      const cancelFn = () => {}
+      turn.pendingPermissionCancels.add(cancelFn)
+      await expectDeferred("permission")
+      turn.pendingPermissionCancels.delete(cancelFn)
+
+      // 4. Open pendingForms
+      turn.pendingForms = new Map([["form_1", () => {}]])
+      await expectDeferred("form")
+      turn.pendingForms.clear()
+
+      // 5. deferHandoffStorage === true
+      sess.deferHandoffStorage = true
+      await expectDeferred("defer-handoff")
+      sess.deferHandoffStorage = false
+
+      // 6. nativeCompactSupported === false (older agy)
+      sess.nativeCompactSupported = false
+      await expectDeferred("unsupported")
+      sess.nativeCompactSupported = true
+
+      // 7. userQuestion flag on pendingMcpCall
+      const pendingCall = turn.pendingMcpCalls.get(tc1.toolCallId)
+      pendingCall.userQuestion = true
+      await expectDeferred("user-question")
+      pendingCall.userQuestion = false
+
+      // 8. pendingMcpCalls / dispatchedCallIds mismatch (e.g. onAbort removed call)
+      turn.pendingMcpCalls.delete(tc1.toolCallId)
+      await expectDeferred("aborted-mismatch")
+      turn.pendingMcpCalls.set(tc1.toolCallId, pendingCall)
+
+      // 9. pendingDesyncReset or sawTrajectoryDesyncError
+      sess.pendingDesyncReset = true
+      await expectDeferred("desync-session")
+      sess.pendingDesyncReset = false
+      turn.sawTrajectoryDesyncError = true
+      await expectDeferred("desync-turn")
+      turn.sawTrajectoryDesyncError = false
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Plan B handles handleInterrupt during /compact (stopReason=cancelled does not corrupt state) and concurrent doStream barrier", async () => {
+    const fake = createFakeCtx()
+    let contextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    const sid = "ses-plan-b-races"
+    let releaseCompactPrompt: ((stopReason: string) => void) | undefined
+    let compactCancelCount = 0
+    let drainStartedResolve: (() => void) | undefined
+    const drainStarted = new Promise<void>((r) => {
+      drainStartedResolve = r
+    })
+    let allowRelayDrain: (() => void) | undefined
+    let harness!: FakeProcHarness
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      readCheckpointStepBaseline: () => 30,
+      readLatestCheckpointSummary: (_sid, minIdx) =>
+        minIdx === 30 ? "## 1. Task Overview\nPost-drain summary" : undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSid, blocks, h) => {
+            const text = blocks.map((b) => b.text).join("")
+            if (text === "/compact") {
+              const stopReason = await new Promise<string>((r) => {
+                releaseCompactPrompt = r
+              })
+              return { stopReason }
+            }
+            if (text === "Race turn") {
+              await new Promise((r) => setTimeout(r, 5))
+              h.emitUpdate(acpSid, {
+                sessionUpdate: "tool_call",
+                toolCallId: "acp_race_1",
+                name: "mcp_oc_execute",
+                status: "in_progress",
+                rawInput: { code: "1" },
+              })
+              await (bridge as any).handleIncomingMcpCall(
+                sid,
+                "execute",
+                { code: "1" },
+                new AbortController().signal,
+              )
+              drainStartedResolve?.()
+              await new Promise<void>((r) => {
+                allowRelayDrain = r
+              })
+              h.emitUpdate(acpSid, {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "acp_race_1",
+                status: "completed",
+              })
+              return { stopReason: "cancelled" }
+            }
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `after:${text}` },
+            })
+            return { stopReason: "end_turn" }
+          },
+        })
+        const origCancel = harness.proc.cancel
+        harness.proc.cancel = async (acpSid: string) => {
+          const sess = (bridge as any).sessions.get(sid)
+          if (sess?.compactingNative) {
+            compactCancelCount++
+            releaseCompactPrompt?.("cancelled")
+          }
+          return origCancel(acpSid)
+        }
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode(sid, true)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": sid }
+
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Race turn" }] }],
+        headers,
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")!
+
+      const sess = (bridge as any).sessions.get(sid)
+      const deliveredApiSentinel = new Map([["openchamber.checkout", "hash_live_v2"]])
+      sess.baselineApiHashes = new Map([["openchamber.checkout", "hash_base_v1"]])
+      sess.deliveredApiHashes = deliveredApiSentinel
+
+      contextMessages = [
+        { id: "msg_u1", type: "user" },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          tokens: { input: 5_000, output: 100, reasoning: 0, cache: { read: 465_000, write: 0 } },
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "execute",
+              executed: false,
+              state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] },
+            },
+          ],
+        },
+        { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+      ]
+
+      // Start Plan B foreground compaction; pause mid-drain so a concurrent doStream arrives
+      const compactPromise = bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "fallback",
+        inputMessages: [
+          { id: "msg_u1", role: "user", content: [] },
+          { id: "msg_a1", role: "assistant", content: [] },
+        ],
+      })
+      await drainStarted
+
+      // Concurrent doStream arrives while Plan B holds compactingPromise & handingOffSteer=true:
+      // must wait on barrier instead of calling handleInterrupt on the draining turn!
+      const concurrentTurnPromise = model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Follow-up" }] }],
+        headers,
+      } as any)
+
+      // Release drain -> enters /compact
+      allowRelayDrain!()
+      for (let i = 0; i < 100 && !releaseCompactPrompt; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+      }
+      expect(compactCancelCount).toBe(0)
+
+      // User presses Stop/Esc (handleInterrupt) while /compact is executing -> cancels immediately!
+      await bridge.handleInterrupt(sid, "User stopped")
+      expect(compactCancelCount).toBe(1)
+
+      const compactRes = await compactPromise
+      // Cancelled /compact MUST NOT be treated as compacted or revert D_cur -> S0!
+      expect(compactRes.compactedNative).toBe(false)
+      expect(sess.hasPromptSinceLastCompact).toBe(true)
+      expect(sess.deliveredApiHashes).toBe(deliveredApiSentinel)
+      expect(sess.lastNativeCompactFailedAt).toBeUndefined()
+
+      const { stream: s2 } = await concurrentTurnPromise
+      const parts2 = await readAllParts(s2)
+      expect(parts2.some((p) => p.type === "text-delta" && p.delta === "after:Follow-up")).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Plan B disposes wedged proc when cancelled prompt fails to settle within SETTLING_PROMPT_TIMEOUT_MS", async () => {
+    const fake = createFakeCtx()
+    let contextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    const sid = "ses-plan-b-wedged"
+    let createdProcs = 0
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        createdProcs++
+        const procNum = createdProcs
+        return createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSid, blocks, h) => {
+            if (procNum === 1) {
+              await new Promise((r) => setTimeout(r, 5))
+              await (bridge as any).handleIncomingMcpCall(
+                sid,
+                "execute",
+                { code: "1" },
+                new AbortController().signal,
+              )
+              // Intentionally never resolve (simulates wedged proc after cancel)
+              return await new Promise<any>(() => {})
+            }
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "fresh-after-wedge" },
+            })
+            return { stopReason: "end_turn" }
+          },
+        }).proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode(sid, true)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const headers = { "x-opencode-session-id": sid }
+
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Wedge turn" }] }],
+        headers,
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")!
+
+      contextMessages = [
+        { id: "msg_u1", type: "user" },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          tokens: { input: 5_000, output: 100, reasoning: 0, cache: { read: 465_000, write: 0 } },
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "execute",
+              executed: false,
+              state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] },
+            },
+          ],
+        },
+        { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+      ]
+
+      const res = await bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "wedged fallback",
+        inputMessages: [
+          { id: "msg_u1", role: "user", content: [] },
+          { id: "msg_a1", role: "assistant", content: [] },
+        ],
+      })
+      expect(res.compactedNative).toBe(false)
+      const sess = (bridge as any).sessions.get(sid)
+      expect(sess.proc).toBeUndefined()
+      expect(sess.pendingFreshHandoff).toBe(true)
+      expect(sess.hasPromptSinceLastCompact).toBe(false)
+
+      // Next doStream spawns a clean replacement proc instead of looping on the wedged proc
+      const { stream: s2 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Continue cleanly" }] }],
+        headers,
+      } as any)
+      const parts2 = await readAllParts(s2)
+      expect(createdProcs).toBe(2)
+      expect(parts2.some((p) => p.type === "text-delta" && p.delta === "fresh-after-wedge")).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Plan B cleans up without running /compact on stale generation if resetSession fires mid-drain", async () => {
+    const fake = createFakeCtx()
+    let contextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    const sid = "ses-plan-b-reset-mid-drain"
+    let drainStartedResolve: (() => void) | undefined
+    const drainStarted = new Promise<void>((r) => {
+      drainStartedResolve = r
+    })
+    let allowRelayDrain: (() => void) | undefined
+    let harness!: FakeProcHarness
+
+    const bridge = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harness = createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSid, _blocks, h) => {
+            await new Promise((r) => setTimeout(r, 5))
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "tool_call",
+              toolCallId: "acp_reset_1",
+              name: "mcp_oc_execute",
+              status: "in_progress",
+              rawInput: { code: "1" },
+            })
+            await (bridge as any).handleIncomingMcpCall(
+              sid,
+              "execute",
+              { code: "1" },
+              new AbortController().signal,
+            )
+            drainStartedResolve?.()
+            await new Promise<void>((r) => {
+              allowRelayDrain = r
+            })
+            return { stopReason: "cancelled" }
+          },
+        })
+        return harness.proc
+      },
+    })
+
+    try {
+      await bridge.setCodeMode(sid, true)
+      bridge.updateContextSnapshot(sid, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridge.createLanguageModel("gemini-4-neon")
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Reset race" }] }],
+        headers: { "x-opencode-session-id": sid },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")!
+
+      contextMessages = [
+        { id: "msg_u1", type: "user" },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          tokens: { input: 5_000, output: 100, reasoning: 0, cache: { read: 465_000, write: 0 } },
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "execute",
+              executed: false,
+              state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] },
+            },
+          ],
+        },
+        { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+      ]
+
+      const compactPromise = bridge.compactSession(sid, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "reset fallback",
+        inputMessages: [
+          { id: "msg_u1", role: "user", content: [] },
+          { id: "msg_a1", role: "assistant", content: [] },
+        ],
+      })
+      await drainStarted
+
+      const resetPromise = bridge.resetSession(sid)
+      allowRelayDrain!()
+      const [compactRes] = await Promise.all([compactPromise, resetPromise])
+
+      expect(compactRes.compactedNative).toBe(false)
+      expect(harness.prompts.map((p) => p.text)).toEqual(["Reset race"])
+      const sess = (bridge as any).sessions.get(sid)
+      expect(sess.compactingPromise).toBeUndefined()
+      expect(sess.foregroundCount).toBe(0)
+      expect(sess.activeTurn).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Plan B preserves lossless inline base64 images from hostResult, handles parallel multi-call batches and drain timeout, and rotates without self-deadlock on outcome.unsupported", async () => {
+    const fake = createFakeCtx()
+    let contextMessages: any[] = []
+    fake.ctx.session.context = () => Effect.succeed(contextMessages)
+
+    // Subcase A: lossless image preservation + parallel 2-call batch + drain timeout
+    const sidA = "ses-plan-b-image-batch"
+    let receivedBatchResults: any[] = []
+    let releasePromptA: (() => void) | undefined
+    let harnessA!: FakeProcHarness
+
+    const bridgeA = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      relayedToolDrainTimeoutMs: 40,
+      readCheckpointStepBaseline: () => 40,
+      readLatestCheckpointSummary: (_sid, minIdx) =>
+        minIdx === 40 ? "## 1. Task Overview\nImage batch compacted" : undefined,
+      createProc: (opts) => {
+        harnessA = createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSid, blocks, h) => {
+            if (blocks[0]?.text === "/compact") return { stopReason: "end_turn" }
+            await new Promise((r) => setTimeout(r, 5))
+            // Emit relayed tool_call WITHOUT emitting terminal tool_call_update to exercise drain timeout
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "tool_call",
+              toolCallId: "acp_img_never_completes",
+              name: "mcp_oc_execute",
+              status: "in_progress",
+              rawInput: { code: "img" },
+            })
+            receivedBatchResults = await Promise.all([
+              (bridgeA as any).handleIncomingMcpCall(sidA, "execute", { code: "1" }, new AbortController().signal),
+              (bridgeA as any).handleIncomingMcpCall(sidA, "execute", { code: "2" }, new AbortController().signal),
+            ])
+            await new Promise<void>((r) => {
+              releasePromptA = r
+            })
+            return { stopReason: "cancelled" }
+          },
+        })
+        const origCancel = harnessA.proc.cancel
+        harnessA.proc.cancel = async (acpSid: string) => {
+          const ok = await origCancel(acpSid)
+          releasePromptA?.()
+          return ok
+        }
+        return harnessA.proc
+      },
+    })
+
+    try {
+      await bridgeA.setCodeMode(sidA, true)
+      bridgeA.updateContextSnapshot(sidA, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridgeA.createLanguageModel("gemini-4-neon")
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Parallel image batch" }] }],
+        headers: { "x-opencode-session-id": sidA },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const toolCalls = parts1.filter((p) => p.type === "tool-call")
+      expect(toolCalls).toHaveLength(2)
+
+      // Only 1 of 2 completed -> Plan B must defer without mutating activeTurn!
+      contextMessages = [
+        { id: "msg_u1", type: "user" },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          tokens: { input: 5_000, output: 100, reasoning: 0, cache: { read: 465_000, write: 0 } },
+          content: [
+            {
+              type: "tool",
+              id: toolCalls[0].toolCallId,
+              name: "execute",
+              executed: false,
+              state: {
+                status: "completed",
+                input: {},
+                content: [
+                  { type: "text", text: "screenshot" },
+                  { type: "file", mime: "image/png", uri: "data:image/png;base64,iVBORw0KGgo=", name: "shot.png" },
+                ],
+              },
+            },
+            {
+              type: "tool",
+              id: toolCalls[1].toolCallId,
+              name: "execute",
+              executed: false,
+              state: { status: "running", input: {} },
+            },
+          ],
+        },
+        { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+      ]
+      const partialRes = await bridgeA.compactSession(sidA, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "partial fallback",
+        inputMessages: [
+          { id: "msg_u1", role: "user", content: [] },
+          { id: "msg_a1", role: "assistant", content: [] },
+        ],
+      })
+      expect(partialRes.deferred).toBe(true)
+      expect(harnessA.cancelled).toEqual([])
+
+      // Now BOTH completed; inputMessages also has degraded media:ref file entry for call #1 ->
+      // Plan B MUST preserve the lossless base64 image from hostResult instead of downgrading it!
+      contextMessages[1].content[1].state = {
+        status: "completed",
+        input: {},
+        content: [{ type: "text", text: "second-ok" }],
+      }
+      const fullRes = await bridgeA.compactSession(sidA, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "batch fallback",
+        inputMessages: [
+          { id: "msg_u1", role: "user", content: [] },
+          { id: "msg_a1", role: "assistant", content: [] },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                id: toolCalls[0].toolCallId,
+                name: "execute",
+                result: {
+                  type: "content",
+                  value: [
+                    { type: "text", text: "screenshot" },
+                    { type: "file", uri: "media:deadbeef", mime: "image/png", name: "shot.png" },
+                  ],
+                },
+              },
+              {
+                type: "tool-result",
+                id: toolCalls[1].toolCallId,
+                name: "execute",
+                result: { type: "text", value: "second-ok" },
+              },
+            ],
+          },
+        ],
+      })
+      expect(fullRes.compactedNative).toBe(true)
+      expect(fullRes.summary).toBe("## 1. Task Overview\nImage batch compacted")
+      expect(receivedBatchResults[0]).toEqual({
+        content: [
+          { type: "text", text: "screenshot" },
+          { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+        ],
+        isError: false,
+      })
+      expect(receivedBatchResults[1]).toEqual({
+        content: [{ type: "text", text: "second-ok" }],
+        isError: false,
+      })
+    } finally {
+      await bridgeA.disposeAll()
+    }
+
+    // Subcase B: available_commands_update revokes `compact` mid-drain ->
+    // softResetForHandoff runs AFTER releasing compactingPromise (fast, zero 2s self-deadlock!)
+    const sidB = "ses-plan-b-unsupported-mid-drain"
+    let releasePromptB: (() => void) | undefined
+    let harnessB!: FakeProcHarness
+    const bridgeB = new SessionBridgeManager(fake.ctx, "/tmp", undefined, {
+      discoverModels: async () => [],
+      readPreamble: () => undefined,
+      createProc: (opts) => {
+        harnessB = createFakeProc(opts, {
+          agentVersion: "1.6.1",
+          availableCommands: [{ name: "compact" }],
+          onPrompt: async (acpSid, _blocks, h) => {
+            await new Promise((r) => setTimeout(r, 5))
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "tool_call",
+              toolCallId: "acp_unsup_1",
+              name: "mcp_oc_execute",
+              status: "in_progress",
+              rawInput: { code: "1" },
+            })
+            await (bridgeB as any).handleIncomingMcpCall(sidB, "execute", { code: "1" }, new AbortController().signal)
+            // Revoke `compact` capability mid-drain!
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "usage" }],
+            })
+            h.emitUpdate(acpSid, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "acp_unsup_1",
+              status: "completed",
+            })
+            await new Promise<void>((r) => {
+              releasePromptB = r
+            })
+            return { stopReason: "cancelled" }
+          },
+        })
+        const origCancel = harnessB.proc.cancel
+        harnessB.proc.cancel = async (acpSid: string) => {
+          const ok = await origCancel(acpSid)
+          releasePromptB?.()
+          return ok
+        }
+        return harnessB.proc
+      },
+    })
+
+    try {
+      await bridgeB.setCodeMode(sidB, true)
+      bridgeB.updateContextSnapshot(sidB, {
+        systemText: "",
+        agent: "build",
+        tools: { execute: { description: "Run", input: { type: "object", properties: {} } } },
+      })
+      const model = bridgeB.createLanguageModel("gemini-4-neon")
+      const { stream: s1 } = await model.doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Mid-drain unsupported" }] }],
+        headers: { "x-opencode-session-id": sidB },
+      } as any)
+      const parts1 = await readAllParts(s1)
+      const tc1 = parts1.find((p) => p.type === "tool-call")!
+
+      contextMessages = [
+        { id: "msg_u1", type: "user" },
+        {
+          id: "msg_a1",
+          type: "assistant",
+          model: { providerID: "antigravity-acp", id: "gemini-4-neon" },
+          tokens: { input: 5_000, output: 100, reasoning: 0, cache: { read: 465_000, write: 0 } },
+          content: [
+            {
+              type: "tool",
+              id: tc1.toolCallId,
+              name: "execute",
+              executed: false,
+              state: { status: "completed", input: {}, content: [{ type: "text", text: "ok" }] },
+            },
+          ],
+        },
+        { id: "msg_comp_run", type: "compaction", status: "running", reason: "auto" },
+      ]
+
+      const t0 = Date.now()
+      const resB = await bridgeB.compactSession(sidB, {
+        modelID: "gemini-4-neon",
+        fallbackSummary: "unsupported fallback",
+        inputMessages: [
+          { id: "msg_u1", role: "user", content: [] },
+          { id: "msg_a1", role: "assistant", content: [] },
+        ],
+      })
+      const elapsedMs = Date.now() - t0
+      expect(resB.compactedNative).toBe(false)
+      // Must finish well under SETTLING_PROMPT_TIMEOUT_MS (2000ms) — zero self-deadlock!
+      expect(elapsedMs).toBeLessThan(1_000)
+      const sessB = (bridgeB as any).sessions.get(sidB)
+      expect(sessB.pendingFreshHandoff).toBe(true)
+      expect(sessB.hasPromptSinceLastCompact).toBe(false)
+      expect(sessB.compactingPromise).toBeUndefined()
+      expect(sessB.foregroundCount).toBe(0)
+    } finally {
+      await bridgeB.disposeAll()
     }
   })
 })

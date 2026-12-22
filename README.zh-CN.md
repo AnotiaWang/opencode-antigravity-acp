@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.1-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.2-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -63,7 +63,7 @@ opencode service restart
 
 远程 HTTP MCP 工具 schema（连同 `oc` 中转 schema）会经由插件的认证本地回环代理自动做 Gemini 兼容性清理，自动移除非法空 `enum` 条目并补齐 `type: "array"` 缺失的 `items` 定义，并对非 `tools/list` 流量保持透明流式透传。
 
-代理默认透传客户端的 `User-Agent`，服务器配置中的自定义值优先。工作区配置发现以最近的 Git（`.git`）或 Jujutsu（`.jj`）根目录为边界。
+代理默认透传客户端的 `User-Agent`，服务器配置中的自定义值优先。工作区配置发现以最近的 Git（`.git`）或 Jujutsu（`.jj`）根目录为边界，支持含注释、尾逗号与 UTF-8 BOM 的 JSONC 配置、Agent Plugins 1.0/1.1 的 `mcp.json` 与 `com.google.antigravity/mcp_config.json` overlay，并将工作区 symlink 限制在规范仓库根内（同时保持受信任的全局插件正常工作）。
 
 > 在 `agy >= 1.5.26` 上，客户端直连 MCP 默认通过 `call_mcp_tool` 懒加载（如需将特定已挂载服务设为急切加载，可配置 `eagerMcpServers` / `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS` 或 `forceAllToolsEager`）。在旧版 `agy < 1.5.26` 上，直连 MCP 共享约 20k token 的急切 schema 预算——建议优先使用 `dedup` 或 `manual` 避免重复或工具被截断。
 
@@ -85,7 +85,7 @@ opencode service restart
 ### 历史分叉与提问
 
 - **分叉：** `agy 1.5.28+` 支持从较早的已完成回合分叉。插件核对仍在线的父会话和子会话复制的回合检查点后，才会发送对应的 ACP 消息 ID。无法验证边界时，仅用已复制的纯文本衔接，不会把父会话后续回合带入子会话。
-- **提问：** OpenCode 提供会话表单且启用了 `question` 工具时，`ask_question` 通过原生表单接收单选、多选和自填答案。旧版宿主或创建表单失败时回退到 `question` 工具；关闭表单即取消提问。
+- **提问与 MCP 表单交互：** OpenCode 提供会话表单且启用了 `question` 工具时，`ask_question` 通过原生表单接收单选、多选和自填答案（旧版宿主或创建表单失败时回退到 `question` 工具）；通用 MCP 表单 elicitation（支持 `string`、`number`、`integer`、`boolean`、`enum`/`oneOf`/`anyOf` 与多选 `array`）同样通过 OpenCode 原生会话表单渲染与校验，不支持原生表单的宿主则安全 `decline`。关闭表单即取消请求。
 - **思考档位：** 未显式指定档位时，`agy 1.5.31+` 下发基础模型家族 ID，由 `agy` 按各模型家族的服务端默认推理强度及已保存偏好决定档位（旧版 `agy` 回退到发现时的默认档位）；显式指定档位时始终按所选档位覆盖。
 
 ### Desktop GUI、原生工具卡与安全机制

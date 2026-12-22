@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.1-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.2-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -63,7 +63,7 @@ Control how OpenCode MCP servers (`local` stdio / `remote` HTTP) attach directly
 
 Remote HTTP MCP tool schemas (alongside `oc` relay schemas) are automatically sanitized for Gemini compatibility through the plugin's authenticated local loopback proxy, stripping invalid empty `enum` entries and backfilling missing `items` on `type: "array"` parameters while streaming non-`tools/list` traffic transparently.
 
-The proxy forwards the client's `User-Agent` unless the server config sets one. Workspace discovery stops at the nearest Git (`.git`) or Jujutsu (`.jj`) root.
+The proxy forwards the client's `User-Agent` unless the server config sets one. Workspace discovery stops at the nearest Git (`.git`) or Jujutsu (`.jj`) root, parses JSONC/UTF-8 BOM configs (comments and trailing commas), reads Agent Plugins 1.0/1.1 `mcp.json` manifests with `com.google.antigravity/mcp_config.json` overlays, and confines workspace symlinks inside the canonical repository root while keeping trusted global plugins working.
 
 > On `agy >= 1.5.26`, client-configured direct MCP servers load lazily through `call_mcp_tool` by default (opt specific mounted servers into eager schema loading via `eagerMcpServers` / `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS`, or all via `forceAllToolsEager`). On older `agy < 1.5.26`, direct MCPs share a ~20k-token eager schema budget — prefer `dedup` or `manual` to avoid duplicates and dropped tools.
 
@@ -85,7 +85,7 @@ Inspect live subscription limits at **0 turns and 0 tokens**: on `agy >= 1.5.31`
 ### Forks and questions
 
 - **Fork:** `agy 1.5.28+` can branch after an earlier completed turn. The plugin checks the live parent and the copied turn's checkpoint before sending its ACP message ID. If the boundary cannot be verified, only the copied text is handed off. A historical fork never retries as a full copy of the parent.
-- **Questions:** When OpenCode exposes session forms and the `question` tool is enabled, `ask_question` uses structured replies for single choice, multiple choice and typed text. Older hosts and failed form creation fall back to the `question` tool. Dismissing a form cancels the request.
+- **Questions & MCP elicitations:** When OpenCode exposes session forms and the `question` tool is enabled, `ask_question` uses structured replies for single choice, multiple choice and typed text (older hosts and failed form creation fall back to the `question` tool), and general MCP form elicitations (`string`, `number`, `integer`, `boolean`, `enum`/`oneOf`/`anyOf`, and multi-select `array` schemas) render natively via OpenCode session forms and safely decline on hosts without form support. Dismissing a form cancels the request.
 - **Thinking effort:** Without an explicit variant, `agy 1.5.31+` receives the base model family ID so `agy` honors each family's server-configured default reasoning effort and saved per-family choice (older `agy` falls back to the discovered default). Selecting an explicit variant always overrides it.
 
 ### Desktop GUI, Native Tools & Safety

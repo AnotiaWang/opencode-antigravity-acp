@@ -971,7 +971,45 @@ export function buildThinAcpPromptBlocks(
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
   }
+  // On an already-live native ACP session right after compaction, OpenCode may
+  // retain `[user(<checkpoint>), (user("Old task")?), assistant(tool-call),
+  // tool(tool-result), (synthetic tool-media carrier / system-update)?]` when
+  // no new human turn followed. Never walk backward past `assistant`/`tool` to
+  // replay stale user turns, `<recent-context>`, or tool-result media carriers.
+  if (options?.stripCompactionCheckpoint) {
+    let tailIdx = nonSystem.length - 1
+    while (tailIdx >= 0) {
+      const msg = nonSystem[tailIdx]
+      if (isSyntheticSystemUpdateMessage(msg)) {
+        tailIdx--
+        continue
+      }
+      if (
+        tailIdx > 0 &&
+        nonSystem[tailIdx - 1].role === "tool" &&
+        isSyntheticToolResultMediaMessage(msg)
+      ) {
+        tailIdx--
+        continue
+      }
+      break
+    }
+    if (tailIdx >= 0 && nonSystem[tailIdx].role !== "user") {
+      return [{ type: "text", text: "Continue." }]
+    }
+  }
   const range = findTrailingUserMessageRange(nonSystem)
+  // Guard standalone trailing tool-result media carriers so they are never
+  // re-sent as a duplicate human prompt when no real user message follows.
+  if (
+    range &&
+    range.startIdx === range.endIdx &&
+    range.startIdx > 0 &&
+    nonSystem[range.startIdx - 1].role === "tool" &&
+    isSyntheticToolResultMediaMessage(nonSystem[range.startIdx])
+  ) {
+    return [{ type: "text", text: "Continue." }]
+  }
   const blocks: AcpContentBlock[] = []
   if (range) {
     for (let i = range.startIdx; i <= range.endIdx; i++) {

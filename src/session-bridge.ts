@@ -233,6 +233,7 @@ import { mapNativeTool } from "./native-tool-map.js"
 import { formatNativeUsageMarkdown, formatNativeUsageSummary } from "./native-usage-format.js"
 import { readAcpPreamble } from "./preamble.js"
 import {
+  elicitationToForm,
   elicitationToQuestions,
   formAnswers,
   parseQuestionToolAnswers,
@@ -503,14 +504,23 @@ export class SessionBridgeManager {
       cooldownForModel: (modelID) => this.cooldownForModel(modelID),
       resolveAppliedModelId: (proc, target) => this.resolveAppliedModelId(proc, target),
       applyAcpModelTarget: (proc, sid, target) => this.applyAcpModelTarget(proc, sid, target),
-      snapshotDispatchedToolResultsFromContext: (s, turn) =>
-        this.snapshotDispatchedToolResultsFromContext(s, turn),
+      readSessionContext: (sessionID) => this.readSessionContext(sessionID),
+      hasUnseenNonAcpInContextMessages: (context) =>
+        this.hasUnseenNonAcpInContextMessages(context),
+      snapshotDispatchedToolResultsFromContext: (s, turn, preloadedContext) =>
+        this.snapshotDispatchedToolResultsFromContext(s, turn, undefined, preloadedContext),
+      deliverToolResults: (turn, results) => this.deliverToolResults(turn, results),
+      waitForRelayedToolsDrain: (turn) => this.waitForRelayedToolsDrain(turn),
+      drainTurnPendingResources: (turn, message) => this.drainTurnPendingResources(turn, message),
+      disposeWedgedSettlingProc: (s, proc, generation, settling) =>
+        this.disposeWedgedSettlingProc(s, proc, generation, settling),
       runStorageGet: (sessionID) => this.runStorageGet(sessionID),
       runStorageRemove: (sessionID) => this.runStorageRemove(sessionID),
       hasUnseenNonAcpContextHistory: (sessionID) => this.hasUnseenNonAcpContextHistory(sessionID),
       softResetForHandoff: async (sessionID, postReset) => {
         await this.softResetForHandoff(sessionID, postReset)
       },
+      diag: (s, message) => this.diag(s, message),
     }
   }
 
@@ -837,9 +847,7 @@ export class SessionBridgeManager {
    * callers can fall back to prompt-based heuristics only when authoritative
    * context is missing.
    */
-  private async hasUnseenNonAcpContextHistory(sessionID: string): Promise<boolean | undefined> {
-    const context = await this.readSessionContext(sessionID)
-    if (!Array.isArray(context) || context.length === 0) return undefined
+  private hasUnseenNonAcpInContextMessages(context: readonly SessionMessage.Info[]): boolean {
     const isEmptyPendingOrErroredAssistant = (
       msg: Extract<SessionMessage.Info, { readonly type: "assistant" }>,
     ): boolean => {
@@ -892,6 +900,12 @@ export class SessionBridgeManager {
       }
     }
     return false
+  }
+
+  private async hasUnseenNonAcpContextHistory(sessionID: string): Promise<boolean | undefined> {
+    const context = await this.readSessionContext(sessionID)
+    if (!Array.isArray(context) || context.length === 0) return undefined
+    return this.hasUnseenNonAcpInContextMessages(context)
   }
 
   private async resolveForegroundFork(s: BridgeSession): Promise<void> {
@@ -1197,7 +1211,8 @@ export class SessionBridgeManager {
         s.settlingPrompt ||
         s.compactingPromise ||
         s.nativeUsagePromise ||
-        (s.foregroundCount && s.foregroundCount > 0),
+        (s.foregroundCount && s.foregroundCount > 0) ||
+        (s.foregroundTurnCount && s.foregroundTurnCount > 0),
     )
   }
 
@@ -1914,7 +1929,13 @@ export class SessionBridgeManager {
   async deleteSession(sessionID: string): Promise<void> {
     await this.resetSession(sessionID)
     const s = this.sessions.get(sessionID)
-    if (s && !s.activeTurn && !s.startLock && !(s.foregroundCount ?? 0)) {
+    if (
+      s &&
+      !s.activeTurn &&
+      !s.startLock &&
+      !(s.foregroundCount ?? 0) &&
+      !(s.foregroundTurnCount ?? 0)
+    ) {
       this.sessions.delete(sessionID)
     }
     this.notifyChanged(sessionID)
@@ -2204,8 +2225,21 @@ export class SessionBridgeManager {
   ): Promise<void> {
     const s = this.sessions.get(sessionID)
     s?.startupSteers?.clear()
-    if (s) s.completedAcpTurn = undefined
-    if (!s?.activeTurn) return
+    if (s) {
+      s.completedAcpTurn = undefined
+      s.interruptGeneration = (s.interruptGeneration ?? 0) + 1
+    }
+    if (!s) return
+    if (!s.activeTurn) {
+      // Allow Stop / Esc to abort an in-flight native `/compact` prompt instead
+      // of hanging up to `NATIVE_COMPACT_TIMEOUT_MS`.
+      if (!opts?.skipProcCancel && s.compactingNative && s.proc && !s.proc.isClosed && s.acpSessionId) {
+        try {
+          s.proc.cancel(s.acpSessionId)
+        } catch {}
+      }
+      return
+    }
     const turn = s.activeTurn
     turn.aborted = true
     turn.finished = true
@@ -2222,6 +2256,35 @@ export class SessionBridgeManager {
     this.finishControllerWithError(turn, new Error(reason))
     if (s.activeTurn === turn) s.activeTurn = undefined
     this.notifyChanged(sessionID)
+  }
+
+  private async disposeWedgedSettlingProc(
+    s: BridgeSession,
+    settlingProc: AcpProcess,
+    settlingGeneration: number,
+    settling: Promise<void>,
+  ): Promise<void> {
+    if (
+      !settlingProc ||
+      settlingProc.isClosed ||
+      s.proc !== settlingProc ||
+      s.startGeneration !== settlingGeneration ||
+      s.settlingPrompt !== settling
+    ) {
+      return
+    }
+    const wedgedAcpSid = s.acpSessionId
+    this.intentionallyDisposed.add(settlingProc)
+    this.activeProcs.delete(settlingProc)
+    this.clearBoundAcpState(s, { clearProc: true })
+    s.lastError =
+      "Previous Antigravity prompt did not settle in time; started a fresh session."
+    // Await the removal so the replacement session below never
+    // resumes the wedged id, even if storage is slow.
+    await this.runStorageRemove(s.sessionID)
+    await this.disposeSupersededProc(settlingProc)
+    this.releaseSessionLease(wedgedAcpSid, s)
+    if (s.settlingPrompt === settling) s.settlingPrompt = undefined
   }
 
   private finishTurnCleanStop(
@@ -2289,6 +2352,7 @@ export class SessionBridgeManager {
             (s) =>
               Boolean(s.activeTurn) ||
               (s.foregroundCount ?? 0) > 0 ||
+              (s.foregroundTurnCount ?? 0) > 0 ||
               Boolean(s.compactingPromise) ||
               Boolean(s.nativeUsagePromise),
           )
@@ -3420,37 +3484,83 @@ export class SessionBridgeManager {
   ): Promise<AcpElicitationResponse> {
     if (params.sessionId && params.sessionId !== s.acpSessionId) return { action: "cancel" }
     if (s.activeTurn) s.activeTurn.promptActivity = true
-    let bridged
+
+    // 1. Dedicated `ask_question` path (`qN` / `qN_other` schema): supports
+    //    both OpenCode native session forms and legacy `question` tool fallback.
+    let bridgedQuestions
     try {
-      bridged = elicitationToQuestions(params)
+      bridgedQuestions = elicitationToQuestions(params)
     } catch (err) {
       this.diag(s, "question bridge: failed to translate elicitation", err)
       return { action: "cancel" }
     }
-    if (!bridged) {
-      this.diag(s, "question bridge: declined unsupported elicitation form", undefined, {
+    if (bridgedQuestions) {
+      const turn = s.activeTurn
+      if (!turn || isTurnClosing(turn)) return { action: "cancel" }
+      const native = this.supportsSessionForms() && s.contextSnapshot?.tools[OPENCODE_QUESTION_TOOL]
+        ? await this.askSessionForm(s, turn, bridgedQuestions.fields)
+        : null
+      if (s.activeTurn !== turn || isTurnClosing(turn)) return { action: "cancel" }
+      // Only an unavailable form API or a failed creation can fall back. A
+      // dismissal or permission denial is final and must never prompt twice.
+      const answers = native === null
+        ? await this.askOpenCodeQuestions(s, bridgedQuestions.questions, params.toolCallId)
+        : native && formAnswers(bridgedQuestions.fields, native)
+      if (!answers) {
+        this.diag(s, "question bridge: question cancelled or unavailable")
+        return { action: "cancel" }
+      }
+      const content = bridgedQuestions.respond(answers)
+      if (!content) {
+        this.diag(s, "question bridge: no answers, cancelling elicitation")
+        return { action: "cancel" }
+      }
+      return { action: "accept", content }
+    }
+
+    // 2. General MCP Form Elicitation path: rendered via OpenCode's native
+    //    session form API (`string`/`number`/`integer`/`boolean`/`multiselect`).
+    //    Non-interactive agents (missing `question` tool) or legacy hosts
+    //    without session forms safely decline instead of degrading to plain text.
+    let genericForm
+    try {
+      genericForm = elicitationToForm(params)
+    } catch (err) {
+      this.diag(s, "elicitation bridge: failed to translate form schema", err)
+      return { action: "cancel" }
+    }
+    if (!genericForm) {
+      this.diag(s, "elicitation bridge: declined unsupported elicitation form", undefined, {
         mode: params.mode,
       })
       return { action: "decline" }
     }
     const turn = s.activeTurn
     if (!turn || isTurnClosing(turn)) return { action: "cancel" }
-    const native = this.supportsSessionForms() && s.contextSnapshot?.tools[OPENCODE_QUESTION_TOOL]
-      ? await this.askSessionForm(s, turn, bridged.fields)
-      : null
+    if (!this.supportsSessionForms() || !s.contextSnapshot?.tools[OPENCODE_QUESTION_TOOL]) {
+      this.diag(s, "elicitation bridge: declined MCP form because native session forms are unavailable")
+      return { action: "decline" }
+    }
+    const native = await this.askSessionForm(s, turn, genericForm.fields, {
+      title: genericForm.title,
+      metadata: genericForm.metadata,
+      permissionMetadata: { title: genericForm.title },
+      logPrefix: "elicitation bridge",
+    })
+    // Check turn close/interrupt race BEFORE interpreting `null` (create failure)
+    // vs `undefined` (dismissal/denial) so an interrupted turn always cancels.
     if (s.activeTurn !== turn || isTurnClosing(turn)) return { action: "cancel" }
-    // Only an unavailable form API or a failed creation can fall back. A
-    // dismissal or permission denial is final and must never prompt twice.
-    const answers = native === null
-      ? await this.askOpenCodeQuestions(s, bridged.questions, params.toolCallId)
-      : native && formAnswers(bridged.fields, native)
-    if (!answers) {
-      this.diag(s, "question bridge: question cancelled or unavailable")
+    if (native === null) {
+      this.diag(s, "elicitation bridge: declined MCP form after form.create failure")
+      return { action: "decline" }
+    }
+    if (!native) {
+      this.diag(s, "elicitation bridge: MCP form cancelled or denied")
       return { action: "cancel" }
     }
-    const content = bridged.respond(answers)
+    const content = genericForm.respond(native)
     if (!content) {
-      this.diag(s, "question bridge: no answers, cancelling elicitation")
+      this.diag(s, "elicitation bridge: invalid or incomplete MCP form answer, cancelling")
       return { action: "cancel" }
     }
     return { action: "accept", content }
@@ -3471,6 +3581,12 @@ export class SessionBridgeManager {
     s: BridgeSession,
     turn: ActiveTurn,
     fields: Form.Fields,
+    options?: {
+      readonly title?: string
+      readonly metadata?: Record<string, unknown>
+      readonly permissionMetadata?: Record<string, unknown>
+      readonly logPrefix?: string
+    },
   ): Promise<Form.Answer | undefined | null> {
     const form = this.ctx.session.form
     const run = s.runInLocation ?? Effect.runPromise
@@ -3498,7 +3614,7 @@ export class SessionBridgeManager {
           agent: (s.contextSnapshot?.agent ?? "build") as Agent.ID,
           action: OPENCODE_QUESTION_TOOL,
           resources: ["*"],
-          metadata: { tool: OPENCODE_QUESTION_TOOL },
+          metadata: { ...options?.permissionMetadata, tool: OPENCODE_QUESTION_TOOL },
         }), { signal: controller.signal })
       } catch {
         return undefined
@@ -3506,9 +3622,14 @@ export class SessionBridgeManager {
       if (controller.signal.aborted) return undefined
       try {
         await run(form.create({
-          id: formID, sessionID, title: "Questions", metadata: { kind: "question" }, fields,
+          id: formID,
+          sessionID,
+          title: options?.title ?? "Questions",
+          metadata: options?.metadata ?? { kind: "question" },
+          fields,
         }))
-      } catch {
+      } catch (err) {
+        this.diag(s, `${options?.logPrefix ?? "question bridge"}: form.create failed`, err)
         return null
       }
       created = true
@@ -4024,6 +4145,23 @@ export class SessionBridgeManager {
       return
     }
     if (turn.abortedOnApiError || turn.steered) return
+    // While handing off for steer or foreground compaction, ignore late
+    // assistant output or new native tool calls; only observe terminal
+    // updates for already-tracked relayed MCP calls so drain completes cleanly.
+    if (turn.handingOffSteer) {
+      if (kind === "tool_call" || kind === "tool_call_update") {
+        const callId = String(update.toolCallId ?? "")
+        if (callId && turn.relayedUpdateIds.has(callId)) {
+          const status = String(update.status ?? "")
+          if (turn.activeRelayedTools.has(callId) && isTerminalToolStatus(status)) {
+            turn.activeRelayedTools.delete(callId)
+            turn.toolContexts?.delete(callId)
+            this.onRelayedToolsChanged(s, turn)
+          }
+        }
+      }
+      return
+    }
 
     // Give streaming parent output priority; a progress part closes its text block.
     if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
@@ -4383,12 +4521,14 @@ export class SessionBridgeManager {
     s: BridgeSession,
     turn: ActiveTurn,
     matched?: ReadonlyMap<string, McpCallToolResult>,
+    preloadedContext?: readonly SessionMessage.Info[],
   ): Promise<void> {
     const missing = new Set([...turn.dispatchedCallIds].filter(
       (id) => !matched?.has(id) && !turn.pendingMcpCalls.get(id)?.hostResult,
     ))
     if (!missing.size) return
-    const contextMessages = await this.readSessionContext(s.sessionID)
+    const contextMessages =
+      preloadedContext !== undefined ? preloadedContext : await this.readSessionContext(s.sessionID)
     if (s.activeTurn !== turn || !Array.isArray(contextMessages)) return
     for (let i = contextMessages.length - 1; i >= 0; i--) {
       const msg = contextMessages[i]
@@ -4493,7 +4633,18 @@ export class SessionBridgeManager {
             return { stream: createDisposedStream() }
           }
         }
+        s.foregroundTurnCount = (s.foregroundTurnCount ?? 0) + 1
+        try {
         s.lastOpenCodeModelId = modelID
+
+        // If foreground compaction (Plan B) is currently draining this turn's
+        // relayed tools (or clearing `activeTurn` before running `/compact`),
+        // wait for the barrier first so we neither interrupt a draining turn
+        // nor race Plan B on `s.settlingPrompt` / `disposeWedgedSettlingProc`.
+        if (s.compactingPromise && (!s.activeTurn || s.activeTurn.handingOffSteer)) {
+          await waitForCompactingBarrier(s, options.abortSignal)
+          options.abortSignal?.throwIfAborted()
+        }
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         let continuingSteerSameSession = false
@@ -4628,6 +4779,13 @@ export class SessionBridgeManager {
         bridge.untrackWarmedIdle(sessionID)
 
         s.completedAcpTurn = undefined
+        // Wait for any in-flight native `/compact` or `/usage` command FIRST so
+        // we never race compaction on `s.settlingPrompt` or `acpSessionId`.
+        if (s.compactingPromise || s.nativeUsagePromise) {
+          await waitForCompactingBarrier(s, options.abortSignal)
+        }
+        options.abortSignal?.throwIfAborted()
+
         // A quota-cancelled prompt resolves asynchronously server-side; don't
         // fire a new prompt on the same live proc until the previous one has
         // settled. Bounded wait — a wedged proc is torn down instead.
@@ -4635,32 +4793,9 @@ export class SessionBridgeManager {
         const settlingProc = s.proc
         const settlingGeneration = s.startGeneration
         if (settling && (await awaitWithTimeout(settling, SETTLING_PROMPT_TIMEOUT_MS))) {
-          if (
-            settlingProc &&
-            !settlingProc.isClosed &&
-            s.proc === settlingProc &&
-            s.startGeneration === settlingGeneration &&
-            s.settlingPrompt === settling
-          ) {
-            const wedgedAcpSid = s.acpSessionId
-            bridge.intentionallyDisposed.add(settlingProc)
-            bridge.activeProcs.delete(settlingProc)
-            bridge.clearBoundAcpState(s, { clearProc: true })
-            s.lastError =
-              "Previous Antigravity prompt did not settle in time; started a fresh session."
-            // Await the removal so the replacement session below never
-            // resumes the wedged id, even if storage is slow.
-            await bridge.runStorageRemove(sessionID)
-            await bridge.disposeSupersededProc(settlingProc)
-            bridge.releaseSessionLease(wedgedAcpSid, s)
-            if (s.settlingPrompt === settling) s.settlingPrompt = undefined
+          if (settlingProc) {
+            await bridge.disposeWedgedSettlingProc(s, settlingProc, settlingGeneration, settling)
           }
-        }
-
-        // Wait for any in-flight native `/compact` or `/usage` command so the
-        // follow-up prompt never races on the same `acpSessionId`.
-        if (s.compactingPromise || s.nativeUsagePromise) {
-          await waitForCompactingBarrier(s, options.abortSignal)
         }
         options.abortSignal?.throwIfAborted()
 
@@ -4828,7 +4963,11 @@ export class SessionBridgeManager {
           if (hasUnsyncedAdoptedCompaction && !s.pendingNativeCompact) {
             bridge.diag(s, "syncing native /compact for belatedly adopted OpenCode background compaction")
           }
-          const deferredOutcome = await runNativeCompact(bridge.compactionHost, s, { modelID, variant })
+          const deferredOutcome = await runNativeCompact(bridge.compactionHost, s, {
+            modelID,
+            variant,
+            allowDuringForegroundTurn: true,
+          })
           options.abortSignal?.throwIfAborted()
           if (deferredOutcome.unsupported) {
             await bridge.softResetForHandoff(sessionID)
@@ -5257,6 +5396,9 @@ export class SessionBridgeManager {
         } finally {
           if (s.startupSteers === startupSteers) s.startupSteers = undefined
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
+        }
+        } finally {
+          s.foregroundTurnCount = Math.max(0, (s.foregroundTurnCount ?? 1) - 1)
         }
       },
     }

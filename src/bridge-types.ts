@@ -77,17 +77,36 @@ export interface CompactSessionOptions {
    */
   readonly adoptedSummary?: string
   /**
+   * True when another compaction hook already populated `input.result` (even
+   * with an empty summary string, e.g. a native provider replacement window).
+   */
+  readonly hasExistingResult?: boolean
+  /**
    * True when the compaction input messages contain unseen non-ACP assistant
    * turns since the last ACP turn, meaning any existing `acpSessionId` has
    * diverged and must rotate via handoff instead of running native `/compact`.
    */
   readonly hasUnseenNonAcpHistory?: boolean
+  /**
+   * Raw `input.messages` passed to OpenCode's `compaction` hook (`@opencode/ai`
+   * `SessionRequestMessage[]`). Used to distinguish speculative background
+   * `precompute` (which slices messages before the latest measured assistant)
+   * from committed foreground compaction, and as a fallback tool-result source.
+   */
+  readonly inputMessages?: readonly unknown[]
 }
 
 export interface CompactSessionResult {
   readonly summary: string
   readonly compactedNative: boolean
   readonly deferred?: boolean
+  /**
+   * True when a speculative background `precompute` fired while a turn was
+   * active or starting and no other plugin supplied a summary. The `compaction`
+   * hook exits via `Effect.interrupt` so OpenCode silently discards the fiber
+   * instead of caching a fallback summary and poisoning future idle/auto turns.
+   */
+  readonly abortedBackground?: boolean
 }
 
 export class PluginDisposedError extends Error {
@@ -450,6 +469,12 @@ export interface BridgeSession {
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
   /**
+   * Primary `doStream()` invocations currently executing (including pre-`activeTurn`
+   * setup and continuation/steer handling), distinct from `foregroundCount` which
+   * also counts native `/compact` and `/usage`.
+   */
+  foregroundTurnCount?: number
+  /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
    * Compared against the live snapshot in `ensureAcpSession` so a warmed
@@ -578,6 +603,8 @@ export interface BridgeSession {
    * `compactSession()` already ran native `/compact` or rotated the session.
    */
   unobservedCompactionDeferred?: boolean
+  /** Monotonic counter bumped by `handleInterrupt` so in-flight compaction bails out cleanly. */
+  interruptGeneration?: number
   /** Timestamp of the last failed native `/compact` attempt (for backoff). */
   lastNativeCompactFailedAt?: number
 }

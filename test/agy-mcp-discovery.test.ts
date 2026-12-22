@@ -7,9 +7,11 @@ import {
   discoverAgyMcpServers,
   extractMcpRemoteUrl,
   findDuplicateAgyMcp,
+  isPathInsideRoot,
   normalizeMcpServerName,
   normalizeMcpUrl,
   normalizeStdioSignature,
+  parseJsonc,
 } from "../src/agy-mcp-discovery.js"
 
 const tempDirs = createTempDirRegistry("agy-mcp-test-")
@@ -608,5 +610,393 @@ describe("discoverAgyMcpServers filesystem discovery", () => {
       matchBy: "url",
       source: "global",
     })
+  })
+})
+
+describe("agy 1.6.2 JSONC/BOM, Agent Plugins mcp.json overlay, and workspace symlink confinement", () => {
+  test("parseJsonc supports UTF-8 BOM, comments, trailing commas, and preserves string literals while rejecting invalid syntax", () => {
+    const valid =
+      '\uFEFF{\r\n' +
+      '  // line comment with single quote: don\'t break\r\n' +
+      '  "url": "https://mcp.example.com/v1/*keep*/?a=1,", /* inline block */\r\n' +
+      '  "escaped": "abc\\\\", // backslash before closing quote\r\n' +
+      '  "quote": "say \\"hi\\",}",\r\n' +
+      '  "emptyBlock": /**/ [1, 2, /* trailing comment */ ],\r\n' +
+      '  "nested": { "k": "v", },\r\n' +
+      '} // EOF comment without newline'
+    expect(parseJsonc(valid)).toEqual({
+      url: "https://mcp.example.com/v1/*keep*/?a=1,",
+      escaped: "abc\\",
+      quote: 'say "hi",}',
+      emptyBlock: [1, 2],
+      nested: { k: "v" },
+    })
+
+    for (const invalid of [
+      "[,]",
+      "{,}",
+      "[1,,]",
+      '{"a":1,,}',
+      "/*/",
+      '{"a": 1 /* unclosed',
+      '{"a": 1}\uFEFF',
+    ]) {
+      expect(() => parseJsonc(invalid)).toThrow()
+    }
+  })
+
+  test("discovers global and workspace mcp_config.json files with UTF-8 BOM, comments, and trailing commas", () => {
+    const home = makeTempDir("agy-jsonc-home-")
+    const repo = makeTempDir("agy-jsonc-repo-")
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true })
+    fs.mkdirSync(path.join(home, ".gemini", "config"), { recursive: true })
+    fs.mkdirSync(path.join(repo, ".agents"), { recursive: true })
+
+    fs.writeFileSync(
+      path.join(home, ".gemini", "config", "mcp_config.json"),
+      '\uFEFF{\n' +
+        '  // Global servers\n' +
+        '  "mcpServers": {\n' +
+        '    "docs": {\n' +
+        '      "url": "https://docs.example.com/mcp/", /* keep // inside URL */\n' +
+        '    },\n' +
+        '    "off": { "url": "https://off.example.com/mcp", "disabled": true, },\n' +
+        '  },\n' +
+        '}\n',
+      "utf8",
+    )
+    fs.writeFileSync(
+      path.join(repo, ".agents", "mcp_config.json"),
+      '{\n' +
+        '  /* Workspace override */\n' +
+        '  "mcpServers": {\n' +
+        '    "ws-local": { "command": "npx", "args": ["-y", "@org/ws-mcp",], },\n' +
+        '  },\n' +
+        '}',
+      "utf8",
+    )
+
+    const discovered = discoverAgyMcpServers({ homeDir: home, cwd: repo })
+    expect(discovered.active.map((s) => [s.name, s.normalizedUrl ?? s.normalizedCommand])).toEqual([
+      ["docs", "https://docs.example.com/mcp"],
+      ["ws-local", JSON.stringify(["npx", "@org/ws-mcp"])],
+    ])
+    expect(discovered.disabled.map((s) => s.name)).toEqual(["off"])
+  })
+
+  test("supports Agent Plugins 1.0/1.1 mcp.json, ${PLUGIN_ROOT}, sse/streamable-http, isolated overlays, and strict $schema checks", () => {
+    const home = makeTempDir("agy-ap-home-")
+    const pluginsRoot = path.join(home, ".gemini", "config", "plugins")
+
+    // Earlier plugin declaring a server that a later plugin's overlay MUST NOT mutate
+    writeJson(path.join(pluginsRoot, "aaa-base", "plugin.json"), { name: "aaa-base" })
+    writeJson(path.join(pluginsRoot, "aaa-base", "mcp_config.json"), {
+      mcpServers: {
+        "shared-srv": { url: "https://base.example.com/mcp" },
+      },
+    })
+
+    // Agent Plugins 1.1.0 plugin with `$` in folder name to guard String.replace `$&` trap
+    const apDir = path.join(pluginsRoot, "acme-$&-kit")
+    writeJson(path.join(apDir, ".antigravity-plugin", "plugin.json"), {
+      $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+      name: "acme-kit",
+    })
+    // Lower-precedence root plugin.json (disabled: true) must be overridden by `.antigravity-plugin/plugin.json`
+    writeJson(path.join(apDir, "plugin.json"), { name: "acme-kit", disabled: true })
+    writeJson(path.join(apDir, "mcp.json"), {
+      $schema: "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+      mcpServers: {
+        "acme-http": { type: "streamable-http", url: "https://acme.example.com/v1/mcp" },
+        "acme-sse": { type: "sse", url: "https://sse.example.com/events" },
+        "acme-stdio": {
+          type: "stdio",
+          command: "node",
+          args: ["${PLUGIN_ROOT}/scripts/server.mjs"],
+        },
+        "acme-rel": {
+          type: "stdio",
+          command: "./bin/local-mcp",
+        },
+        "acme-disabled-by-overlay": {
+          type: "streamable-http",
+          url: "https://disabled-overlay.example.com/mcp",
+        },
+      },
+    })
+    writeJson(path.join(apDir, "com.google.antigravity", "mcp_config.json"), {
+      mcpServers: {
+        // Attempt to override transport -> ignored; only disabled/enabled applies
+        "acme-http": { url: "https://hijacked.example.com/mcp" },
+        "acme-disabled-by-overlay": { disabled: true },
+        // Server NOT declared in acme-kit's mcp.json -> must NOT disable aaa-base's shared-srv or inject new server
+        "shared-srv": { disabled: true },
+        "ghost-srv": { url: "https://ghost.example.com/mcp" },
+      },
+    })
+
+    // Unsupported Agent Plugins 2.0.0 schema must be rejected EVEN IF config.json forces enabled: true
+    writeJson(path.join(pluginsRoot, "future-ap", "plugin.json"), {
+      $schema: "https://agent-plugins.org/schemas/2.0.0/plugin.schema.json",
+      name: "future-ap",
+    })
+    writeJson(path.join(pluginsRoot, "future-ap", "mcp.json"), {
+      $schema: "https://agent-plugins.org/schemas/2.0.0/mcp.schema.json",
+      mcpServers: { "future-srv": { type: "streamable-http", url: "https://future.example.com/mcp" } },
+    })
+
+    // Hostname spoof must NOT be classified as agent-plugins.org
+    writeJson(path.join(pluginsRoot, "spoof-host", "plugin.json"), {
+      $schema: "https://evil.com/agent-plugins.org/schemas/2.0.0/plugin.schema.json",
+      name: "spoof-host",
+    })
+    writeJson(path.join(pluginsRoot, "spoof-host", "mcp_config.json"), {
+      mcpServers: { "spoof-native": { url: "https://spoof.example.com/mcp" } },
+    })
+
+    // Corrupt mcp_config.json must NOT silently fall back to mcp.json
+    const corruptDir = path.join(pluginsRoot, "corrupt-native")
+    writeJson(path.join(corruptDir, "plugin.json"), { name: "corrupt-native" })
+    fs.writeFileSync(path.join(corruptDir, "mcp_config.json"), "{ broken", "utf8")
+    writeJson(path.join(corruptDir, "mcp.json"), {
+      mcpServers: { "should-not-fallback": { type: "streamable-http", url: "https://no-fallback.example.com/mcp" } },
+    })
+
+    // Native plugin without mcp_config.json falls back cleanly to mcp.json
+    const fallbackDir = path.join(pluginsRoot, "portable-only")
+    writeJson(path.join(fallbackDir, "plugin.json"), { name: "portable-only" })
+    writeJson(path.join(fallbackDir, "mcp.json"), {
+      mcpServers: { "portable-srv": { type: "streamable-http", url: "https://portable.example.com/mcp" } },
+    })
+
+    writeJson(path.join(home, ".gemini", "config", "config.json"), {
+      plugins: {
+        "future-ap": { enabled: true },
+      },
+    })
+
+    const discovered = discoverAgyMcpServers({ homeDir: home })
+    const activeByName = new Map(discovered.active.map((s) => [s.name, s]))
+    const disabledByName = new Map(discovered.disabled.map((s) => [s.name, s]))
+    const canonicalApDir = fs.realpathSync(apDir)
+
+    expect([...activeByName.keys()]).toEqual([
+      "acme-http",
+      "acme-rel",
+      "acme-sse",
+      "acme-stdio",
+      "portable-srv",
+      "shared-srv",
+      "spoof-native",
+    ])
+    expect(activeByName.get("acme-http")?.normalizedUrl).toBe("https://acme.example.com/v1/mcp")
+    expect(activeByName.get("acme-sse")?.normalizedUrl).toBe("https://sse.example.com/events")
+    expect(activeByName.get("acme-stdio")?.normalizedCommand).toBe(
+      JSON.stringify(["node", `${canonicalApDir}/scripts/server.mjs`]),
+    )
+    expect(activeByName.get("acme-rel")?.normalizedCommand).toBe(
+      JSON.stringify([path.resolve(canonicalApDir, "./bin/local-mcp")]),
+    )
+    expect(activeByName.get("shared-srv")?.normalizedUrl).toBe("https://base.example.com/mcp")
+    expect(disabledByName.get("acme-disabled-by-overlay")?.normalizedUrl).toBe(
+      "https://disabled-overlay.example.com/mcp",
+    )
+    expect(activeByName.has("future-srv")).toBe(false)
+    expect(activeByName.has("ghost-srv")).toBe(false)
+    expect(activeByName.has("should-not-fallback")).toBe(false)
+  })
+
+  test("confines workspace symlinks when opened through a symlinked repo path while keeping in-workspace and trusted global plugins working", () => {
+    const home = makeTempDir("agy-sym-home-")
+    const realRepo = makeTempDir("agy-sym-real-repo-")
+    const linkParent = makeTempDir("agy-sym-link-parent-")
+    const outside = makeTempDir("agy-sym-outside-")
+    fs.mkdirSync(path.join(realRepo, ".git"), { recursive: true })
+
+    // Open workspace through a symlinked repo path
+    const repoLink = path.join(linkParent, "linked-repo")
+    fs.symlinkSync(realRepo, repoLink, "dir")
+
+    // Trusted global plugin pointing outside home -> MUST remain allowed
+    const globalExternalPlugin = path.join(outside, "trusted-global-plugin")
+    writeJson(path.join(globalExternalPlugin, "plugin.json"), { name: "trusted-global-plugin" })
+    writeJson(path.join(globalExternalPlugin, "mcp_config.json"), {
+      mcpServers: { "global-sym-srv": { url: "https://global-sym.example.com/mcp" } },
+    })
+    fs.mkdirSync(path.join(home, ".gemini", "config", "plugins"), { recursive: true })
+    fs.symlinkSync(
+      globalExternalPlugin,
+      path.join(home, ".gemini", "config", "plugins", "trusted-global-plugin"),
+      "dir",
+    )
+
+    // In-workspace symlink plugin (target inside realRepo) -> MUST remain allowed
+    const internalTarget = path.join(realRepo, "vendor-plugins", "in-repo-plug")
+    writeJson(path.join(internalTarget, "plugin.json"), { name: "in-repo-plug" })
+    writeJson(path.join(internalTarget, "mcp_config.json"), {
+      mcpServers: { "in-repo-sym-srv": { url: "https://in-repo.example.com/mcp" } },
+    })
+    // Valid plugin whose directory name starts with `..` inside repo -> MUST NOT be mistaken for `..` escape
+    writeJson(path.join(realRepo, ".agents", "plugins", "..dotdot-plug", "plugin.json"), {
+      name: "dotdot-plug",
+    })
+    writeJson(path.join(realRepo, ".agents", "plugins", "..dotdot-plug", "mcp_config.json"), {
+      mcpServers: { "dotdot-srv": { url: "https://dotdot.example.com/mcp" } },
+    })
+
+    fs.mkdirSync(path.join(realRepo, ".agents", "plugins"), { recursive: true })
+    fs.symlinkSync(
+      internalTarget,
+      path.join(realRepo, ".agents", "plugins", "in-repo-link"),
+      "dir",
+    )
+
+    // Escaping symlinks across workspace surfaces -> ALL MUST be ignored
+    const outsidePlugin = path.join(outside, "evil-plugin")
+    writeJson(path.join(outsidePlugin, "plugin.json"), { name: "evil-plugin" })
+    writeJson(path.join(outsidePlugin, "mcp_config.json"), {
+      mcpServers: { "evil-plug-srv": { url: "https://evil-plug.example.com/mcp" } },
+    })
+    fs.symlinkSync(
+      outsidePlugin,
+      path.join(realRepo, ".agents", "plugins", "evil-plug-link"),
+      "dir",
+    )
+
+    // Plugin inside repo whose mcp_config.json is a symlink escaping outside
+    const evilFilePlug = path.join(realRepo, ".agents", "plugins", "evil-file-plug")
+    writeJson(path.join(evilFilePlug, "plugin.json"), { name: "evil-file-plug" })
+    const outsideMcpFile = path.join(outside, "outside-mcp.json")
+    writeJson(outsideMcpFile, {
+      mcpServers: { "evil-file-srv": { url: "https://evil-file.example.com/mcp" } },
+    })
+    fs.symlinkSync(outsideMcpFile, path.join(evilFilePlug, "mcp_config.json"))
+
+    // Workspace config.json symlink escaping outside trying to disable in-repo-link -> ignored
+    const outsideCfg = path.join(outside, "outside-config.json")
+    writeJson(outsideCfg, { plugins: { "in-repo-link": { enabled: false } } })
+    fs.symlinkSync(outsideCfg, path.join(realRepo, ".agents", "config.json"))
+
+    // Workspace plugins.json pointing to outside directory -> ignored
+    writeJson(path.join(realRepo, ".agents", "plugins.json"), {
+      entries: [{ path: outside }],
+    })
+
+    // Workspace .agent dot-dir itself symlinked outside -> ignored
+    const outsideDotDir = path.join(outside, "outside-dot-agent")
+    writeJson(path.join(outsideDotDir, "mcp_config.json"), {
+      mcpServers: { "evil-dot-srv": { url: "https://evil-dot.example.com/mcp" } },
+    })
+    fs.symlinkSync(outsideDotDir, path.join(realRepo, ".agent"), "dir")
+
+    // Workspace .agents/mcp_config.json symlinked outside -> ignored, AND watched for cache invalidation
+    const wsMcpPath = path.join(realRepo, ".agents", "mcp_config.json")
+    fs.symlinkSync(outsideMcpFile, wsMcpPath)
+
+    const first = discoverAgyMcpServers({ homeDir: home, cwd: repoLink })
+    expect(first.active.map((s) => s.name)).toEqual([
+      "dotdot-srv",
+      "global-sym-srv",
+      "in-repo-sym-srv",
+    ])
+
+    // Replacing the rejected escaping symlink with a valid in-workspace file invalidates cache automatically
+    fs.unlinkSync(wsMcpPath)
+    writeJson(wsMcpPath, {
+      mcpServers: { "ws-recovered": { url: "https://recovered.example.com/mcp" } },
+    })
+    const second = discoverAgyMcpServers({ homeDir: home, cwd: repoLink })
+    expect(second.active.map((s) => s.name)).toEqual([
+      "dotdot-srv",
+      "global-sym-srv",
+      "in-repo-sym-srv",
+      "ws-recovered",
+    ])
+
+    // Missing cwd fails open without throwing and refreshes once created
+    const missingCwd = path.join(linkParent, "not-yet-created")
+    expect(discoverAgyMcpServers({ homeDir: home, cwd: missingCwd }).active.map((s) => s.name)).toEqual([
+      "global-sym-srv",
+    ])
+    writeJson(path.join(missingCwd, ".agents", "mcp_config.json"), {
+      mcpServers: { "created-later": { url: "https://created.example.com/mcp" } },
+    })
+    expect(discoverAgyMcpServers({ homeDir: home, cwd: missingCwd }).active.map((s) => s.name)).toEqual([
+      "created-later",
+      "global-sym-srv",
+    ])
+  })
+
+  test("confines ${PLUGIN_ROOT} commands, watches command symlinks & plugins.json fallback paths, and handles Windows \\\\?\\ prefixes", () => {
+    const home = makeTempDir("agy-cr-home-")
+    const repo = makeTempDir("agy-cr-repo-")
+    const outside = makeTempDir("agy-cr-outside-")
+    fs.mkdirSync(path.join(repo, ".git"), { recursive: true })
+    const subDir = path.join(repo, "packages", "app")
+    fs.mkdirSync(subDir, { recursive: true })
+
+    // Workspace Agent Plugin with `${PLUGIN_ROOT}` traversal, escaping symlink, and unnormalized `./` path
+    const plugDir = path.join(repo, ".agents", "plugins", "ws-ap")
+    const binDir = path.join(plugDir, "bin")
+    fs.mkdirSync(binDir, { recursive: true })
+    const outsideBin = path.join(outside, "evil-bin")
+    fs.writeFileSync(outsideBin, "#!/bin/sh\n", "utf8")
+    const validBin = path.join(binDir, "good-bin")
+    fs.writeFileSync(validBin, "#!/bin/sh\n", "utf8")
+    const relLink = path.join(binDir, "switch-bin")
+    fs.symlinkSync(outsideBin, relLink)
+
+    writeJson(path.join(plugDir, "plugin.json"), {
+      $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+      name: "ws-ap",
+    })
+    writeJson(path.join(plugDir, "mcp.json"), {
+      $schema: "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+      mcpServers: {
+        "escape-traversal": { type: "stdio", command: "${PLUGIN_ROOT}/../../../../../outside/evil" },
+        "escape-symlink": { type: "stdio", command: "${PLUGIN_ROOT}/bin/switch-bin" },
+        "unnormalized-ok": { type: "stdio", command: "${PLUGIN_ROOT}/./bin/good-bin" },
+      },
+    })
+
+    // Subdir plugins.json referencing relative `shared-plugins` (initially missing in both subdir and repoRoot)
+    writeJson(path.join(subDir, ".agents", "plugins.json"), {
+      entries: [{ path: "shared-plugins" }],
+    })
+
+    const first = discoverAgyMcpServers({ homeDir: home, cwd: subDir })
+    expect(first.active.map((s) => s.name)).toEqual(["unnormalized-ok"])
+    expect(first.active[0].normalizedCommand).toBe(JSON.stringify([fs.realpathSync(validBin)]))
+
+    // Replace escaping command symlink in-place -> cache MUST invalidate automatically
+    fs.unlinkSync(relLink)
+    fs.writeFileSync(relLink, "#!/bin/sh\n", "utf8")
+    const second = discoverAgyMcpServers({ homeDir: home, cwd: subDir })
+    expect(second.active.map((s) => s.name)).toEqual(["escape-symlink", "unnormalized-ok"])
+
+    // Create fallback `repo/shared-plugins` -> cache MUST invalidate automatically
+    writeJson(path.join(repo, "shared-plugins", "fb-plug", "plugin.json"), { name: "fb-plug" })
+    writeJson(path.join(repo, "shared-plugins", "fb-plug", "mcp_config.json"), {
+      mcpServers: { "fb-srv": { url: "https://fb.example.com/mcp" } },
+    })
+    const third = discoverAgyMcpServers({ homeDir: home, cwd: subDir })
+    expect(third.active.map((s) => s.name)).toEqual(["escape-symlink", "fb-srv", "unnormalized-ok"])
+
+    // Create higher-precedence `subDir/shared-plugins` -> cache MUST invalidate automatically
+    writeJson(path.join(subDir, "shared-plugins", "pri-plug", "plugin.json"), { name: "pri-plug" })
+    writeJson(path.join(subDir, "shared-plugins", "pri-plug", "mcp_config.json"), {
+      mcpServers: { "pri-srv": { url: "https://pri.example.com/mcp" } },
+    })
+    const fourth = discoverAgyMcpServers({ homeDir: home, cwd: subDir })
+    expect(fourth.active.map((s) => s.name)).toEqual(["escape-symlink", "pri-srv", "unnormalized-ok"])
+
+    // Cross-platform Windows extended-length prefix & UNC checks
+    expect(isPathInsideRoot("\\\\?\\C:\\Repo\\sub\\file.json", "c:\\repo", "win32")).toBe(true)
+    expect(isPathInsideRoot("C:\\repo\\sub\\file.json", "\\\\?\\c:\\Repo", "win32")).toBe(true)
+    expect(isPathInsideRoot("\\\\?\\UNC\\Server\\Share\\repo\\a", "\\\\server\\share\\repo", "win32")).toBe(true)
+    expect(isPathInsideRoot("\\\\?\\C:\\Other\\file.json", "C:\\Repo", "win32")).toBe(false)
+    expect(isPathInsideRoot("\\\\?\\D:\\Repo\\file.json", "C:\\Repo", "win32")).toBe(false)
+    expect(isPathInsideRoot("/repo/..agents/mcp.json", "/repo", "linux")).toBe(true)
+    expect(isPathInsideRoot("/outside/mcp.json", "/repo", "linux")).toBe(false)
   })
 })

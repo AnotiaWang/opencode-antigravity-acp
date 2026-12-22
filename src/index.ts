@@ -418,37 +418,50 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Delegate compaction to the bridge: runs `agy acp`'s native `/compact`
-      // when supported (`agy >= 1.3.5` / `available_commands_update`), defers
-      // mid-turn relay compactions until turn stop while suppressing overflow
-      // loops, and rotates older `agy` sessions cleanly via handoff.
+      // Delegate compaction to the bridge:
+      // - Plan A: aborts speculative background `precompute` via `Effect.interrupt`
+      //   when an ACP turn is active/starting so OpenCode never caches a local
+      //   fallback summary over future idle/auto turns.
+      // - Plan B: on proven foreground compaction at a paused Code Mode relay
+      //   boundary, drains completed tool results, cancels the paused prompt,
+      //   and runs native `/compact` synchronously.
+      // - Idle / fallback: runs `agy acp`'s native `/compact` (`agy >= 1.3.5` /
+      //   `available_commands_update`) or rotates older sessions cleanly via handoff.
       yield* ctx.session.hook(
         "compaction",
         (input) =>
-          Effect.promise(async () => {
+          Effect.gen(function* () {
             const existingSummary = input.result
-            const nonNotice = (input.messages as any[]).filter(
+            const rawMessages = input.messages as any[]
+            const nonNotice = rawMessages.filter(
               (m) => m?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
             )
             const messagesForCompaction =
-              nonNotice.length > 0 ? nonNotice : (input.messages as any[])
+              nonNotice.length > 0 ? nonNotice : rawMessages
             const fallbackSummary = buildLocalCompactionSummary(messagesForCompaction)
             // Side effects must run even when another plugin already supplied
             // the summary: agy still needs native `/compact` so its trajectory
             // really compacts, and the bridge re-baselines host instructions
             // afterwards. Keep the other plugin's summary when present.
-            const res = await bridge.compactSession(String(input.sessionID), {
-              modelID: input.model?.id ? String(input.model.id) : undefined,
-              variant: input.model?.variant ? String(input.model.variant) : undefined,
-              fallbackSummary,
-              adoptedSummary:
-                existingSummary && typeof existingSummary.summary === "string"
-                  ? existingSummary.summary
-                  : undefined,
-              hasUnseenNonAcpHistory: hasUnseenNonAcpAssistantHistory(
-                messagesForCompaction as any,
-              ),
-            })
+            const res = yield* Effect.promise(() =>
+              bridge.compactSession(String(input.sessionID), {
+                modelID: input.model?.id ? String(input.model.id) : undefined,
+                variant: input.model?.variant ? String(input.model.variant) : undefined,
+                fallbackSummary,
+                adoptedSummary:
+                  existingSummary && typeof existingSummary.summary === "string"
+                    ? existingSummary.summary
+                    : undefined,
+                hasExistingResult: Boolean(existingSummary),
+                hasUnseenNonAcpHistory: hasUnseenNonAcpAssistantHistory(
+                  messagesForCompaction as any,
+                ),
+                inputMessages: rawMessages,
+              }),
+            )
+            if (res.abortedBackground) {
+              return yield* Effect.interrupt
+            }
             if (!existingSummary) {
               input.result = {
                 summary: res.summary,

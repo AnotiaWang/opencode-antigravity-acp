@@ -202,3 +202,91 @@ describe("extractCompactionCheckpointFingerprints", () => {
     expect(fpA).not.toEqual(fpB)
   })
 })
+
+describe("post-compaction tool-tail thin prompt guard (Plan B)", () => {
+  const toolCallAssistant = {
+    role: "assistant" as const,
+    content: [{ type: "tool-call" as const, toolCallId: "call_1", toolName: "execute", input: {} }],
+  }
+  const toolResultMsg = {
+    role: "tool" as const,
+    content: [
+      {
+        type: "tool-result" as const,
+        toolCallId: "call_1",
+        toolName: "execute",
+        output: { type: "text" as const, value: "ok" },
+      },
+    ],
+  }
+  const mediaCarrier: UserMessage = {
+    role: "user",
+    content: [
+      { type: "text", text: "Attached media from tool result:" },
+      { type: "file", mediaType: "image/png", data: "iVBORw0KGgo=" },
+    ],
+  }
+  const systemUpdate: UserMessage = {
+    role: "user",
+    content: [{ type: "text", text: "<system-update>\nContext updated.\n</system-update>" }],
+  }
+
+  test("returns Continue. instead of replaying stale user turn when kept history ends with assistant/tool", () => {
+    const blocks = buildThinAcpPromptBlocks(
+      [
+        user(checkpoint("[User]: Old task")),
+        user("Old task"),
+        toolCallAssistant,
+        toolResultMsg,
+      ],
+      { stripCompactionCheckpoint: true },
+    )
+    expect(blocks).toEqual([{ type: "text", text: "Continue." }])
+  })
+
+  test("skips trailing synthetic tool-result media carrier and system updates without replaying image", () => {
+    const blocksMediaOnly = buildThinAcpPromptBlocks(
+      [
+        user(checkpoint("[User]: Old task")),
+        toolCallAssistant,
+        toolResultMsg,
+        mediaCarrier,
+      ],
+      { stripCompactionCheckpoint: true },
+    )
+    expect(blocksMediaOnly).toEqual([{ type: "text", text: "Continue." }])
+
+    const blocksMediaAndSys = buildThinAcpPromptBlocks(
+      [
+        user(checkpoint("[User]: Old task")),
+        toolCallAssistant,
+        toolResultMsg,
+        mediaCarrier,
+        systemUpdate,
+      ],
+      { stripCompactionCheckpoint: true },
+    )
+    expect(blocksMediaAndSys).toEqual([{ type: "text", text: "Continue." }])
+
+    // Even without stripCompactionCheckpoint, a standalone media carrier must not be re-sent as human input
+    const blocksFresh = buildThinAcpPromptBlocks(
+      [toolCallAssistant, toolResultMsg, mediaCarrier],
+      { stripCompactionCheckpoint: false },
+    )
+    expect(blocksFresh).toEqual([{ type: "text", text: "Continue." }])
+  })
+
+  test("preserves genuine trailing human steer after tool-result media carrier", () => {
+    const blocks = buildThinAcpPromptBlocks(
+      [
+        user(checkpoint("[User]: Old task")),
+        toolCallAssistant,
+        toolResultMsg,
+        mediaCarrier,
+        user("Now inspect the screenshot"),
+      ],
+      { stripCompactionCheckpoint: true },
+    )
+    expect(blocks).toEqual([{ type: "text", text: "Now inspect the screenshot" }])
+  })
+})
