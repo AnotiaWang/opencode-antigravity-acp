@@ -14,6 +14,7 @@ import {
   formatQuotaPercent,
   formatResetCountdown,
   formatTokenCount,
+  formatUpdatedAgo,
   formatWindowLabel,
   quotaTone,
 } from "../gui/format.js"
@@ -117,6 +118,17 @@ describe("gui format helpers", () => {
     expect(formatQuotaGroupName("Gemini Models")).toBe("Gemini 模型")
     expect(formatQuotaGroupName("Claude and GPT models")).toBe("Claude 与 GPT 模型")
     expect(formatQuotaGroupName("Other pool")).toBe("Other pool")
+  })
+
+  test("formatUpdatedAgo renders relative update timestamps", () => {
+    const now = Date.parse("2026-12-20T12:00:00Z")
+    expect(formatUpdatedAgo(null, now)).toBeNull()
+    expect(formatUpdatedAgo(undefined, now)).toBeNull()
+    expect(formatUpdatedAgo(0, now)).toBeNull()
+    expect(formatUpdatedAgo(now - 15_000, now)).toBe("刚刚更新")
+    expect(formatUpdatedAgo(now - 5 * 60_000, now)).toBe("5 分钟前更新")
+    expect(formatUpdatedAgo(now - 2 * 60 * 60_000, now)).toBe("2 小时前更新")
+    expect(formatUpdatedAgo(now - 3 * 24 * 60 * 60_000, now)).toBe("3 天前更新")
   })
 
   test("mode option tables stay aligned with the RPC schema", () => {

@@ -1,6 +1,9 @@
 // Antigravity ACP GUI plugin for OpenCode Desktop (Psychoscript / Rune, contract 1.22).
-// Restores the composer "ACP" pill and its popover for the server part (`src/index.ts`),
-// talking to its registered `antigravity-acp` RPC. No build step: `gui/` is loaded directly.
+// Styled and structured to match OpenCode Desktop 2.6.7's native chrome & surface division:
+//   - Compact composer pill + quick-controls popover (never overflows viewport; native segmented
+//     tracks, switches, hairline dividers, context progress ring, and quiet quota summary)
+//   - Dedicated Antigravity Usage modal dialog (matching OpenCode's built-in Usage dialog)
+//   - Command Palette actions (/agy-reset, /agy-reload, and Antigravity Quota dialog)
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
 const {
@@ -21,13 +24,236 @@ const {
   formatResetCountdown,
   formatQuotaGroupName,
   quotaTone,
+  formatUpdatedAgo,
 } = require("./format.js")
+
+// ---------------------------------------------------------------------------
+// Frozen OpenCode 2.6.7 native chrome typography & layout constants
+// (Matches OpenCode Desktop's built-in details, usage, goal, and context plugins)
+// ---------------------------------------------------------------------------
+
+const LINE = Object.freeze({ size: 13, weight: "regular", lineHeight: 16, tracking: -0.04 })
+const LINE_MED = Object.freeze({ size: 13, weight: "medium", lineHeight: 16, tracking: -0.04 })
+const SUB = Object.freeze({ size: 12, weight: "regular", lineHeight: 16, tracking: -0.02 })
+const SUB_MED = Object.freeze({ size: 12, weight: "medium", lineHeight: 16, tracking: -0.02 })
+const MICRO = Object.freeze({ size: 11, weight: "regular", lineHeight: 14, tracking: 0.01 })
+const TAG_TEXT = Object.freeze({ size: 11, weight: "medium", lineHeight: 12, tracking: 0.02, noWrap: true })
+
+const HAIRLINE = Object.freeze({ w: "full", h: 0.5, fill: "border-base" })
+const HAIRLINE_WEAK = Object.freeze({ w: "full", h: 0.5, fill: "border-weak" })
+const DOT_BOX = Object.freeze({ w: 3, h: 3, center: true, shrink: false })
+const INLINE_DOT = Object.freeze({ w: 1.5, h: 1.5, radius: 0.75, fill: "icon-weak" })
+const STATUS_DOT = Object.freeze({ w: 6, h: 6, radius: 3, shrink: false })
+const STATUS_RING = Object.freeze({ w: 6, h: 6, radius: 3, borderWidth: 1, shrink: false })
+const ICON_SM = Object.freeze({ size: 14, color: "icon-weak", shrink: false })
+const ICON_MD = Object.freeze({ size: 15, color: "icon-weak", shrink: false })
+
+const SEGMENT_TRACK = Object.freeze({
+  role: "group",
+  w: "full",
+  pad: 2,
+  gap: 2,
+  radius: 7,
+  fill: "surface-2",
+})
+
+const MCP_ROW_STYLE = Object.freeze({
+  w: "full",
+  minH: 28,
+  px: 6,
+  py: 3,
+  gap: 8,
+  align: "center",
+  radius: 5,
+  hoverTransition: "instant",
+})
+
+const FOOTER_ACTION = Object.freeze({
+  role: "button",
+  h: 26,
+  px: 8,
+  gap: 6,
+  align: "center",
+  radius: 5,
+  hover: "surface-hover",
+  press: "surface-press",
+  hoverTransition: "instant",
+})
+
+// Proportional flex weights so 4-character Chinese labels ("接受编辑") never truncate in 320pt popovers.
+const MODE_WEIGHTS = Object.freeze({
+  turbo: 1.08,
+  auto: 0.88,
+  "accept-edits": 1.48,
+  default: 0.88,
+  plan: 0.88,
+})
+
+// ---------------------------------------------------------------------------
+// Shared OpenCode-native UI primitives
+// ---------------------------------------------------------------------------
+
+/** @param {SemanticToken} color @param {boolean} [hollow] @param {string} [help] */
+function statusDot(color, hollow, help) {
+  if (hollow) {
+    return ui.box(STATUS_RING, { border: color, help })
+  }
+  return ui.box(STATUS_DOT, { fill: color, help })
+}
+
+/** @param {string} text @param {"neutral" | "accent" | "warning" | "danger"} [tone] @param {string} [key] */
+function flatTag(text, tone, key) {
+  const fill =
+    tone === "warning"
+      ? "status-warning-bg"
+      : tone === "danger"
+        ? "status-danger-bg"
+        : tone === "accent"
+          ? "accent-subtle"
+          : "surface-3"
+  const color =
+    tone === "warning"
+      ? "status-warning"
+      : tone === "danger"
+        ? "status-danger-strong"
+        : tone === "accent"
+          ? "text-interactive"
+          : "text-muted"
+  return ui.row({ key, h: 16, px: 5, radius: 3, align: "center", shrink: false, fill }, [
+    ui.text(text, TAG_TEXT, { color }),
+  ])
+}
+
+/** @param {number} percent @param {"ok" | "low" | "critical"} tone @param {number} [height] */
+function meterTrack(percent, tone, height) {
+  const h = height || 6
+  const clamped = Math.min(100, Math.max(0, Number.isFinite(percent) ? percent : 0))
+  const frac = clamped / 100
+  const fill =
+    tone === "critical"
+      ? "status-danger-strong"
+      : tone === "low"
+        ? "status-warning"
+        : "surface-inverse"
+  const children = []
+  if (frac > 0) children.push(ui.box({ h, grow: frac, fill }))
+  if (frac < 1) children.push(ui.spacer({ grow: 1 - frac }))
+  return ui.row(
+    {
+      w: "full",
+      h,
+      radius: Math.min(3, h / 2),
+      fill: "surface-3",
+      clip: true,
+    },
+    children,
+  )
+}
+
+/**
+ * Quiet OpenCode-native recessed segmented control (`surface-2` track + elevated `bg-base` thumb).
+ * @param {string} key
+ * @param {readonly { id: string, label: string, detail?: string }[]} options
+ * @param {string} activeId
+ * @param {string | null} savingId
+ * @param {boolean} disabled
+ * @param {(id: string) => void} onSelect
+ * @param {Record<string, number>} [weights]
+ */
+function segmentedTrack(key, options, activeId, savingId, disabled, onSelect, weights) {
+  return ui.row(
+    SEGMENT_TRACK,
+    { key },
+    options.map((opt) => {
+      const active = activeId === opt.id
+      const isSaving = savingId === opt.id
+      const isDisabled = disabled || isSaving
+      const grow = (weights && weights[opt.id]) || 1
+      return ui.row(
+        {
+          key: `${key}-${opt.id}`,
+          role: "button",
+          label: opt.label,
+          help: opt.detail,
+          helpSide: "top",
+          h: 24,
+          px: 4,
+          grow,
+          shrink: true,
+          minW: 0,
+          center: true,
+          gap: 4,
+          radius: 5,
+          fill: active ? "bg-base" : undefined,
+          border: active ? "border-weak" : undefined,
+          borderWidth: active ? 0.5 : undefined,
+          shadow: active ? "raised" : undefined,
+          hover: active || isDisabled ? undefined : "surface-hover",
+          press: active || isDisabled ? undefined : "surface-press",
+          hoverTransition: "instant",
+          opacity: disabled && !active && !isSaving ? 0.55 : undefined,
+          disabled: isDisabled,
+          onPress: isDisabled ? undefined : () => onSelect(opt.id),
+        },
+        [
+          isSaving ? ui.loader({ size: 11 }) : null,
+          ui.text(opt.label, active ? SUB_MED : SUB, {
+            color: active ? "text-chrome" : "text-muted",
+            noWrap: true,
+            truncate: true,
+          }),
+        ],
+      )
+    }),
+  )
+}
+
+/**
+ * `Spend`: tabular balance + subtle dot + reset countdown (mirrors OpenCode's Usage dialog).
+ * @param {string} balanceText
+ * @param {string | null} resetText
+ * @param {"ok" | "low" | "critical" | "muted"} tone
+ * @param {boolean} [large]
+ */
+function quotaReadout(balanceText, resetText, tone, large) {
+  const balanceColor =
+    tone === "critical"
+      ? "status-danger-strong"
+      : tone === "low"
+        ? "status-warning"
+        : tone === "muted"
+          ? "text-faint"
+          : "text-chrome"
+  const numStyle = large ? LINE_MED : SUB_MED
+  const subStyle = large ? LINE : MICRO
+  const children = [
+    ui.text(balanceText, numStyle, {
+      tabular: true,
+      noWrap: true,
+      color: balanceColor,
+    }),
+  ]
+  if (resetText) {
+    children.push(ui.box(DOT_BOX, [ui.box(INLINE_DOT)]))
+    children.push(
+      ui.text(resetText, subStyle, {
+        color: large ? "text-muted" : "text-faint",
+        truncate: true,
+        shrink: true,
+        minW: 0,
+      }),
+    )
+  }
+  return ui.row({ align: "center", gap: 5, shrink: true, minW: 0 }, children)
+}
 
 module.exports = plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
   const Composer = ctx.GetService("Composer")
   const Sessions = ctx.GetService("Sessions")
   const Toast = ctx.GetService("Toast")
+  const Popover = ctx.GetService("Popover")
+  const Dialog = ctx.GetService("Dialog")
   const changed = ctx.CreateSignal()
 
   /** @type {Map<string, any>} */
@@ -36,13 +262,18 @@ module.exports = plugin.defineWindow((ctx) => {
   let usageInFlight = null
   let usageRequestSeq = 0
   let actionError = null
-  const saving = { mode: null, codeMode: false, mcpMode: null, mcp: null, reloading: false }
+  const saving = { mode: null, codeMode: false, mcpMode: null, mcp: null, reloading: false, resetting: false }
+  /** @type {boolean | null} null = follow mcpMode (expanded unless "off") */
+  let mcpExpanded = null
   let tickUntil = 0
   let ticking = false
   let lastMenuRenderAt = 0
+  let lastDialogRenderAt = 0
   let lastMenuFetchAt = 0
   let lastSessionId = ""
   let lastDirectory = ""
+  let dialogSessionId = ""
+  let dialogDirectory = ""
   let disposed = false
 
   ctx.Disposing.Connect(() => {
@@ -222,7 +453,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   // -------------------------------------------------------------------------
-  // Ticker: cooldown countdown + reset countdowns while the popover is open
+  // Ticker: cooldown countdown + reset countdowns while popover or dialog is open
   // -------------------------------------------------------------------------
 
   /** @param {number} untilMs */
@@ -234,7 +465,8 @@ module.exports = plugin.defineWindow((ctx) => {
       try {
         while (!disposed && !task.signal.aborted) {
           const now = Date.now()
-          const target = Math.max(tickUntil, lastMenuRenderAt + 2500)
+          const surfaceAlive = Math.max(lastMenuRenderAt, lastDialogRenderAt) + 2500
+          const target = Math.max(tickUntil, surfaceAlive)
           if (now >= target) break
           await task.wait(1)
           if (disposed) break
@@ -254,20 +486,21 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   // -------------------------------------------------------------------------
-  // Usage / quota (lazy: only when the popover opens or Refresh is pressed)
+  // Usage / quota (lazy: only when the popover/dialog opens or Refresh is pressed)
   // -------------------------------------------------------------------------
 
-  /** @param {boolean} [force] */
-  function fetchUsage(force) {
+  /** @param {boolean} [force] @param {string} [directory] */
+  function fetchUsage(force, directory) {
     if (disposed) return
     if (usageInFlight && !force) return
     const seq = ++usageRequestSeq
     usage.loading = true
     if (force) usage.error = null
     changed.Fire()
+    const targetDir = directory || dialogDirectory || lastDirectory
     const p = (async () => {
       try {
-        const res = await rpc("getUsage", { force: Boolean(force) }, lastDirectory)
+        const res = await rpc("getUsage", { force: Boolean(force) }, targetDir)
         if (disposed || seq !== usageRequestSeq) return
         if (res && res.ok && res.snapshot) {
           usage.snapshot = res.snapshot
@@ -296,7 +529,7 @@ module.exports = plugin.defineWindow((ctx) => {
     task.defer(() => {
       if (disposed) return
       if (sessionID) fetchState(sessionID, directory, true)
-      fetchUsage(false)
+      fetchUsage(false, directory)
     })
   }
 
@@ -377,6 +610,8 @@ module.exports = plugin.defineWindow((ctx) => {
     if (!sessionID || saving.mcpMode !== null || current === mode) return
     actionError = null
     saving.mcpMode = mode
+    if (mode === "off") mcpExpanded = false
+    else if (mcpExpanded === false) mcpExpanded = true
     changed.Fire()
     task.spawn(async () => {
       try {
@@ -441,20 +676,56 @@ module.exports = plugin.defineWindow((ctx) => {
 
   /** @param {string} sessionID @param {string} [directory] */
   function resetSession(sessionID, directory) {
-    if (!sessionID || disposed) return
+    if (!sessionID || saving.resetting || disposed) return
     const e = entryOf(sessionID)
     if (directory) e.directory = directory
     actionError = null
     usage.error = null
+    saving.resetting = true
+    changed.Fire()
     task.spawn(async () => {
       try {
         await mutate(sessionID, () => rpc("resetSession", { sessionID }, e.directory))
         if (!disposed) Toast.Success("Antigravity ACP 会话已重置")
       } catch (err) {
         actionError = fmtErr(err)
+      } finally {
+        saving.resetting = false
         changed.Fire()
       }
     })
+  }
+
+  function activeTarget() {
+    let sid = ""
+    let dir = ""
+    try {
+      const routed = Sessions.Routed()
+      if (routed) {
+        sid = routed.id || ""
+        dir = routed.directory || ""
+      }
+    } catch {}
+    if (!dir) {
+      try {
+        dir = Composer.Directory() || ""
+      } catch {}
+    }
+    return { sessionID: sid || lastSessionId, directory: dir || lastDirectory }
+  }
+
+  /** @param {string} [sessionID] @param {string} [directory] */
+  function openUsageDialog(sessionID, directory) {
+    const target = sessionID ? { sessionID, directory: directory || "" } : activeTarget()
+    dialogSessionId = target.sessionID || ""
+    dialogDirectory = target.directory || lastDirectory || ""
+    try {
+      Popover.Close()
+    } catch {}
+    if (dialogSessionId) fetchState(dialogSessionId, dialogDirectory, false)
+    fetchUsage(false, dialogDirectory)
+    ensureTicker(0)
+    Dialog.Open("usage")
   }
 
   // -------------------------------------------------------------------------
@@ -471,15 +742,15 @@ module.exports = plugin.defineWindow((ctx) => {
   }
 
   // -------------------------------------------------------------------------
-  // Pill
+  // Composer Pill
   // -------------------------------------------------------------------------
 
   /**
    * @param {any} st
-   * @returns {{ text: string, dot: SemanticToken, tone?: Tone }}
+   * @returns {{ text: string, dot: SemanticToken, hollow?: boolean, tone?: Tone }}
    */
   function statusOf(st) {
-    if (!st) return { text: "待机", dot: "text-weaker", tone: undefined }
+    if (!st) return { text: "待机", dot: "icon-weaker", hollow: true, tone: undefined }
     const cooldown = Boolean(st.cooldownUntil && st.cooldownUntil > Date.now())
     if (st.busy) return { text: "运行中", dot: "accent", tone: "accent" }
     if (st.starting) return { text: "启动中…", dot: "accent", tone: "accent" }
@@ -489,25 +760,16 @@ module.exports = plugin.defineWindow((ctx) => {
     }
     if (st.lastError) return { text: "错误", dot: "status-danger", tone: "danger" }
     if (st.connected) return { text: "已连接", dot: "status-success", tone: "success" }
-    return { text: "待机", dot: "text-weaker", tone: undefined }
+    return { text: "待机", dot: "icon-weaker", hollow: true, tone: undefined }
   }
 
   /** @param {any} st */
-  function bridgeBadgeText(st) {
-    if (!st) return "代码模式"
+  function codeModeTagText(st) {
+    if (!st) return "oc"
     if (st.codeModeEnabled) {
-      return st.relayedToolCount > 0 ? `代码模式 (${st.relayedToolCount})` : "代码模式"
+      return st.relayedToolCount > 0 ? `oc · ${st.relayedToolCount}` : "oc"
     }
-    return st.relayedToolCount > 0 ? `纯 ACP (+${st.relayedToolCount})` : "纯 ACP"
-  }
-
-  function modelIsAntigravity() {
-    try {
-      const model = Composer.Model()
-      return Boolean(model && model.providerId === PROVIDER_ID)
-    } catch {
-      return false
-    }
+    return st.relayedToolCount > 0 ? `纯 ACP +${st.relayedToolCount}` : "纯 ACP"
   }
 
   ctx.AddComposerPill({
@@ -566,19 +828,8 @@ module.exports = plugin.defineWindow((ctx) => {
   })
 
   // -------------------------------------------------------------------------
-  // Popover
+  // Quick-Controls Popover (Compact OpenCode 2.6.7 Chrome)
   // -------------------------------------------------------------------------
-
-  /**
-   * @param {any} text
-   * @param {UiNode | undefined} [right]
-   */
-  function sectionHead(text, right) {
-    return ui.row({ w: "full", align: "center", justify: "between", gap: 6 }, [
-      typeof text === "string" ? ui.text(text, { size: 12, weight: "semibold", color: "text-weak" }) : text,
-      right || null,
-    ])
-  }
 
   /**
    * @param {string} sessionID
@@ -599,6 +850,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const status = statusOf(st)
     const cooldownMs = st && st.cooldownUntil ? st.cooldownUntil - now : 0
     const cooldownSecs = cooldownMs > 0 ? Math.ceil(cooldownMs / 1000) : 0
+    const cu = st && st.contextUsage && st.contextUsage.used > 0 ? st.contextUsage : null
 
     /** @type {{ tone: "warning" | "danger", text: string } | null} */
     let alertInfo = null
@@ -606,44 +858,89 @@ module.exports = plugin.defineWindow((ctx) => {
     else if (cooldownSecs > 0) {
       alertInfo = {
         tone: "warning",
-        text: `熔断器已暂停请求 ${cooldownSecs}s${st && st.lastError ? `，上游 API 错误：${st.lastError}` : "，稍后自动恢复。"}`,
+        text: `熔断器已暂停请求 ${cooldownSecs}s${st && st.lastError ? `：${st.lastError}` : "，稍后自动恢复。"}`,
       }
     } else if (st && st.lastError) alertInfo = { tone: "danger", text: st.lastError }
 
     const children = []
 
-    // ---- status row --------------------------------------------------------
-    children.push(
-      ui.row({ key: "status", w: "full", align: "center", justify: "between", gap: 8 }, [
-        ui.row({ align: "center", gap: 6 }, [
-          ui.box({ w: 8, h: 8, radius: 4, fill: status.dot }),
-          ui.text(status.text, { size: 13, weight: "medium" }),
-        ]),
-        ui.row({ align: "center", gap: 4 }, [
-          st && st.sandboxEnabled ? ui.badge({ key: "sandbox", text: "沙箱", variant: "subtle" }) : null,
-          ui.badge({
-            key: "bridge",
-            text: bridgeBadgeText(st),
-            variant: codeModeEnabled ? "neutral" : "warning",
-          }),
-        ]),
-      ]),
-    )
+    // ---- 1. Header: Status + Context Progress Ring -------------------------
+    const headerRight = []
+    if (cu) {
+      const pct = contextPercent(cu)
+      const cTone = contextTone(cu)
+      const ringColor =
+        cTone === "critical" ? "status-danger" : cTone === "low" ? "status-warning" : "icon-base"
+      const pctColor =
+        cTone === "critical" ? "status-danger-strong" : cTone === "low" ? "status-warning" : "text-muted"
+      headerRight.push(
+        ui.row(
+          {
+            key: "ctx-pill",
+            align: "center",
+            gap: 5,
+            help: contextDetail(cu),
+            helpSide: "top",
+          },
+          [
+            pct !== null
+              ? ui.progressCircle({
+                  appearance: "indicator",
+                  size: 14,
+                  strokeWidth: 2,
+                  percentage: Math.min(100, Math.max(0, pct)),
+                  overlay: "surface-press",
+                  progress: ringColor,
+                })
+              : null,
+            ui.text(formatContextSummary(cu) || "", SUB, {
+              color: pctColor,
+              tabular: true,
+              noWrap: true,
+            }),
+          ],
+        ),
+      )
+    }
 
-    // ---- alert ---------------------------------------------------------------
+    const headerCol = [
+      ui.row({ key: "status-row", w: "full", minH: 24, px: 6, align: "center", justify: "between", gap: 8 }, [
+        ui.row({ align: "center", gap: 6, shrink: true, minW: 0 }, [
+          statusDot(status.dot, status.hollow),
+          ui.text(status.text, LINE_MED, { color: "text-chrome", noWrap: true }),
+          st && st.sandboxEnabled ? flatTag("沙箱", "neutral", "sandbox") : null,
+        ]),
+        ui.row({ align: "center", gap: 6, shrink: false }, headerRight),
+      ]),
+    ]
+
+    if (cu && cu.source === "gen_metadata") {
+      headerCol.push(
+        ui.text(contextDetail(cu), MICRO, {
+          key: "ctx-detail",
+          px: 6,
+          color: "text-faint",
+          truncate: true,
+        }),
+      )
+    }
+
+    children.push(ui.col({ key: "header", w: "full", gap: 2 }, headerCol))
+
+    // ---- Alert Callout (if any) --------------------------------------------
     if (alertInfo) {
       children.push(
         ui.box(
           {
             key: "alert",
             w: "full",
-            pad: 8,
+            px: 8,
+            py: 6,
             radius: 6,
             fill: alertInfo.tone === "danger" ? "status-danger-bg" : "status-warning-bg",
           },
           [
-            ui.text(alertInfo.text, {
-              size: 12,
+            ui.text(alertInfo.text, SUB, {
               wrap: true,
               color: alertInfo.tone === "danger" ? "status-danger-strong" : "status-warning",
             }),
@@ -652,325 +949,614 @@ module.exports = plugin.defineWindow((ctx) => {
       )
     }
 
-    // ---- context window --------------------------------------------------------
-    const cu = st && st.contextUsage && st.contextUsage.used > 0 ? st.contextUsage : null
-    if (cu) {
-      const pct = contextPercent(cu)
-      const cTone = contextTone(cu)
-      const pctColor =
-        cTone === "critical" ? "status-danger" : cTone === "low" ? "status-warning" : "text-weak"
-      const barTone = cTone === "critical" ? "danger" : cTone === "low" ? "warning" : "success"
-      children.push(
-        ui.col({ key: "context", w: "full", gap: 6 }, [
-          sectionHead(
-            ui.row({ align: "center", gap: 6 }, [
-              ui.text("上下文窗口", { size: 12, weight: "semibold", color: "text-weak" }),
-              st && st.busy ? ui.badge({ text: "实时", variant: "accent" }) : null,
-            ]),
-            ui.text(formatContextSummary(cu) || "", { size: 12, color: pctColor, tabular: true }),
-          ),
-          pct !== null
-            ? ui.progressBar({
-                value: Math.min(100, Math.max(0, pct)),
-                max: 100,
-                tone: barTone,
-                height: 6,
-                label: "Antigravity 上下文窗口占用",
-              })
-            : null,
-          ui.text(contextDetail(cu), { size: 11, color: "text-weaker", wrap: true }),
-        ]),
-      )
-    }
+    children.push(ui.box(HAIRLINE, { key: "div-top", my: 2 }))
 
-    // ---- approval mode -----------------------------------------------------------
+    // ---- 2. Approval Mode (Quiet Native Segmented Control) -----------------
     children.push(
-      ui.col({ key: "mode", w: "full", gap: 6 }, [
-        sectionHead("审批模式"),
-        ui.row(
-          { w: "full", gap: 4, wrap: true },
-          MODE_OPTIONS.map((opt) =>
-            ui.button({
-              key: opt.id,
-              text: opt.label,
-              size: "small",
-              variant: activeMode === opt.id ? "primary" : "neutral",
-              pressed: activeMode === opt.id,
-              loading: saving.mode === opt.id,
-              disabled: saving.mode !== null,
-              onPress: () => selectMode(sessionID, opt.id),
-            }),
-          ),
+      ui.col({ key: "mode", w: "full", gap: 5 }, [
+        ui.row({ w: "full", px: 6, align: "center", justify: "between", gap: 6 }, [
+          ui.row({ align: "center", gap: 5 }, [
+            ui.icon("shield", ICON_SM),
+            ui.text("审批模式", SUB_MED, { color: "text-muted" }),
+          ]),
+          ui.text(activeModeMeta.label, MICRO, { color: "text-faint" }),
+        ]),
+        segmentedTrack(
+          "mode-seg",
+          MODE_OPTIONS,
+          activeMode,
+          saving.mode,
+          saving.mode !== null,
+          (id) => selectMode(sessionID, id),
+          MODE_WEIGHTS,
         ),
-        ui.text(activeModeMeta.detail, { size: 11, color: "text-weaker", wrap: true }),
+        ui.text(activeModeMeta.detail, MICRO, { px: 6, color: "text-faint", wrap: true }),
       ]),
     )
 
-    // ---- ACP mode -----------------------------------------------------------------
+    // ---- 3. Code Mode (Native OpenCode Switch Row) -------------------------
+    const codeModeToggleDisabled = saving.codeMode || !sessionID
     children.push(
-      ui.col({ key: "bridge", w: "full", gap: 6 }, [
-        sectionHead("ACP 模式", ui.badge({ text: bridgeBadgeText(st), variant: codeModeEnabled ? "neutral" : "warning" })),
-        ui.row({ w: "full", gap: 4 }, [
-          ui.button({
-            key: "pure",
-            text: "纯 ACP",
-            size: "small",
-            grow: 1,
-            variant: !codeModeEnabled ? "primary" : "neutral",
-            pressed: !codeModeEnabled,
-            loading: saving.codeMode && codeModeEnabled,
-            disabled: saving.codeMode,
-            onPress: () => selectCodeMode(sessionID, false),
-          }),
-          ui.button({
-            key: "code",
-            text: "+ 代码模式",
-            size: "small",
-            grow: 1,
-            variant: codeModeEnabled ? "primary" : "neutral",
-            pressed: codeModeEnabled,
-            loading: saving.codeMode && !codeModeEnabled,
-            disabled: saving.codeMode,
-            onPress: () => selectCodeMode(sessionID, true),
-          }),
-        ]),
-        ui.text(
-          codeModeEnabled
+      ui.row(
+        {
+          key: "code-mode",
+          w: "full",
+          minH: 36,
+          px: 6,
+          py: 4,
+          gap: 8,
+          align: "center",
+          justify: "between",
+          radius: 6,
+          hover: codeModeToggleDisabled ? undefined : "surface-hover",
+          press: codeModeToggleDisabled ? undefined : "surface-press",
+          hoverTransition: "instant",
+          help: codeModeEnabled
             ? "代码模式（默认）：仅挂载单个 'oc' 代码模式 MCP 服务（切换会以纯文本衔接对话并重连）。"
             : "纯 ACP（可选关闭）：mcpServers 为空，零桥接 MCP，100% 原生 agy acp（切换会以纯文本衔接对话并重连）。",
-          { size: 11, color: "text-weaker", wrap: true },
-        ),
-      ]),
+          helpSide: "top",
+          onPress: codeModeToggleDisabled ? undefined : () => selectCodeMode(sessionID, !codeModeEnabled),
+        },
+        [
+          ui.row({ align: "center", gap: 8, grow: 1, shrink: true, minW: 0 }, [
+            ui.icon("code", ICON_MD),
+            ui.col({ gap: 1, grow: 1, shrink: true, minW: 0 }, [
+              ui.row({ align: "center", gap: 6 }, [
+                ui.text("代码模式", LINE, { color: "text-chrome", noWrap: true }),
+                flatTag(codeModeTagText(st), codeModeEnabled ? "neutral" : "warning", "bridge-tag"),
+              ]),
+              ui.text(
+                codeModeEnabled ? "挂载 'oc' 代码模式 MCP · 切换重连" : "纯原生 agy acp · 零桥接 MCP",
+                MICRO,
+                { color: "text-faint", truncate: true },
+              ),
+            ]),
+          ]),
+          saving.codeMode
+            ? ui.loader({ size: 14 })
+            : ui.box({ m: -4, shrink: false }, [
+                ui.switch({
+                  key: "code-mode-switch",
+                  label: "代码模式",
+                  checked: codeModeEnabled,
+                  disabled: codeModeToggleDisabled,
+                  onChange: (ev) => selectCodeMode(sessionID, ev.checked === true),
+                }),
+              ]),
+        ],
+      ),
     )
 
-    // ---- direct MCP passthrough -----------------------------------------------------
+    // ---- 4. Direct MCP Passthrough (Segmented Mode + Details-Style Switch List)
     if (availableMcps.length > 0 || mcpMode !== "manual") {
+      const isExpanded = mcpExpanded !== null ? mcpExpanded : mcpMode !== "off"
+      const mcpSummaryText =
+        (mcpMode === "off" ? "已关闭" : directMcpCount > 0 ? `已直连 ${directMcpCount} 个` : "未直连") +
+        (agyMcpCount > 0 ? ` · agy ${agyMcpCount}` : "")
+
       const mcpChildren = [
-        sectionHead(
-          "直连 MCP 透传",
-          ui.badge({
-            text:
-              (mcpMode === "off" ? "已关闭" : directMcpCount > 0 ? `已直连 ${directMcpCount} 个` : "无") +
-              (agyMcpCount > 0 ? ` · agy 中 ${agyMcpCount} 个` : ""),
-            variant: "neutral",
-          }),
-        ),
         ui.row(
-          { w: "full", gap: 4 },
-          MCP_MODE_OPTIONS.map((opt) =>
-            ui.button({
-              key: opt.id,
-              text: opt.label,
-              size: "small",
-              grow: 1,
-              variant: mcpMode === opt.id ? "primary" : "neutral",
-              pressed: mcpMode === opt.id,
-              loading: saving.mcpMode === opt.id,
-              disabled: saving.mcpMode !== null || saving.mcp !== null,
-              onPress: () => selectMcpMode(sessionID, opt.id),
-            }),
-          ),
+          {
+            key: "mcp-head",
+            role: availableMcps.length > 0 ? "button" : undefined,
+            w: "full",
+            minH: 24,
+            px: 6,
+            align: "center",
+            justify: "between",
+            gap: 6,
+            radius: 5,
+            hover: availableMcps.length > 0 ? "surface-hover" : undefined,
+            hoverTransition: "instant",
+            onPress:
+              availableMcps.length > 0
+                ? () => {
+                    mcpExpanded = !isExpanded
+                    changed.Fire()
+                  }
+                : undefined,
+          },
+          [
+            ui.row({ align: "center", gap: 5 }, [
+              ui.icon("mcp", ICON_SM),
+              ui.text("直连 MCP", SUB_MED, { color: "text-muted" }),
+            ]),
+            ui.row({ align: "center", gap: 4 }, [
+              ui.text(mcpSummaryText, MICRO, { color: "text-faint", noWrap: true }),
+              availableMcps.length > 0
+                ? ui.icon(isExpanded ? "chevron-down" : "chevron-right", { size: 12, color: "icon-weak" })
+                : null,
+            ]),
+          ],
+        ),
+        segmentedTrack(
+          "mcp-seg",
+          MCP_MODE_OPTIONS,
+          mcpMode,
+          saving.mcpMode,
+          saving.mcpMode !== null || saving.mcp !== null,
+          (id) => selectMcpMode(sessionID, id),
         ),
       ]
-      if (availableMcps.length > 0) {
+
+      if (availableMcps.length > 0 && isExpanded) {
         mcpChildren.push(
           ui.col(
-            { w: "full", gap: 2 },
+            { key: "mcp-list", w: "full", gap: 1, maxH: 116, scrollY: true },
             availableMcps.map((srv) => {
               const isSaving = saving.mcp === srv.name
+              const isActive = Boolean(srv.enabled && !srv.skippedByDedup && !srv.disabled)
               const canToggle = !srv.disabled && mcpMode === "manual" && saving.mcp === null && saving.mcpMode === null
               const typeLabel = srv.type === "remote" ? "远程" : "本地"
-              const tags = []
+
+              const dotColor = srv.authRequired
+                ? "status-warning"
+                : isActive
+                  ? "status-success"
+                  : "icon-weaker"
+              const dotHollow = !srv.authRequired && !isActive
+
+              const trailing = []
               if (srv.authRequired) {
-                tags.push(ui.badge({ key: "auth", text: "需登录认证", variant: "warning" }))
+                trailing.push(flatTag("需认证", "warning", "auth"))
               }
               if (srv.duplicateOf) {
-                tags.push(
-                  ui.badge({
-                    key: "dup",
-                    text: srv.duplicateOf.disabledInAgy ? "agy 中已禁用" : "agy 中已启用",
-                    variant: srv.duplicateOf.disabledInAgy ? "subtle" : "accent",
-                  }),
+                trailing.push(
+                  flatTag(
+                    srv.duplicateOf.disabledInAgy ? "agy 已禁用" : "agy 已启用",
+                    srv.duplicateOf.disabledInAgy ? "neutral" : "accent",
+                    "dup",
+                  ),
                 )
               }
               if (srv.skippedByDedup) {
-                tags.push(ui.badge({ key: "skipped", text: "已跳过", variant: "subtle" }))
+                trailing.push(flatTag("已跳过", "neutral", "skip"))
               }
-              tags.push(
-                ui.text(
-                  isSaving
-                    ? "…"
-                    : srv.disabled
-                      ? "已禁用"
-                      : srv.enabled && !srv.skippedByDedup
-                        ? `${typeLabel} · 已开启`
-                        : typeLabel,
-                  { size: 11, color: srv.enabled && !srv.skippedByDedup ? "status-success" : "text-weaker" },
-                ),
-              )
+              trailing.push(ui.text(typeLabel, MICRO, { color: "text-faint", noWrap: true }))
+
+              if (isSaving) {
+                trailing.push(ui.loader({ size: 12 }))
+              } else if (mcpMode === "manual" && !srv.disabled) {
+                trailing.push(
+                  ui.box({ m: -4, shrink: false }, [
+                    ui.switch({
+                      key: `mcp-sw-${srv.name}`,
+                      label: srv.name,
+                      checked: Boolean(srv.enabled),
+                      disabled: !canToggle,
+                      onChange: (ev) => toggleMcp(sessionID, srv.name, ev.checked === true),
+                    }),
+                  ]),
+                )
+              } else if (srv.disabled) {
+                trailing.push(ui.text("已禁用", MICRO, { color: "text-faint", noWrap: true }))
+              }
+
               return ui.row(
+                MCP_ROW_STYLE,
                 {
                   key: srv.name,
-                  w: "full",
-                  align: "center",
-                  justify: "between",
-                  gap: 6,
-                  pad: 6,
-                  radius: 6,
-                  fill: "surface-2",
                   hover: canToggle ? "surface-hover" : undefined,
-                  disabled: !canToggle,
-                  onPress: () => toggleMcp(sessionID, srv.name, !srv.enabled),
+                  press: canToggle ? "surface-press" : undefined,
+                  opacity: srv.disabled ? 0.55 : undefined,
+                  onPress: canToggle ? () => toggleMcp(sessionID, srv.name, !srv.enabled) : undefined,
                 },
-                [ui.text(srv.name, { size: 12, grow: 1, truncate: true }), ui.row({ align: "center", gap: 4 }, tags)],
+                [
+                  ui.row({ align: "center", gap: 8, grow: 1, shrink: true, minW: 0 }, [
+                    statusDot(dotColor, dotHollow),
+                    ui.text(srv.name, LINE, {
+                      color: isActive ? "text-chrome" : "text-muted",
+                      truncate: true,
+                      grow: 1,
+                      shrink: true,
+                      minW: 0,
+                      dir: "auto",
+                    }),
+                  ]),
+                  ui.row({ align: "center", gap: 6, shrink: false }, trailing),
+                ],
               )
             }),
           ),
         )
       }
-      mcpChildren.push(ui.text(activeMcpMeta.detail, { size: 11, color: "text-weaker", wrap: true }))
-      children.push(ui.col({ key: "mcp", w: "full", gap: 6 }, mcpChildren))
+
+      mcpChildren.push(ui.text(activeMcpMeta.detail, MICRO, { px: 6, color: "text-faint", wrap: true }))
+      children.push(ui.col({ key: "mcp", w: "full", gap: 5 }, mcpChildren))
     }
 
-    // ---- quota -----------------------------------------------------------------------
+    children.push(ui.box(HAIRLINE, { key: "div-quota", my: 2 }))
+
+    // ---- 5. Compact Quota Summary + Link to Full Native Usage Dialog -------
     const planTier = (usage.snapshot && usage.snapshot.planTier) || (st && st.planTier) || null
-    const quotaBody = []
+    const quotaRows = buildCompactQuotaRows(now)
+
+    children.push(
+      ui.col({ key: "quota", w: "full", gap: 6 }, [
+        ui.row({ w: "full", px: 6, align: "center", justify: "between", gap: 6 }, [
+          ui.row({ align: "center", gap: 6, shrink: true, minW: 0 }, [
+            ui.text("配额", SUB_MED, { color: "text-muted", noWrap: true }),
+            planTier ? flatTag(planTier, "neutral", "plan-tier") : null,
+          ]),
+          ui.row({ align: "center", gap: 2, shrink: false }, [
+            usage.loading
+              ? ui.box({ w: 22, h: 22, center: true }, [ui.loader({ size: 12 })])
+              : ui.iconButton({
+                  key: "quota-refresh",
+                  icon: "refresh",
+                  label: "刷新配额",
+                  help: "刷新 Antigravity 配额",
+                  helpSide: "top",
+                  size: "small",
+                  variant: "ghost",
+                  onPress: () => fetchUsage(true, directory),
+                }),
+            ui.row(
+              {
+                key: "quota-dialog-open",
+                role: "button",
+                label: "查看配额详情",
+                h: 22,
+                px: 6,
+                gap: 2,
+                align: "center",
+                radius: 4,
+                hover: "surface-hover",
+                press: "surface-press",
+                hoverTransition: "instant",
+                onPress: () => openUsageDialog(sessionID, directory),
+              },
+              [
+                ui.text("详情", MICRO, { color: "text-muted", noWrap: true }),
+                ui.icon("chevron-right", { size: 12, color: "icon-weak" }),
+              ],
+            ),
+          ]),
+        ]),
+        ui.frame(
+          {
+            key: "quota-card",
+            w: "full",
+            px: 10,
+            py: 8,
+            gap: 8,
+            radius: 8,
+            fill: "bg-base",
+            border: "border-base",
+            borderWidth: 0.5,
+          },
+          quotaRows,
+        ),
+      ]),
+    )
+
+    children.push(ui.box(HAIRLINE, { key: "div-foot", my: 2 }))
+
+    // ---- 6. Quiet Footer Actions (Fixed Native Icons) ----------------------
+    const modelCountText = st && typeof st.modelCount === "number" ? String(st.modelCount) : "…"
+    children.push(
+      ui.row({ key: "actions", w: "full", align: "center", justify: "between", gap: 4 }, [
+        ui.row(
+          FOOTER_ACTION,
+          {
+            key: "reload-models",
+            label: "重载模型",
+            disabled: saving.reloading,
+            opacity: saving.reloading ? 0.6 : undefined,
+            onPress: saving.reloading ? undefined : () => reloadModels(),
+          },
+          [
+            saving.reloading ? ui.loader({ size: 12 }) : ui.icon("refresh", ICON_SM),
+            ui.text(`模型 (${modelCountText})`, SUB, { color: "text-chrome", noWrap: true }),
+          ],
+        ),
+        ui.row(
+          FOOTER_ACTION,
+          {
+            key: "reset-session",
+            label: "重置会话",
+            disabled: !sessionID || saving.resetting,
+            opacity: !sessionID || saving.resetting ? 0.5 : undefined,
+            onPress: !sessionID || saving.resetting ? undefined : () => resetSession(sessionID, directory),
+          },
+          [
+            saving.resetting ? ui.loader({ size: 12 }) : ui.icon("reset", ICON_SM),
+            ui.text("重置会话", SUB, { color: "text-muted", noWrap: true }),
+          ],
+        ),
+      ]),
+    )
+
+    return ui.col({ w: "full", px: 4, py: 4, gap: 6, maxH: 560, scrollY: true }, children)
+  }
+
+  /** @param {number} now */
+  function buildCompactQuotaRows(now) {
+    const out = []
     if (usage.loading && !usage.snapshot && !usage.error) {
-      quotaBody.push(
-        ui.row({ key: "loading", align: "center", gap: 6 }, [
-          ui.loader({ size: 14 }),
-          ui.text("正在查询 Antigravity 配额…", { size: 12, color: "text-weak" }),
+      out.push(
+        ui.row({ key: "q-loading", align: "center", gap: 6, py: 2 }, [
+          ui.loader({ size: 13 }),
+          ui.text("正在查询 Antigravity 配额…", SUB, { color: "text-muted" }),
         ]),
       )
-    } else if (usage.error) {
-      quotaBody.push(
-        ui.text(usage.error, { key: "error", size: 12, wrap: true, color: "status-danger" }),
-      )
+      return out
+    }
+    if (usage.error && !usage.snapshot) {
+      out.push(ui.text(usage.error, SUB, { key: "q-error", wrap: true, color: "status-danger-strong" }))
+      return out
     }
     if (usage.snapshot && usage.snapshot.groups) {
       if (usage.snapshot.groups.length === 0) {
-        quotaBody.push(ui.text("未返回配额数据。", { size: 12, color: "text-weaker" }))
+        out.push(ui.text("未返回配额数据。", SUB, { key: "q-empty", color: "text-faint" }))
+        return out
       }
-      for (const group of usage.snapshot.groups) {
+      if (usage.error) {
+        out.push(ui.text(usage.error, MICRO, { key: "q-warn", wrap: true, color: "status-danger-strong" }))
+      }
+      for (let gi = 0; gi < usage.snapshot.groups.length; gi++) {
+        const group = usage.snapshot.groups[gi]
+        if (gi > 0) out.push(ui.box(HAIRLINE_WEAK, { key: `q-div-${gi}` }))
         const groupName = formatQuotaGroupName(group.name)
-        const groupChildren = [
-          ui.text(groupName, { size: 11, weight: "medium", color: "text-weak" }),
-        ]
+        const groupChildren = [ui.text(groupName, MICRO, { weight: "medium", color: "text-muted" })]
         if ((!group.buckets || group.buckets.length === 0) && group.description && group.description !== group.name) {
-          groupChildren.push(ui.text(group.description, { size: 11, color: "text-weaker", wrap: true }))
+          groupChildren.push(ui.text(group.description, MICRO, { color: "text-faint", wrap: true }))
         }
         for (const bucket of group.buckets || []) {
           const winLabel = formatWindowLabel(bucket.window)
           const percent = bucket.remainingPercent
-          const bTone = percent === null || percent === undefined ? "ok" : quotaTone(percent)
+          const isDisabled = Boolean(bucket.disabled)
+          const bTone = isDisabled
+            ? "muted"
+            : percent === null || percent === undefined
+              ? "ok"
+              : quotaTone(percent)
           const balanceText = formatQuotaBalance(bucket)
           const resetText = formatResetCountdown(bucket.resetAt, now)
           groupChildren.push(
-            ui.col({ key: bucket.id, w: "full", gap: 3 }, [
+            ui.col({ key: bucket.id, w: "full", gap: 4 }, [
               ui.row({ w: "full", align: "center", justify: "between", gap: 6 }, [
-                ui.text(winLabel, { size: 12, color: "text-base" }),
-                ui.row({ align: "center", gap: 4 }, [
-                  ui.text(balanceText, {
-                    size: 12,
-                    tabular: true,
-                    color:
-                      bTone === "critical"
-                        ? "status-danger"
-                        : bTone === "low"
-                          ? "status-warning"
-                          : "text-weak",
-                  }),
-                  resetText ? ui.text(resetText, { size: 11, color: "text-weaker" }) : null,
-                ]),
+                ui.text(winLabel, SUB, { color: isDisabled ? "text-muted" : "text-chrome", noWrap: true }),
+                quotaReadout(balanceText, resetText, bTone, false),
               ]),
-              percent !== null && percent !== undefined
-                ? ui.progressBar({
-                    value: Math.min(100, Math.max(0, percent)),
-                    max: 100,
-                    tone: bTone === "critical" ? "danger" : bTone === "low" ? "warning" : "success",
-                    height: 6,
-                    label: `${groupName} ${winLabel}剩余`,
-                  })
+              percent !== null && percent !== undefined && !isDisabled
+                ? meterTrack(percent, bTone === "muted" ? "ok" : bTone, 5)
                 : null,
             ]),
           )
         }
-        quotaBody.push(ui.col({ key: group.name, w: "full", gap: 6 }, groupChildren))
+        out.push(ui.col({ key: group.name, w: "full", gap: 6 }, groupChildren))
       }
+      return out
     }
-    if (quotaBody.length === 0) {
-      quotaBody.push(
-        ui.row({ key: "checking", align: "center", gap: 6 }, [
-          ui.loader({ size: 14 }),
-          ui.text("正在查询 Antigravity 配额…", { size: 12, color: "text-weak" }),
+    out.push(
+      ui.row({ key: "q-checking", align: "center", gap: 6, py: 2 }, [
+        ui.loader({ size: 13 }),
+        ui.text("正在查询 Antigravity 配额…", SUB, { color: "text-muted" }),
+      ]),
+    )
+    return out
+  }
+
+  // -------------------------------------------------------------------------
+  // Native Antigravity Usage Dialog (Matches OpenCode 2.6.7's Built-in Usage Dialog)
+  // -------------------------------------------------------------------------
+
+  /** @param {number} now */
+  function buildUsageDialog(now) {
+    const e = dialogSessionId ? entryOf(dialogSessionId) : null
+    const st = e && e.state
+    const planTier = (usage.snapshot && usage.snapshot.planTier) || (st && st.planTier) || null
+    const cu = st && st.contextUsage && st.contextUsage.used > 0 ? st.contextUsage : null
+    const sections = []
+
+    // Current session context window panel (if active)
+    if (cu) {
+      const pct = contextPercent(cu)
+      const cTone = contextTone(cu)
+      sections.push(
+        ui.col({ key: "dlg-ctx", w: "full", gap: 10 }, [
+          ui.row({ w: "full", px: 16, align: "center", gap: 8 }, [
+            ui.text("当前会话上下文", LINE, { color: "text-muted" }),
+            st && st.busy ? flatTag("实时", "accent", "dlg-live") : null,
+          ]),
+          ui.col({ w: "full", px: 12 }, [
+            ui.frame(
+              {
+                w: "full",
+                py: 14,
+                px: 16,
+                gap: 10,
+                radius: 8,
+                fill: "bg-base",
+                border: "border-base",
+                borderWidth: 0.5,
+              },
+              [
+                ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
+                  ui.text("上下文占用", LINE_MED, { color: "text-chrome" }),
+                  ui.text(formatContextSummary(cu) || "", LINE_MED, {
+                    tabular: true,
+                    color:
+                      cTone === "critical"
+                        ? "status-danger-strong"
+                        : cTone === "low"
+                          ? "status-warning"
+                          : "text-chrome",
+                  }),
+                ]),
+                pct !== null ? meterTrack(pct, cTone, 8) : null,
+                ui.text(contextDetail(cu), SUB, { color: "text-muted", wrap: true }),
+              ],
+            ),
+          ]),
         ]),
       )
     }
-    children.push(
-      ui.col({ key: "quota", w: "full", gap: 6 }, [
-        sectionHead(
-          ui.row({ align: "center", gap: 6 }, [
-            ui.text("配额", { size: 12, weight: "semibold", color: "text-weak" }),
-            planTier ? ui.badge({ text: planTier, variant: "subtle" }) : null,
-          ]),
-          ui.button({
-            text: "刷新",
-            icon: "refresh",
-            size: "small",
-            variant: "ghost",
-            loading: usage.loading,
-            onPress: () => fetchUsage(true),
-          }),
-        ),
-        ui.col(
-          { w: "full", pad: 10, radius: 8, fill: "surface-1", border: "border-weak", gap: 8 },
-          quotaBody,
-        ),
-      ]),
-    )
 
-    // ---- footer actions ------------------------------------------------------------------
-    children.push(
-      ui.row({ key: "actions", w: "full", align: "center", gap: 6 }, [
+    // Account quota panels (OpenCode Usage dialog layout: muted label + 0.5 bordered bg-base frame)
+    if (usage.loading && !usage.snapshot && !usage.error) {
+      sections.push(
+        ui.row({ key: "dlg-loading", w: "full", minH: 120, px: 16, pb: 16, center: true }, [
+          ui.col({ gap: 10, align: "center" }, [
+            ui.loader({}),
+            ui.text("正在查询 Antigravity 配额…", LINE, { color: "text-muted" }),
+          ]),
+        ]),
+      )
+    } else if (usage.error && !usage.snapshot) {
+      sections.push(
+        ui.row({ key: "dlg-error", w: "full", minH: 120, px: 16, pb: 16, center: true }, [
+          ui.col({ gap: 12, align: "center" }, [
+            ui.text(usage.error, LINE, { color: "text-muted", wrap: true }),
+            ui.button({
+              key: "dlg-retry",
+              text: "重试",
+              variant: "neutral",
+              size: "normal",
+              onPress: () => fetchUsage(true, dialogDirectory),
+            }),
+          ]),
+        ]),
+      )
+    } else if (usage.snapshot && usage.snapshot.groups) {
+      if (usage.error) {
+        sections.push(
+          ui.col({ key: "dlg-warn", w: "full", px: 12 }, [
+            ui.box({ w: "full", px: 12, py: 8, radius: 6, fill: "status-danger-bg" }, [
+              ui.text(usage.error, SUB, { color: "status-danger-strong", wrap: true }),
+            ]),
+          ]),
+        )
+      }
+      if (usage.snapshot.groups.length === 0) {
+        sections.push(
+          ui.col({ key: "dlg-empty", w: "full", px: 12 }, [
+            ui.frame(
+              { w: "full", py: 16, px: 16, radius: 8, fill: "bg-base", border: "border-base", borderWidth: 0.5 },
+              [ui.text("未返回 Antigravity 配额数据。", LINE, { color: "text-muted" })],
+            ),
+          ]),
+        )
+      }
+      for (const group of usage.snapshot.groups) {
+        const groupName = formatQuotaGroupName(group.name)
+        const panelRows = []
+        const buckets = group.buckets || []
+        if (buckets.length === 0) {
+          panelRows.push(
+            ui.col({ w: "full", px: 16 }, [
+              ui.text(group.description || "暂无配额窗口数据。", LINE, { color: "text-muted", wrap: true }),
+            ]),
+          )
+        }
+        for (let i = 0; i < buckets.length; i++) {
+          const bucket = buckets[i]
+          if (i > 0) panelRows.push(ui.box(HAIRLINE, { key: `dlg-div-${bucket.id}` }))
+          const winLabel = formatWindowLabel(bucket.window)
+          const percent = bucket.remainingPercent
+          const isDisabled = Boolean(bucket.disabled)
+          const bTone = isDisabled
+            ? "muted"
+            : percent === null || percent === undefined
+              ? "ok"
+              : quotaTone(percent)
+          const balanceText = formatQuotaBalance(bucket)
+          const resetText = formatResetCountdown(bucket.resetAt, now)
+          panelRows.push(
+            ui.col({ key: bucket.id, w: "full", px: 16, gap: 10 }, [
+              ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
+                ui.text(winLabel, LINE_MED, { color: isDisabled ? "text-muted" : "text-chrome", noWrap: true }),
+                quotaReadout(balanceText, resetText, bTone, true),
+              ]),
+              percent !== null && percent !== undefined && !isDisabled
+                ? meterTrack(percent, bTone === "muted" ? "ok" : bTone, 8)
+                : null,
+            ]),
+          )
+        }
+        sections.push(
+          ui.col({ key: `dlg-group-${group.name}`, w: "full", gap: 10 }, [
+            ui.row({ w: "full", px: 16, align: "center", gap: 8 }, [
+              ui.text(groupName, LINE, { color: "text-muted" }),
+            ]),
+            ui.col({ w: "full", px: 12 }, [
+              ui.frame(
+                {
+                  w: "full",
+                  py: 16,
+                  gap: 16,
+                  radius: 8,
+                  fill: "bg-base",
+                  border: "border-base",
+                  borderWidth: 0.5,
+                },
+                panelRows,
+              ),
+            ]),
+          ]),
+        )
+      }
+    }
+
+    const updatedText =
+      usage.snapshot && usage.snapshot.fetchedAt
+        ? formatUpdatedAgo(usage.snapshot.fetchedAt, now) || ""
+        : usage.loading
+          ? "正在同步…"
+          : ""
+
+    return ui.col({ w: "full" }, [
+      ui.dialogHeader({
+        title: "Antigravity 配额",
+        badge: planTier || undefined,
+        closeLabel: "关闭",
+        wrapTitle: false,
+      }),
+      ui.col({ key: "dlg-body", w: "full", gap: 16 }, sections),
+      ui.row({ key: "dlg-footer", w: "full", pad: 16, gap: 8, align: "center", justify: "between" }, [
+        ui.text(updatedText, SUB, { color: "text-faint", truncate: true, grow: 1, shrink: true, minW: 0 }),
         ui.button({
-          text: `模型 (${st && typeof st.modelCount === "number" ? st.modelCount : "…"})`,
+          key: "dlg-refresh",
+          text: "刷新配额",
           icon: "refresh",
           size: "small",
           variant: "neutral",
-          loading: saving.reloading,
-          onPress: () => reloadModels(),
-        }),
-        ui.spacer(),
-        ui.button({
-          text: "重置会话",
-          icon: "power",
-          size: "small",
-          variant: "ghost",
-          disabled: !sessionID,
-          onPress: () => resetSession(sessionID, directory),
+          loading: usage.loading,
+          onPress: () => fetchUsage(true, dialogDirectory),
         }),
       ]),
-    )
-
-    return ui.col({ w: "full", gap: 10 }, children)
+    ])
   }
 
+  ctx.AddDialog({
+    id: "usage",
+    title: "Antigravity 配额",
+    size: "normal",
+    layer: "standard",
+    radius: 12,
+    hideScrollbar: true,
+    render: (view) => {
+      lastDialogRenderAt = Date.now()
+      ensureTicker(0)
+      return view.Memo("usage-dialog", `${dialogSessionId}:${changed.Version()}`, () =>
+        buildUsageDialog(Date.now()),
+      )
+    },
+  })
+
   // -------------------------------------------------------------------------
-  // Commands (restore Desktop-only /agy-reset and /agy-reload)
+  // Commands (Desktop Command Palette & slash commands)
   // -------------------------------------------------------------------------
 
-  function activeTarget() {
-    let sid = ""
-    let dir = ""
-    try {
-      const routed = Sessions.Routed()
-      if (routed) {
-        sid = routed.id || ""
-        dir = routed.directory || ""
-      }
-    } catch {}
-    return { sessionID: sid || lastSessionId, directory: dir || lastDirectory }
-  }
+  ctx.AddCommand({
+    id: "usage",
+    title: "Antigravity ACP：查看配额",
+    description: "打开 Antigravity 订阅配额与当前会话上下文详情弹窗",
+    keywords: "antigravity acp usage quota 额度 配额",
+    section: "model",
+    run: () => openUsageDialog(),
+  })
 
   ctx.AddCommand({
     id: "reset",

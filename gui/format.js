@@ -1,6 +1,6 @@
 // Pure formatting helpers and option tables shared by the Antigravity ACP GUI plugin.
 // CommonJS (Psychoscript loads gui/*.js directly); no host imports, so they are unit-testable.
-// Mirrors src/context-format.ts and src/quota-format.ts for the popover copy (zh-CN).
+// Mirrors src/context-format.ts and src/quota-format.ts for the popover & dialog copy (zh-CN).
 
 const PROVIDER_ID = "antigravity-acp"
 const RPC_ID = "antigravity-acp"
@@ -206,6 +206,18 @@ function quotaTone(remainingPercent) {
   return "ok"
 }
 
+/** @param {number | null | undefined} fetchedAt @param {number} nowMs */
+function formatUpdatedAgo(fetchedAt, nowMs) {
+  if (typeof fetchedAt !== "number" || !Number.isFinite(fetchedAt) || fetchedAt <= 0) return null
+  const diffSec = Math.max(0, Math.floor((nowMs - fetchedAt) / 1000))
+  if (diffSec < 60) return "刚刚更新"
+  const mins = Math.floor(diffSec / 60)
+  if (mins < 60) return `${mins} 分钟前更新`
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return `${hours} 小时前更新`
+  return `${Math.floor(hours / 24)} 天前更新`
+}
+
 module.exports = {
   PROVIDER_ID,
   RPC_ID,
@@ -226,4 +238,5 @@ module.exports = {
   formatResetCountdown,
   formatQuotaGroupName,
   quotaTone,
+  formatUpdatedAgo,
 }
