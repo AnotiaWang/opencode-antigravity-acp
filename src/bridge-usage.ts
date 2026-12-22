@@ -17,6 +17,7 @@ import type {
 } from "./agy-usage-db.js"
 import {
   acpFinishReason,
+  steeredFinishReason,
   type ActiveTurn,
   type BridgeSession,
   type StreamedUsage,
@@ -557,6 +558,7 @@ export function finalizeTurnStop(
   s: BridgeSession,
   turn: ActiveTurn,
 ): void {
+  const pendingSteer = Boolean(turn.pendingSteerCancel)
   turn.finished = true
   turn.pendingSteerCancel = false
   host.drainTurnPendingResources(turn, "Turn ended before OpenCode tool dispatch.")
@@ -564,9 +566,13 @@ export function finalizeTurnStop(
   host.closeOpenBlocks(turn)
   host.finishUnconfirmedNativeTools(turn)
 
+  // If a deferred steer was armed and the prompt settled before this step
+  // emitted any visible text or tool calls, close with `tool-calls/steered`
+  // so OpenCode does not misclassify the step as `EmptyResponse` and stall inbox promotion.
+  const steeredEmpty = pendingSteer && !turn.stepHasVisibleOutput
   const stopReason = turn.promptResult?.stopReason
   let checkpoint: string | undefined
-  if (stopReason === "end_turn" && !turn.sentHandoff && !turn.sawTrajectoryDesyncError &&
+  if (!steeredEmpty && stopReason === "end_turn" && !turn.sentHandoff && !turn.sawTrajectoryDesyncError &&
     !s.pendingDesyncReset && !s.lostAcpSessionId && s.proc &&
     turn.acpSessionId && s.acpSessionId === turn.acpSessionId &&
     turn.acpGeneration === s.startGeneration && s.activeTurn === turn) {
@@ -578,7 +584,7 @@ export function finalizeTurnStop(
 
   host.emitPart(turn, {
     type: "finish",
-    finishReason: acpFinishReason(stopReason),
+    finishReason: steeredEmpty ? steeredFinishReason(false) : acpFinishReason(stopReason),
     usage: resolveTurnUsage(host, s, turn),
     // OpenCode stores finish provider metadata in the assistant's native data.
     providerMetadata: {

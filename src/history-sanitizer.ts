@@ -808,6 +808,16 @@ function findTrailingUserMessageRange(
   return { startIdx, endIdx }
 }
 
+/**
+ * Returns true when `prompt` contains any non-system, non-user history turn
+ * (e.g. assistant or tool messages). A brand-new session whose only non-system
+ * messages are consecutive user turns (such as original prompt + startup steer)
+ * returns false so it stays on the thin prompt and preserves `forkCheckpoint`.
+ */
+export function hasPriorHistoryBeforeTrailingUser(prompt: LanguageModelV3Prompt): boolean {
+  return prompt.some((m) => m.role !== "system" && m.role !== "user")
+}
+
 export interface AcpPromptMediaCapabilities {
   /** Whether the ACP server accepts inline `audio` blocks (`agy >= 1.5.27`). */
   readonly audio?: boolean

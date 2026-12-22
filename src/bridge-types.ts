@@ -316,6 +316,13 @@ export interface ActiveTurn extends StreamBlockState {
   handingOffSteer?: boolean
   /** True once a steer-cancel has been initiated on this turn. */
   steered?: boolean
+  /**
+   * Mirrors OpenCode's per-step `hasVisibleOutput` (`T || c.size > 0`): true once
+   * the currently attached step controller has received non-whitespace `text-delta`
+   * or a `tool-input-start` / `tool-call` part. Reset whenever a controller is
+   * attached or detached so multi-step relay turns track each step independently.
+   */
+  stepHasVisibleOutput?: boolean
   steerCancelPromise?: Promise<void>
   promptResult?: AcpPromptResult
   promptError?: Error
@@ -682,6 +689,16 @@ export function hasBlockingNativeTools(turn: ActiveTurn): boolean {
   return false
 }
 
+export function hasBlockingToolsForSteer(turn: ActiveTurn): boolean {
+  return Boolean(
+    hasBlockingNativeTools(turn) ||
+      turn.pendingForms?.size ||
+      turn.activeRelayedTools.size > 0 ||
+      turn.dispatchedCallIds.size > 0 ||
+      turn.pendingMcpCalls.size > 0,
+  )
+}
+
 export function isTurnClosing(turn: ActiveTurn): boolean {
   return !!(turn.finished || turn.aborted || turn.steered || turn.handingOffSteer || turn.abortedOnApiError)
 }
@@ -766,6 +783,32 @@ export function emitStreamTextDelta(
 
 export function acpFinishReason(raw = "end_turn"): LanguageModelV3FinishReason {
   return { unified: raw === "max_tokens" ? "length" : raw === "refusal" ? "content-filter" : "stop", raw }
+}
+
+/**
+ * Matches OpenCode's `SessionStep` `hasVisibleOutput` check (`T || c.size > 0`):
+ * only non-whitespace `text-delta` or `tool-input-start` / `tool-call` count as
+ * visible output; `reasoning-*` and whitespace-only text do not.
+ */
+export function isVisibleStepStreamPart(part: LanguageModelV3StreamPart): boolean {
+  if (part.type === "text-delta") {
+    return part.delta.trim().length > 0
+  }
+  return part.type === "tool-input-start" || part.type === "tool-call"
+}
+
+/**
+ * Selects the AI SDK V3 `finishReason` for a steered turn close.
+ * When the current OpenCode step has not emitted visible output yet, OpenCode's
+ * `SessionStep.attempt` treats `finish === "stop" && !hasVisibleOutput` as
+ * `EmptyResponse` and retries inside `runStep` without promoting `session_inbox`.
+ * Emitting `unified: "tool-calls"` (with 0 unexecuted tool calls) bypasses
+ * `EmptyResponse` while keeping `needsContinuation === false` so OpenCode exits
+ * `runStep` and immediately promotes pending steer messages without UI or
+ * history pollution.
+ */
+export function steeredFinishReason(stepHasVisibleOutput: boolean): LanguageModelV3FinishReason {
+  return { unified: stepHasVisibleOutput ? "stop" : "tool-calls", raw: "steered" }
 }
 
 export function isEffectiveForkMessage(message: SessionMessage.Info): boolean {

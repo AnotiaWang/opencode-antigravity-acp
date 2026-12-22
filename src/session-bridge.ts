@@ -143,12 +143,14 @@ import {
   emitStreamTextDelta,
   extractToolContentText,
   hasBlockingNativeTools,
+  hasBlockingToolsForSteer,
   isEffectiveForkMessage,
   isForkNotice,
   isGlobalBreakerError,
   isTerminalToolStatus,
   isTurnClosing,
   isValidCatalog,
+  isVisibleStepStreamPart,
   normalizeCatalog,
   procNeedsProcessPerSessionFallback,
   procPromptMediaCapabilities,
@@ -156,6 +158,7 @@ import {
   quotaBucketForModel,
   readForkCheckpoint,
   resolvePluginReloadGraceMs,
+  steeredFinishReason,
   type AcpSessionOwner,
   type ActiveTurn,
   type BridgeSession,
@@ -209,6 +212,7 @@ import {
   extractTrajectoryDesyncChunk,
   extractUpstreamApiErrorChunk,
   hasNonAcpAssistantHistory,
+  hasPriorHistoryBeforeTrailingUser,
   hasTrailingUserMessageAfterToolResults,
   hasUnseenNonAcpAssistantHistory,
   isCompactionCheckpointOnlyPrompt,
@@ -839,6 +843,17 @@ export class SessionBridgeManager {
     const isEmptyPendingOrErroredAssistant = (
       msg: Extract<SessionMessage.Info, { readonly type: "assistant" }>,
     ): boolean => {
+      const hasVisibleContent =
+        Array.isArray(msg.content) &&
+        msg.content.some(
+          (part) =>
+            part.type === "tool" ||
+            (part.type === "text" && part.text.trim().length > 0),
+        )
+      // Steered steps without visible output (empty, reasoning-only, or
+      // whitespace-only) close before answering; never treat them as a
+      // completed ACP checkpoint that digested earlier non-ACP history.
+      if (msg.rawFinish === "steered" && !hasVisibleContent) return true
       const hasContent = Array.isArray(msg.content) && msg.content.length > 0
       if (hasContent) return false
       if (msg.error) return true
@@ -2054,12 +2069,7 @@ export class SessionBridgeManager {
     ) {
       return false
     }
-    if (
-      hasBlockingNativeTools(turn) ||
-      turn.pendingForms?.size ||
-      turn.activeRelayedTools.size > 0 ||
-      turn.dispatchedCallIds.size > 0
-    ) {
+    if (hasBlockingToolsForSteer(turn)) {
       return false
     }
     void this.executeSteerCancel(s, turn)
@@ -2084,9 +2094,10 @@ export class SessionBridgeManager {
    * - Before dispatch: yield the step to OpenCode once setup completes so it
    *   can deliver all pending user input together, without starting stale work.
    * - If no tool is currently in flight: immediately triggers steer-cancel and
-   *   closes the active stream cleanly (`finishReason: { unified: "stop", raw: "steered" }`)
-   *   so OpenCode stays alive and drains the steer message into the next
-   *   `doStream()` on the same live `acpSessionId`.
+   *   closes the active stream cleanly (`raw: "steered"`, using `unified: "stop"`
+   *   when the current step emitted visible output or `unified: "tool-calls"`
+   *   otherwise so OpenCode skips `EmptyResponse`) and drains the steer message
+   *   into the next `doStream()` on the same live `acpSessionId`.
    * - If native or relayed tools are currently in flight:
    *   - First steer arms `turn.pendingSteerCancel = true` so in-flight tools
    *     finish cleanly and preserve their results in `agy`'s server-side context.
@@ -2123,13 +2134,7 @@ export class SessionBridgeManager {
       return
     }
 
-    const hasInFlightTools =
-      hasBlockingNativeTools(turn) ||
-      turn.pendingForms?.size ||
-      turn.activeRelayedTools.size > 0 ||
-      turn.dispatchedCallIds.size > 0 ||
-      turn.pendingMcpCalls.size > 0
-    if (hasInFlightTools && !turn.pendingSteerCancel) {
+    if (hasBlockingToolsForSteer(turn) && !turn.pendingSteerCancel) {
       turn.pendingSteerCancel = true
       return
     }
@@ -2170,7 +2175,7 @@ export class SessionBridgeManager {
         })
         this.emitPart(turn, {
           type: "finish",
-          finishReason: { unified: "stop", raw: "steered" },
+          finishReason: steeredFinishReason(Boolean(turn.stepHasVisibleOutput)),
           usage: resolveTurnUsage(this.usageHost, s, turn),
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
@@ -3520,7 +3525,7 @@ export class SessionBridgeManager {
       if (turn.pendingSteerCancel && !hasBlockingNativeTools(turn)) {
         // Elicitation can precede tool_call. Let the ACP reply go out first.
         setImmediate(() => {
-          if (s.activeTurn === turn && !turn.pendingMcpCalls.size) this.maybeTriggerDeferredSteer(s, turn)
+          if (s.activeTurn === turn) this.maybeTriggerDeferredSteer(s, turn)
         })
       }
     }
@@ -3628,6 +3633,12 @@ export class SessionBridgeManager {
         isError: true,
       }
     }
+    if (signal.aborted) {
+      return {
+        content: [{ type: "text", text: "MCP tool call aborted by ACP host." }],
+        isError: true,
+      }
+    }
     turn.promptActivity = true
 
     const openCodeToolName = s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName) ?? mcpToolName
@@ -3654,6 +3665,7 @@ export class SessionBridgeManager {
             content: [{ type: "text", text: "MCP tool call aborted by ACP host." }],
             isError: true,
           })
+          this.maybeTriggerDeferredSteer(s, turn)
         }
       }
       signal.addEventListener("abort", onAbort, { once: true })
@@ -3783,6 +3795,7 @@ export class SessionBridgeManager {
     }
     const ctrl = turn.controller
     turn.controller = undefined
+    turn.stepHasVisibleOutput = false
     const cleanup = turn.controllerCleanup
     turn.controllerCleanup = undefined
     cleanup?.()
@@ -3800,6 +3813,7 @@ export class SessionBridgeManager {
       start: (controller) => {
         stepController = controller
         turn.controller = controller
+        turn.stepHasVisibleOutput = false
         if (abortSignal) {
           const onAbort = () => {
             if (turn.controller === stepController) {
@@ -3825,10 +3839,21 @@ export class SessionBridgeManager {
     })
   }
 
+  private enqueueToController(
+    turn: ActiveTurn,
+    controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>,
+    part: LanguageModelV3StreamPart,
+  ): void {
+    controller.enqueue(part)
+    if (isVisibleStepStreamPart(part)) {
+      turn.stepHasVisibleOutput = true
+    }
+  }
+
   private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
     if (turn.controller) {
       try {
-        turn.controller.enqueue(part)
+        this.enqueueToController(turn, turn.controller, part)
         return
       } catch {}
     }
@@ -4177,8 +4202,8 @@ export class SessionBridgeManager {
           this.noteSubagentLaunch(s, turn, roleHint)
         }
 
-        // If a deferred steer-cancel was armed while tools were in flight,
-        // trigger it now before flushing any newly queued MCP tool calls.
+        // If a deferred steer-cancel was armed and no other tools/MCP calls
+        // remain in flight, trigger it now.
         if (this.maybeTriggerDeferredSteer(s, turn)) {
           return
         }
@@ -4502,7 +4527,7 @@ export class SessionBridgeManager {
             if (!hasTrailingUser) {
               const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
                 while (existingTurn.bufferedParts.length > 0) {
-                  controller.enqueue(existingTurn.bufferedParts.shift()!)
+                  bridge.enqueueToController(existingTurn, controller, existingTurn.bufferedParts.shift()!)
                 }
 
                 bridge.deliverToolResults(existingTurn, matchedResults)
@@ -4517,6 +4542,13 @@ export class SessionBridgeManager {
                   }
                 } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
                   bridge.scheduleFlushToolCalls(s, existingTurn)
+                } else if (existingTurn.pendingSteerCancel) {
+                  // Let delivered MCP/question responses flush before firing deferred steer.
+                  setImmediate(() => {
+                    if (s.activeTurn === existingTurn) {
+                      bridge.maybeTriggerDeferredSteer(s, existingTurn)
+                    }
+                  })
                 }
               })
               return { stream }
@@ -4822,9 +4854,11 @@ export class SessionBridgeManager {
         // pendingFreshHandoff covers the warm path: the fresh install happened
         // in an earlier call, so this turn consumes the flag to restore history.
         const preparePrompt = async () => {
-          const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
           const hadFreshStart = freshSession || s.pendingFreshHandoff === true
-          const useHandoff = needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+          const hasPriorTurns = firstForkTurn
+            ? options.prompt.filter((m) => m.role !== "system").length > 1
+            : hasPriorHistoryBeforeTrailingUser(options.prompt)
+          const useHandoff = needsHandoff || (hadFreshStart && hasPriorTurns)
           const stripCompactionCheckpoint = !useHandoff && !hadFreshStart && s.acpSessionHasDispatchedPrompt === true
           const activeUserCount = useHandoff && firstForkTurn ? await bridge.forkHandoffUserCount(s) : undefined
           const mediaCapabilities = procPromptMediaCapabilities(proc)
@@ -4920,7 +4954,7 @@ export class SessionBridgeManager {
         // No ACP work has started yet. Leave the preamble and fresh-session
         // handoff intact for the next call with the original input + steer.
         if (startupSteers.size > 0) {
-          return { stream: createImmediateTextStream("", "steered") }
+          return { stream: createImmediateTextStream("", "steered", steeredFinishReason(false).unified) }
         }
 
         const turn: ActiveTurn = {
@@ -5162,7 +5196,7 @@ export class SessionBridgeManager {
                 // Wait if any OpenCode tool call is still mid-roundtrip (shouldn't happen before HTTP reply, unless aborted)
                 if (turn.dispatchedCallIds.size === 0 && turn.controller) {
                   if (handoffWrite) await handoffWrite
-                  if (s.activeTurn !== turn || isTurnClosing(turn)) return
+                  if (s.activeTurn !== turn || isTurnClosing(turn) || !turn.controller || turn.dispatchedCallIds.size > 0) return
                   finalizeTurnStop(bridge.finalizeTurnHost, s, turn)
                 }
               })

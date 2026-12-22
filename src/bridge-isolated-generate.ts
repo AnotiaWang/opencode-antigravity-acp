@@ -1,5 +1,6 @@
 import type {
   LanguageModelV3CallOptions,
+  LanguageModelV3FinishReason,
   LanguageModelV3StreamPart,
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
@@ -76,6 +77,7 @@ export interface BridgeIsolatedGenerateHost {
 export function createImmediateTextStream(
   text: string,
   rawFinish: string,
+  unifiedFinish: LanguageModelV3FinishReason["unified"] = "stop",
 ): ReadableStream<LanguageModelV3StreamPart> {
   // Local harness statuses (cooldown blocks, restarts, missing CLI), not
   // turns that ran through `agy acp`. Tagged with a localStatus marker so
@@ -93,7 +95,7 @@ export function createImmediateTextStream(
       }
       controller.enqueue({
         type: "finish",
-        finishReason: { unified: "stop", raw: rawFinish },
+        finishReason: { unified: unifiedFinish, raw: rawFinish },
         usage: buildUsage(),
         ...localMeta,
       })

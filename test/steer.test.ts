@@ -9,6 +9,7 @@ import { readAllParts } from "./_helpers/stream.js"
 import { resolvePluginConfig } from "../src/config.js"
 import {
   ACP_PROVIDER_ID,
+  hasPriorHistoryBeforeTrailingUser,
   hasTrailingUserMessageAfterToolResults,
   isCompactionCheckpointOnlyPrompt,
   isSyntheticSystemUpdateMessage,
@@ -275,7 +276,7 @@ describe("SessionBridgeManager.handleSteer", () => {
       expect(proc.cancelCalls).toHaveLength(0)
       const parts = await readAllParts(first.stream)
       expect(parts.map((part) => part.type)).toEqual(["stream-start", "finish"])
-      expect(parts.at(-1).finishReason).toEqual({ unified: "stop", raw: "steered" })
+      expect(parts.at(-1).finishReason).toEqual({ unified: "tool-calls", raw: "steered" })
 
       // OpenCode omits the empty step when it rebuilds the prompt.
       const next = await lm.doStream({
@@ -292,7 +293,9 @@ describe("SessionBridgeManager.handleSteer", () => {
         { type: "text", text: "Focus on prices" },
       ])
       proc.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
-      await readAllParts(next.stream)
+      const nextParts = await readAllParts(next.stream)
+      // Fresh session after startupSteers stays on thin prompt (not handoff) so forkCheckpoint is preserved.
+      expect(typeof nextParts.at(-1)?.providerMetadata?.[ACP_PROVIDER_ID]?.forkCheckpoint).toBe("string")
     } finally {
       resume.resolve()
       await bridge.disposeAll()
@@ -1005,7 +1008,7 @@ describe("SessionBridgeManager.handleSteer", () => {
 
     const parts2 = await parts2Promise
     expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
-      unified: "stop",
+      unified: "tool-calls",
       raw: "steered",
     })
     // Must not emit an orphan cancelled tool-result for Step 1's sched-steer-cross-step
@@ -1741,7 +1744,11 @@ describe("index.ts inbox steer event subscription", () => {
       expect(proc.promptCalls).toHaveLength(scenario === "promoted" ? 0 : 1)
       expect(proc.cancelCalls).toHaveLength(0)
       proc.promptCalls[0]?.settle.resolve({ stopReason: "end_turn" })
-      expect((await readAllParts(stream)).at(-1).finishReason.raw).toBe(scenario === "promoted" ? "steered" : "end_turn")
+      expect((await readAllParts(stream)).at(-1).finishReason).toEqual(
+        scenario === "promoted"
+          ? { unified: "tool-calls", raw: "steered" }
+          : { unified: "stop", raw: "end_turn" },
+      )
     } finally {
       resume.resolve()
       load.mockRestore()
@@ -2024,9 +2031,411 @@ describe("index.ts inbox steer event subscription", () => {
       h.promptCalls[1].settle.resolve({ stopReason: "cancelled" })
       await steer2
       const parts2 = await reader2
-      expect(parts2.at(-1)?.finishReason).toEqual({ unified: "stop", raw: "steered" })
+      expect(parts2.at(-1)?.finishReason).toEqual({ unified: "tool-calls", raw: "steered" })
     } finally {
       resumeAuth.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("steer before visible output (reasoning-only or whitespace-only) closes with tool-calls/steered to avoid OpenCode EmptyResponse loop", async () => {
+    for (const kind of ["reasoning-only", "whitespace-only", "visible-after-whitespace"] as const) {
+      const { ctx } = makeMockCtx()
+      const { createProc, handles } = createFakeProcFactory()
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+        createProc,
+        pluginConfig: resolvePluginConfig(undefined, {}),
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const sid = `sess-steer-empty-${kind}`
+      try {
+        const turn1 = await lm.doStream({
+          headers: { "x-opencode-session-id": sid },
+          prompt: [{ role: "user", content: [{ type: "text", text: "Analyze data" }] }],
+        } as any)
+        const partsPromise = readAllParts(turn1.stream)
+        await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+        const handle = handles[0]
+
+        if (kind === "reasoning-only") {
+          handle.emitUpdate({
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: "Deep thinking without visible text..." },
+          })
+        } else if (kind === "whitespace-only") {
+          handle.emitUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "   \n\t  " },
+          })
+        } else {
+          handle.emitUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "   " },
+          })
+          handle.emitUpdate({
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Actual answer" },
+          })
+        }
+
+        await bridge.handleSteer(sid)
+        const parts = await partsPromise
+        expect(parts.find((p) => p.type === "finish")?.finishReason).toEqual({
+          unified: kind === "visible-after-whitespace" ? "stop" : "tool-calls",
+          raw: "steered",
+        })
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+  })
+
+  test("Step 2 buffered visible text restores stepHasVisibleOutput so steer closes with stop/steered", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+    })
+    const sid = "sess-steer-step2-buffered-visible"
+    bridge.updateContextSnapshot(sid, {
+      systemText: "",
+      agent: "build",
+      tools: {
+        execute: {
+          description: "Run JS code",
+          input: { type: "object", properties: { code: { type: "string" } } },
+        },
+      },
+    })
+    const lm = bridge.createLanguageModel("gemini-3-flash")
+    try {
+      const turn1 = await lm.doStream({
+        headers: { "x-opencode-session-id": sid },
+        prompt: [{ role: "user", content: [{ type: "text", text: "Run code" }] }],
+      } as any)
+      const parts1Promise = readAllParts(turn1.stream)
+      await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+      const handle = handles[0]
+
+      handle.emitUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "acp-mcp-buf",
+        name: "mcp_oc_execute",
+        status: "in_progress",
+      })
+      const mcpCallPromise = (bridge as any).handleIncomingMcpCall(
+        sid,
+        "execute",
+        { code: "return 1" },
+        new AbortController().signal,
+      )
+      const parts1 = await parts1Promise
+      const toolCallPart = parts1.find((p) => p.type === "tool-call" && p.toolName === "execute")
+      expect(toolCallPart).toBeDefined()
+
+      // Visible text arrives while Step 1 controller is detached -> goes into bufferedParts.
+      handle.emitUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Buffered visible reply" },
+      })
+
+      const turn2 = await lm.doStream({
+        headers: { "x-opencode-session-id": sid },
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Run code" }] },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: toolCallPart.toolCallId,
+                toolName: "execute",
+                output: { type: "text", value: "1" },
+              },
+            ],
+          },
+        ],
+      } as any)
+      const parts2Promise = readAllParts(turn2.stream)
+      await mcpCallPromise
+      handle.emitUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "acp-mcp-buf",
+        status: "completed",
+      })
+
+      await bridge.handleSteer(sid)
+      const parts2 = await parts2Promise
+      expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "stop",
+        raw: "steered",
+      })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("P0: deferred steer while pendingMcpCalls is open avoids EmptyResponse on both prompt settle and MCP abort", async () => {
+    for (const outcome of ["prompt-settle", "mcp-abort"] as const) {
+      const { ctx } = makeMockCtx()
+      const { createProc, handles } = createFakeProcFactory()
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+        createProc,
+        pluginConfig: resolvePluginConfig(undefined, {}),
+      })
+      const sid = `sess-steer-pending-mcp-${outcome}`
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      try {
+        const turn1 = await lm.doStream({
+          headers: { "x-opencode-session-id": sid },
+          prompt: [{ role: "user", content: [{ type: "text", text: "Run tool" }] }],
+        } as any)
+        const partsPromise = readAllParts(turn1.stream)
+        await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+        const handle = handles[0]
+
+        const mcpAbort = new AbortController()
+        const mcpPromise = (bridge as any).handleIncomingMcpCall(
+          sid,
+          "execute",
+          { code: "return 1" },
+          mcpAbort.signal,
+        )
+
+        // First steer arms pendingSteerCancel while pendingMcpCalls is open (before 60ms flush).
+        await bridge.handleSteer(sid)
+        expect(handle.cancelCalls).toEqual([])
+
+        if (outcome === "prompt-settle") {
+          handle.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+        } else {
+          mcpAbort.abort()
+        }
+
+        const [parts, mcpRes] = await Promise.all([partsPromise, mcpPromise])
+        expect(mcpRes.isError).toBe(true)
+        if (outcome === "mcp-abort") {
+          expect(handle.cancelCalls).toEqual([handle.promptCalls[0].sid])
+        }
+        const finish = parts.find((p) => p.type === "finish")
+        expect(finish?.finishReason).toEqual({ unified: "tool-calls", raw: "steered" })
+        expect(finish?.providerMetadata?.[ACP_PROVIDER_ID]?.forkCheckpoint).toBeUndefined()
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+  })
+
+  test("P0: deferred steer triggers after Step 2 deliverToolResults clears dispatchedCallIds, and pre-aborted MCP signal does not leak", async () => {
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+    })
+    const sid = "sess-steer-step2-deferred"
+    bridge.updateContextSnapshot(sid, {
+      systemText: "",
+      agent: "build",
+      tools: {
+        execute: {
+          description: "Run JS code",
+          input: { type: "object", properties: { code: { type: "string" } } },
+        },
+      },
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      const turn1 = await lm.doStream({
+        headers: { "x-opencode-session-id": sid },
+        prompt: [{ role: "user", content: [{ type: "text", text: "Run execute" }] }],
+      } as any)
+      const parts1Promise = readAllParts(turn1.stream)
+      await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+      const handle = handles[0]
+
+      // Pre-aborted signal returns immediately without registering in pendingMcpCalls.
+      const aborted = new AbortController()
+      aborted.abort()
+      const abortedRes = await (bridge as any).handleIncomingMcpCall(
+        sid,
+        "execute",
+        { code: "return 0" },
+        aborted.signal,
+      )
+      expect(abortedRes.isError).toBe(true)
+
+      // Live MCP call (without activeRelayedTools entry) flushes Step 1 -> dispatchedCallIds.
+      const mcpPromise = (bridge as any).handleIncomingMcpCall(
+        sid,
+        "execute",
+        { code: "return 1" },
+        new AbortController().signal,
+      )
+      const parts1 = await parts1Promise
+      const toolCallPart = parts1.find((p) => p.type === "tool-call" && p.toolName === "execute")
+      expect(toolCallPart).toBeDefined()
+
+      // Steer arrives while OpenCode is executing the tool -> arms pendingSteerCancel.
+      await bridge.handleSteer(sid)
+      expect(handle.cancelCalls).toEqual([])
+
+      // Step 2 resumes without trailing user message -> deliverToolResults clears
+      // dispatchedCallIds/pendingMcpCalls and triggers deferred steer via setImmediate.
+      const turn2 = await lm.doStream({
+        headers: { "x-opencode-session-id": sid },
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "Run execute" }] },
+          {
+            role: "tool",
+            content: [
+              {
+                type: "tool-result",
+                toolCallId: toolCallPart.toolCallId,
+                toolName: "execute",
+                output: { type: "text", value: "1" },
+              },
+            ],
+          },
+        ],
+      } as any)
+      const [parts2, mcpRes] = await Promise.all([readAllParts(turn2.stream), mcpPromise])
+      expect(mcpRes).toEqual({ content: [{ type: "text", text: "1" }], isError: false })
+      expect(handle.cancelCalls).toEqual([handle.promptCalls[0].sid])
+      expect(parts2.find((p) => p.type === "finish")?.finishReason).toEqual({
+        unified: "tool-calls",
+        raw: "steered",
+      })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("P1/P2: empty/reasoning-only/whitespace-only steered ACP steps do not mask non-ACP history, and hasPriorHistoryBeforeTrailingUser handles all prompt shapes", async () => {
+    expect(
+      hasPriorHistoryBeforeTrailingUser([
+        { role: "user", content: [{ type: "text", text: "First" }] },
+      ]),
+    ).toBe(false)
+    expect(
+      hasPriorHistoryBeforeTrailingUser([
+        { role: "user", content: [{ type: "text", text: "First" }] },
+        { role: "user", content: [{ type: "text", text: "Startup steer" }] },
+      ]),
+    ).toBe(false)
+    expect(
+      hasPriorHistoryBeforeTrailingUser([
+        { role: "user", content: [{ type: "text", text: "First" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
+      ]),
+    ).toBe(true)
+    expect(
+      hasPriorHistoryBeforeTrailingUser([
+        { role: "user", content: [{ type: "text", text: "First" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
+        {
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: "c1",
+              toolName: "execute",
+              output: { type: "text", value: "ok" },
+            },
+          ],
+        },
+      ] as any),
+    ).toBe(true)
+    expect(
+      hasPriorHistoryBeforeTrailingUser([
+        { role: "user", content: [{ type: "text", text: "First" }] },
+        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
+        { role: "user", content: [{ type: "text", text: "Follow-up" }] },
+      ]),
+    ).toBe(true)
+
+    for (const steeredContent of [
+      [],
+      [{ type: "reasoning", text: "Thinking only..." }],
+      [{ type: "text", text: "  \n\t " }],
+    ]) {
+      const { ctx } = makeMockCtx()
+      ;(ctx.session as any).context = () =>
+        Effect.succeed([
+          {
+            id: "msg-foreign",
+            type: "assistant",
+            model: { providerID: "openai", id: "gpt-5" },
+            content: [{ type: "text", text: "Foreign answer" }],
+            finish: "stop",
+            time: { created: 1, completed: 2 },
+          },
+          {
+            id: "msg-steered-empty",
+            type: "assistant",
+            model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+            content: steeredContent,
+            finish: "tool-calls",
+            rawFinish: "steered",
+            native: { acp: true },
+            time: { created: 3, completed: 4 },
+          },
+          {
+            id: "msg-user-steer",
+            type: "user",
+            text: "Steer correction",
+            time: { created: 5 },
+          },
+        ])
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+        pluginConfig: resolvePluginConfig(undefined, {}),
+      })
+      try {
+        expect(await (bridge as any).hasUnseenNonAcpContextHistory("ses-empty-steered-ctx")).toBe(
+          true,
+        )
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+
+    // Post-compaction [<conversation-checkpoint>, U2] on freshSession preserves checkpoint verbatim.
+    const { ctx } = makeMockCtx()
+    const { createProc, handles } = createFakeProcFactory()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
+      createProc,
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      readPreamble: () => undefined,
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      const res = await lm.doStream({
+        headers: { "x-opencode-session-id": "ses-fresh-compaction-cp" },
+        prompt: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: "<conversation-checkpoint>\n<summary>Earlier work</summary>\n</conversation-checkpoint>",
+              },
+            ],
+          },
+          { role: "user", content: [{ type: "text", text: "Continue task" }] },
+        ],
+      } as any)
+      await waitUntil(() => handles.length === 1 && handles[0].promptCalls.length === 1)
+      expect(handles[0].promptCalls[0].blocks).toEqual([
+        {
+          type: "text",
+          text: "<conversation-checkpoint>\n<summary>Earlier work</summary>\n</conversation-checkpoint>\n\n",
+        },
+        { type: "text", text: "Continue task" },
+      ])
+      handles[0].promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+      await readAllParts(res.stream)
+    } finally {
       await bridge.disposeAll()
     }
   })
