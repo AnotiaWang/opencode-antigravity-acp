@@ -5,6 +5,38 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.7.5 - 2026-12-22
+
+### 更新内容
+
+- **根治 OpenCode 后台预压缩与回合中自动压缩降级兜底**：
+  - 新增 `classifyCompactionInvocation()` 结合 `ctx.session.context` 与 `input.messages` 区分投机性后台预压缩（`background`）与真正的前台压缩（`foreground`）。当会话存在活跃 ACP 回合或 `foregroundTurnCount > 0` 且无外部插件已写入 `input.result` 时，后台预压缩通过 `Effect.interrupt` 干净中止而非返回本地兜底摘要，彻底避免向 OpenCode 预压缩缓存写入陈旧的 `Local checkpoint` 并在随后前台自动压缩时被直接采纳。
+  - 当真正的前台自动压缩在 Code Mode 中继工具暂停边界触发时，校验全部前置不变量并持有 `compactingPromise` 串行门闩后，先补齐尚未回传的中继工具结果（保留无损内联图片与 `data:image/...;base64,...` 解码）、排空中继调用并取消暂停中的 prompt，再在同一会话上执行原生 `agy` `/compact`（而非降级本地兜底）；同步补齐 `stopReason === "cancelled"` 与 `interruptGeneration` 取消校验、并发 `doStream` / `handleInterrupt` 串行护栏，以及压缩后 `buildThinAcpPromptBlocks()` 尾部工具/合成媒体块防重放守卫。
+- **适配 `agy 1.6.2` MCP 发现增强（JSONC/BOM、Agent Plugins 1.0/1.1 与工作区符号链接隔离）**：
+  - `src/agy-mcp-discovery.ts` 新增 `parseJsonc()`，原生解析含 `//` / `/* */` 注释、尾逗号及 UTF-8 BOM 的 `mcp_config.json` 与插件配置。
+  - 支持 Agent Plugins 1.0/1.1 的 `<plugin>/mcp.json`（含 `stdio` / `streamable-http` / `sse` 传输、`${PLUGIN_ROOT}` 展开与工作区边界约束）以及插件隔离的 `<plugin>/com.google.antigravity/mcp_config.json` overlay。
+  - 新增 `isPathInsideRoot()`（兼容 Windows `\\?\` 与 `\\?\UNC\` 扩展路径前缀）与 symlink 感知缓存指纹，将工作区发现路径、插件及命令约束在规范仓库根内，同时保留仓库内合法符号链接与受信任全局插件正常工作；同步更新中英文 README 徽章至 `agy CLI 1.6.2`。
+- **支持通用 MCP Form Elicitation 桥接与 `ask_question` 防劫持收紧**：
+  - 收紧 `elicitationToQuestions()` 为整表严格匹配（拒绝含非 `qN`/`qN_other` 属性、前导零键如 `q01`、非字符串/选择型 `qN_other` 或 MCP 专属 schema 约束的表单），避免劫持通用 MCP 表单。
+  - 新增 `elicitationToForm()` 并接入 `SessionBridgeManager.handleElicitation()`，将通用 MCP 表单（`string`、`number`、`integer`、`boolean`、`enum`/`oneOf`/`anyOf` 与多选 `array`）渲染为 OpenCode 原生会话表单，提供格式校验（`email`/`uri`/`date`/`date-time`）、Unicode 码点长度校验、ReDoS 正则静态防护与安全标题截断；在不支持原生表单的宿主或不受支持的 schema 上安全返回 `decline`。
+
+### What's Changed
+
+- **Eliminate local fallback compaction during OpenCode background precompute and mid-turn auto-compaction:**
+  - Add `classifyCompactionInvocation()` using `ctx.session.context` and `input.messages` to distinguish speculative `background` precompute from real `foreground` compaction. When an active ACP turn or `foregroundTurnCount > 0` is in progress and no external plugin already populated `input.result`, background precompute exits cleanly via `Effect.interrupt` instead of returning a local fallback summary—preventing stale `Local checkpoint` entries from poisoning OpenCode's precompute cache and being adopted verbatim on subsequent foreground auto-compaction.
+  - When foreground auto-compaction fires at a paused Code Mode relayed-tool boundary, validate pre-flight invariants under the `compactingPromise` barrier, deliver remaining tool results (preserving lossless inline images and decoding `data:image/...;base64,...` blocks), drain relayed calls, cancel and settle the paused prompt, and run native `agy` `/compact` directly on the live ACP session. Also harden `/compact` cancellation checks (`stopReason === "cancelled"` + `interruptGeneration`), serialize concurrent `doStream` / `handleInterrupt` paths, and guard `buildThinAcpPromptBlocks()` against replaying stale user turns or images when a post-compaction prompt ends with tool/synthetic-media tails.
+- **Adopt `agy 1.6.2` MCP discovery enhancements (JSONC/BOM, Agent Plugins 1.0/1.1 & workspace symlink confinement):**
+  - Add `parseJsonc()` in `src/agy-mcp-discovery.ts` to parse `mcp_config.json` and plugin discovery files with `//` / `/* */` comments, trailing commas, and UTF-8 BOM.
+  - Support Agent Plugins 1.0/1.1 `<plugin>/mcp.json` manifests (`stdio`, `streamable-http`, `sse`, bounded `${PLUGIN_ROOT}` expansion) and per-plugin isolated `<plugin>/com.google.antigravity/mcp_config.json` overlays.
+  - Add `isPathInsideRoot()` (handling Windows `\\?\` and `\\?\UNC\` prefixes) and symlink-aware cache fingerprinting to confine workspace configs, plugins, and plugin commands inside the canonical repository root while keeping in-workspace symlinks and trusted global plugins working. Sync English and Chinese README badges/docs to `agy CLI 1.6.2`.
+- **Bridge general MCP Form Elicitations & tighten `ask_question` matching:**
+  - Tighten `elicitationToQuestions()` to strict whole-form matching (rejecting mixed non-`qN` fields, leading-zero keys like `q01`, non-text/choice `qN_other`, and MCP-only keywords) so general MCP forms are never hijacked.
+  - Add `elicitationToForm()` wired into `SessionBridgeManager.handleElicitation()` to render general MCP forms (`string`, `number`, `integer`, `boolean`, `enum`/`oneOf`/`anyOf`, and multi-select `array`) via OpenCode native session forms, with format validation (`email`/`uri`/`date`/`date-time`), Unicode code-point length checks, static ReDoS protection on untrusted `pattern` regexes, surrogate-safe title truncation, and safe `decline` fallback when unsupported or native forms are unavailable.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.7.4...v0.7.5
+
+---
+
 ## v0.7.4 - 2026-12-22
 
 ### 更新内容
