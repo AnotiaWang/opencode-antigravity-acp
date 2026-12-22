@@ -5,6 +5,22 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.7.4 - 2026-12-22
+
+### 更新内容
+
+- **修复无可见输出时 `steer` 触发 OpenCode `EmptyResponse` 循环导致消息积压**：按每个 OpenCode step 精确追踪 `stepHasVisibleOutput`（与 OpenCode `hasVisibleOutput` 对齐，仅非空白 `text-delta` 或 `tool-input-start` / `tool-call` 计入可见输出，思考 `reasoning` 与纯空白文本不计入），并在 `executeSteerCancel()`、启动期 `startupSteers` 让步以及武装 `pendingSteerCancel` 期间提前结算的 `finalizeTurnStop()` 中，当当前 step 尚无可见输出时改用 `finishReason: { unified: "tool-calls", raw: "steered" }`（已有可见输出时维持 `"stop"`）；既能立即跳出 `SessionRunner.runStep` 触发 `SessionInbox.promote` 排空积压的 steer 消息，又不会在 UI 产生空泡或污染跨模型上下文。
+- **收口延迟 `steer` 并发竞态与历史/分叉判定边界**：统一抽取 `hasBlockingToolsForSteer()`，补齐 `handleIncomingMcpCall()` 已中止 `AbortSignal` 提前返回、`onAbort` 与中继工具 Step 2 `deliverToolResults()` 后的延迟 steer 补触发；`hasUnseenNonAcpContextHistory()` 跳过无可见输出的 `rawFinish === "steered"` 步骤，避免遮蔽跨模型历史；收窄 `hasPriorHistoryBeforeTrailingUser()`，避免全新会话经 `startupSteers` 后首轮误走 handoff 而丢失 `forkCheckpoint`。
+
+### What's Changed
+
+- **Fix stalled `steer` messages caused by OpenCode `EmptyResponse` retries on zero-visible-output steps:** Track `stepHasVisibleOutput` per OpenCode step (matching OpenCode's `hasVisibleOutput`: non-whitespace `text-delta` or `tool-input-start` / `tool-call`, excluding reasoning-only and whitespace-only output) across `emitPart` and Step 2 `bufferedParts` replay. When steering a step before any visible output—in `executeSteerCancel()`, startup `startupSteers` yield, or `finalizeTurnStop()` settling while `pendingSteerCancel` is armed—close with `finishReason: { unified: "tool-calls", raw: "steered" }` (keeping `"stop"` whenever visible output was emitted) so OpenCode bypasses `EmptyResponse`, exits `runStep`, and immediately promotes queued steer messages without UI or cross-model context pollution.
+- **Close deferred-steer race conditions and history/fork edge cases:** Deduplicate steer blocking checks into `hasBlockingToolsForSteer()`, short-circuit pre-aborted MCP signals, and re-trigger deferred steer after MCP `onAbort` and Step 2 `deliverToolResults()`. Skip zero-visible-output `rawFinish === "steered"` steps in `hasUnseenNonAcpContextHistory()` so they never mask prior non-ACP history, and refine `hasPriorHistoryBeforeTrailingUser()` so fresh sessions after `startupSteers` stay on the thin prompt and retain their initial `forkCheckpoint`.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.7.3...v0.7.4
+
+---
+
 ## v0.7.3 - 2026-12-19
 
 ### 更新内容
