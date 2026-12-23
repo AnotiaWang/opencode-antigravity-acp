@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.8.0 - 2026-12-23
+
+### 更新内容
+
+- **修复压缩后漏发新消息的问题**：`src/prompt-input.ts` 在每次请求中按消息 ID 和顺序区分摘要、用户输入与工具结果，取代 XML 标签计数和按角色标签猜测输入的做法。摘要里的 `<summary>` 示例或工具输出里的 `[User]` 不再干扰投递。恢复原生会话时只发送增量；新建会话时，16,000 字符的上限只适用于交接的纯文本历史，新消息和受支持的附件另行保留。缺少必要的身份或附件数据时，插件会提示补发。
+- **让 `agy` 在合适的时机压缩**：确认是前台压缩（含手动压缩）、会话空闲且历史一致时，优先使用原生 `/compact`，并保留其他插件已提供的摘要。后台预压缩不会打断请求。OpenCode 在回合中采纳摘要后，工具和请求继续执行，原生压缩推迟到会话空闲或下次请求前；若 `agy` 已自行压缩，则跳过重复操作。本地兜底摘要排除尚未投递的尾部输入，新会话接受历史交接后才保存映射。
+- **按调用 ID 交还工具结果，保留排队输入的最终顺序**：并行工具分别接收各自的结果和附件。确认整批调用被过滤时，插件返回结果不可用的提示，避免重发原请求。排队通知以 SDK 最终顺序和本次请求覆盖的消息 ID 为准，尊重其他插件的编辑、删除与重排。同文消息身份不明时不会触发取消。启动期间可撤回 `steer` 或改回排队，异步检查上下文时仍能处理后续事件。
+- **修复模型切换失败时的误投递和用量统计**：切换方式全部失败时，排队消息不会发往旧模型，已生效的模型缓存保持不变。403 触发全局熔断并明确提示消息未发送，429 只熔断目标模型所在的额度池。`beginPromptUsage()` 分开结算工具步骤的累计用量和新 RPC 的输入用量。旧会话的延迟回调也无法覆盖或删除新映射。
+- **文档与验证**：在根目录 `AGENTS.md` 记录适配原则，同步更新中英文 README。使用 OpenCode 2.6.6 实际宿主和模拟 ACP 服务验证消息投递。此次重构连同测试和文档净减 2,268 行，其中生产代码净减 609 行。
+
+### What's Changed
+
+- **Fix missing messages after compaction.** `src/prompt-input.ts` uses per-request message IDs and ordering to distinguish summaries, new input and tool results. This replaces XML tag counting and role inference, so a literal `<summary>` in a summary or `[User]` in tool output no longer changes what gets sent. Resumed sessions receive only new input. For fresh sessions, the 16,000-character limit applies only to plain-text history; new messages and supported attachments stay outside that budget. The plugin asks you to resend input when required IDs or attachment data are missing.
+- **Let `agy` compact when the session is ready.** Foreground compaction, including manual requests, prefers native `/compact` when the session is idle and its history matches OpenCode's. Summaries supplied by other plugins are preserved. Background preparation leaves active requests running. If OpenCode adopts a summary mid-turn, tools and the request continue; native compaction waits until the session is idle or just before the next request, and is skipped if `agy` already compacted. Local fallback summaries exclude unsent trailing input. The plugin saves a new session mapping only after the session accepts the handoff.
+- **Route tool results by call ID and respect the final queue order.** Parallel calls receive their own results and attachments. If a filter removes an entire batch, the plugin reports unavailable results without replaying the original request. Queued notifications follow the final SDK order and the IDs covered by the request, including edits, deletions and reordering by other plugins. Identical text with ambiguous ownership cannot trigger cancellation. You can withdraw a startup `steer` or move it back to the queue, and asynchronous context checks keep later events flowing.
+- **Prevent misdelivery when model selection fails and correct usage accounting.** If every switch attempt fails, queued input stays unsent and the cached active model stays unchanged. A 403 trips the global circuit breaker and tells you the message was not sent; a 429 affects only the target model's quota pool. `beginPromptUsage()` separates cumulative tool-step usage from the next RPC's input. Late callbacks from an old session cannot overwrite or remove a newer mapping.
+- **Documentation and verification.** The root `AGENTS.md` records the integration principles, and both READMEs are updated. Message delivery was verified with OpenCode 2.6.6 connected to a simulated ACP server. The refactor, tests and documentation remove a net 2,268 lines, including 609 lines of production code.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.7.5...v0.8.0
+
 ## v0.7.5 - 2026-12-22
 
 ### 更新内容
