@@ -5,6 +5,22 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.8.1 - 2026-12-23
+
+### 更新内容
+
+- **修复 `oc` 中转工具在会话重建后沿用空缓存的问题**：`agy` 会在同一进程内按 MCP 地址缓存 `tools/list`，包括预热阶段获取的空列表。现在每次建立 ACP 会话都会为 `oc` 中转地址附加独立的启动标识，确保 `execute`、`subagent` 等 OpenCode 工具重新加载，同时普通续聊继续复用原有会话和地址。
+- **在原生 `agy` 子任务运行期间发送补充消息时保留子任务**：已调用 `invoke_subagent` 或 `send_message` 的回合，在 `agy 1.5.0+` 上改用原生回合内 `session/prompt` 补发消息，不再发送会连带停止子任务的 `session/cancel`；连续补充和撤回也能正确交接。旧版、未知版本或需要切换模型时，补充消息等待当前请求正常结束后发送。用户主动停止仍会取消整个任务树，并确保前导说明只保存一次、重复的收件箱通知不会重复触发补发。
+- **文档与验证**：更新中英文 `steer` 说明。新增回归测试覆盖空工具列表重建、原生子代理运行时的工具结果交接、连续补发与停止；使用本机 `agy 1.6.2` 验证了同进程重建后的工具重新加载及原生补发行为。全量 751 项测试、类型检查和构建通过。
+
+### What's Changed
+
+- **Fix stale empty `oc` relay tool caches after session recreation.** `agy` caches `tools/list` by MCP URL within a process, including an empty list fetched during warm-up. Each ACP launch now uses a distinct `oc` relay URL so OpenCode tools such as `execute` and `subagent` load reliably, while ordinary continuations keep the existing session and URL.
+- **Preserve native `agy` subagent tasks when steering.** Turns that called `invoke_subagent` or `send_message` now send follow-ups through native in-turn `session/prompt` on `agy 1.5.0+` instead of `session/cancel`, which also stops child tasks. Repeated follow-ups and withdrawals hand off correctly. On older or unidentified versions, or when switching models, follow-ups wait for the current request to finish. Explicit Stop still cancels the task tree, and preamble delivery and inbox deduplication remain correct.
+- **Documentation and verification.** Updated the English and Chinese `steer` documentation. Added regression coverage for empty tool-list recreation, relay hand-off while native children run, repeated follow-ups and explicit Stop. Verified tool reload after in-process recreation and native follow-up behavior against local `agy 1.6.2`. All 751 tests, typecheck and build pass.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.8.0...v0.8.1
+
 ## v0.8.0 - 2026-12-23
 
 ### 更新内容
