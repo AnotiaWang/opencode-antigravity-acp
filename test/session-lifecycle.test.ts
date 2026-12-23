@@ -32,7 +32,7 @@ const history: Prompt = [
 
 function fakeProc(seq: number, callbacks: AcpProcessOptions) {
   let nextSession = 0
-  const newSession = mock(async () => ({ sessionId: `acp-${seq}-${++nextSession}` }))
+  const newSession = mock(async (_input: Parameters<AcpProcess["newSession"]>[0]) => ({ sessionId: `acp-${seq}-${++nextSession}` }))
   const resumeSession = mock(async (_input: { sessionId: string }): Promise<{ sessionId: string }> => {
     throw new Error("no session to resume")
   })
@@ -182,6 +182,32 @@ function setup(
     },
   }
 }
+
+test("a refreshed session on the same process cannot reuse an empty cached oc tools/list", async () => {
+  const h = setup()
+  const cache = new Map<string, string[]>()
+  async function list() {
+    await h.ensure()
+    const server = h.procs[0].newSession.mock.calls.at(-1)![0].mcpServers?.find(m => m.name === "oc")
+    if (!server || !("url" in server)) throw new Error("Expected an oc HTTP relay")
+    if (!cache.has(server.url)) {
+      const response = await fetch(server.url, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...Object.fromEntries((server.headers ?? []).map(h => [h.name, h.value])) },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      })
+      const body = await response.json() as { result: { tools: { name: string }[] } }
+      cache.set(server.url, body.result.tools.map(t => t.name))
+    }
+    return cache.get(server.url)
+  }
+  expect(await list()).toEqual([])
+  h.changeTools()
+  expect(await list()).toEqual(["execute"])
+  expect(await list()).toEqual(["execute"])
+  expect(h.procs).toHaveLength(1)
+  expect(h.procs[0].newSession).toHaveBeenCalledTimes(2)
+})
 
 test("concurrent ensures join a single in-place refresh", async () => {
   const h = setup()

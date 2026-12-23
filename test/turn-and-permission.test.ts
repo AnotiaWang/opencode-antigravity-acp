@@ -18,7 +18,7 @@ import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
 import { capturePromptOrigins } from "../src/prompt-input.js"
 import { elicitationToForm, elicitationToQuestions } from "../src/question-bridge.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
-import { deferred } from "./_helpers/async.js"
+import { deferred, waitUntil } from "./_helpers/async.js"
 import { createFakeProc } from "./_helpers/fake-proc.js"
 import { createMockCtx } from "./_helpers/mock-ctx.js"
 import { readAllParts as readParts } from "./_helpers/stream.js"
@@ -274,7 +274,7 @@ test("a terminal flush rejects only unsent relay calls even with no controller",
 async function relayStep(run: Awaited<ReturnType<typeof startTurn>>, count = 1) {
   const replies = Array.from({ length: count }, () => run.relay())
   run.bridge["tryFlushToolCalls"](run.session, run.turn)
-  const ids = (await readParts(run.stream)).filter(p => p.type === "tool-call").map(p => p.toolCallId)
+  const ids = (await readParts(run.stream)).filter(p => p.type === "tool-call" && !p.providerExecuted).map(p => p.toolCallId)
   expect(ids).toHaveLength(count)
   const resume = (text?: string, options: {
     model?: typeof run.model
@@ -460,6 +460,104 @@ test("a newly adopted checkpoint waits for a late result without rerunning or ca
 })
 
 const notice = { role: "user" as const, id: "notice", content: [{ type: "text" as const, text: "new input" }] }
+
+test.each(["invoke_subagent", "send_message"])("steer after %s keeps the native task tree running", async name => {
+  const run = await startTurn({ pure: true, userID: "original" })
+  try {
+    run.proc.agentVersion = "1.6.2"
+    run.emit({ sessionUpdate: "tool_call", name, toolCallId: "launch", status: "in_progress" })
+    if (name === "invoke_subagent") {
+      await run.bridge.handleSteer(run.sessionID, "withdrawn")
+      await run.bridge.handleSteer(run.sessionID, notice.id)
+      run.bridge.clearStartupSteer(run.sessionID, "withdrawn")
+    }
+    run.emit({ sessionUpdate: "tool_call_update", toolCallId: "launch", status: "completed" })
+    if (name === "send_message") await run.bridge.handleSteer(run.sessionID, notice.id)
+    expect(run.proc.cancelCalls).toEqual([])
+    const parts = await readParts(run.stream)
+    expect(parts.filter(p => p.type === "tool-result").map(p => p.toolCallId)).toEqual(["launch"])
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steered" } })
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "still working" } })
+    const next = deferred<AcpPromptResult>()
+    const send = spyOn(run.proc, "prompt").mockImplementationOnce(() => next.promise)
+    run.ctx.session.context = () => Effect.succeed([{ id: notice.id, type: "user", text: "new input" }])
+    const messages = [{ ...run.user, id: "original" }, notice]
+    const { stream } = await run.model.doStream({ headers: run.headers, prompt: messages, providerOptions: {
+      [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(messages, run.sessionID) },
+    } })
+    await waitUntil(() => send.mock.calls.length > 0)
+    expect(send.mock.calls).toEqual([[run.turn.acpSessionId, notice.content]])
+    // agy settles the original RPC as soon as it accepts the steer.
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(run.bridge.getState(run.sessionID).busy).toBe(true)
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "child finished" } })
+    next.resolve({ stopReason: "end_turn" })
+    const resumed = await readParts(stream)
+    expect(resumed.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["still working", "child finished"])
+    expect(run.proc.cancelCalls).toEqual([])
+    expect(run.bridge.getState(run.sessionID).busy).toBe(false)
+    await run.session.promptStorageWrite
+    expect(run.storage.get(`antigravity-acp:preamble:${run.sessionID}`)).toBe(run.turn.acpSessionId)
+  } finally { await run.cleanup() }
+})
+
+test("a steer with a relay result reaches agy while its native subagent is running", async () => {
+  const run = await startTurn()
+  try {
+    run.proc.agentVersion = "1.6.2"
+    run.emit({ sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId: "launch", status: "completed" })
+    run.emit({ sessionUpdate: "tool_call", name: "mcp_oc_execute", toolCallId: "relay", status: "in_progress" })
+    const { replies, resume } = await relayStep(run)
+    await run.bridge.handleSteer(run.sessionID, notice.id)
+    run.ctx.session.context = () => Effect.succeed([{ id: notice.id, type: "user", text: "new input" }])
+    const step = resume("new input", { hook: [notice] })
+    expect((await replies[0]).content).toEqual([{ type: "text", text: "final text" }])
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.proc.cancelCalls).toEqual([])
+    run.emit({ sessionUpdate: "tool_call_update", toolCallId: "relay", status: "completed" })
+    const { stream } = await step
+    await waitUntil(() => run.proc.promptCalls.length === 2)
+    expect(run.proc.promptCalls[1].blocks).toEqual(notice.content)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(run.turn.controller).toBeDefined()
+    await run.bridge.handleInterrupt(run.sessionID)
+    expect(run.proc.cancelCalls).toEqual([run.turn.acpSessionId])
+    expect((await readParts(stream)).at(-1)?.type).toBe("error")
+  } finally { await run.cleanup() }
+})
+
+test("withdrawing a steer during launch leaves the subagent alone, and Stop still cancels during host promotion", async () => {
+  const run = await startTurn()
+  try {
+    run.proc.agentVersion = "1.6.2"
+    run.emit({ sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId: "launch", status: "in_progress" })
+    await run.bridge.handleSteer(run.sessionID, "withdrawn")
+    run.bridge.clearStartupSteer(run.sessionID, "withdrawn")
+    run.emit({ sessionUpdate: "tool_call_update", toolCallId: "launch", status: "completed" })
+    expect(run.turn.controller).toBeDefined()
+    await run.bridge.handleSteer(run.sessionID, "next")
+    await readParts(run.stream)
+    expect(run.proc.cancelCalls).toEqual([])
+    await run.bridge.handleInterrupt(run.sessionID)
+    expect(run.proc.cancelCalls).toEqual([run.turn.acpSessionId])
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.bridge.getState(run.sessionID).busy).toBe(false)
+  } finally { await run.cleanup() }
+})
+
+test("unknown agy versions defer steering a native subagent until the prompt settles", async () => {
+  const run = await startTurn()
+  try {
+    run.emit({ sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId: "launch", status: "completed" })
+    await run.bridge.handleSteer(run.sessionID, "one")
+    await run.bridge.handleSteer(run.sessionID, "two")
+    expect(run.proc.cancelCalls).toEqual([])
+    expect(run.turn.controller).toBeDefined()
+    run.prompt.resolve({ stopReason: "end_turn" })
+    expect((await readParts(run.stream)).at(-1)?.type).toBe("finish")
+  } finally { await run.cleanup() }
+})
 
 test.each(["disabled steer", "synthetic input"])("%s delivers new input once when agy finishes naturally", async (kind: string) => {
   const synthetic = kind === "synthetic input"

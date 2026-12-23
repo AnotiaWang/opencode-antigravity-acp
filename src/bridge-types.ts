@@ -288,6 +288,10 @@ export interface ActiveTurn extends StreamBlockState {
   /** Exact per-call measurements until the matching tool-result closes the card. */
   toolContexts?: Map<string, JSONObject>
   nativeSubagentRoles?: Map<string, string>
+  /** A successful launch or message can leave a child running until the prompt settles. */
+  subagentSteer?: "prompt" | "queue"
+  /** The host step yielded for inbox promotion; the ACP prompt still owns its children. */
+  awaitingSteer?: boolean
   parentTranscriptOffset?: number
   subagentWatcher?: AgySubagentProgressWatcher
   subagentProgressAfter?: number
@@ -305,8 +309,8 @@ export interface ActiveTurn extends StreamBlockState {
   dispatchedCallIds: Set<string>
   /** An already visible checkpoint cannot have flattened this batch. */
   relayCheckpointID?: string
-  /** Resume only after all results belonging to the attached step have arrived. */
-  resumeRelay?: () => void
+  /** Resume after the host returns the step's results or promotes a steer. */
+  resumeRelay?: (steer?: boolean) => void
   /** The latest host step selects the model for all its unsent input. */
   queuedInput?: { input: PromptInput; modelID: string; variant?: string }
   flushTimer?: ReturnType<typeof setTimeout>
@@ -638,7 +642,7 @@ export const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gp
 export const SETTLING_PROMPT_TIMEOUT_MS = 2000
 
 /**
- * Bounded grace window in `executeSteerCancel` after sending `session/cancel`
+ * Bounded grace window in `advanceSteer` after sending `session/cancel`
  * (a fire-and-forget notification) so `agy` can finish settling the cancelled
  * `session/prompt` and flush its `gen_metadata` row to SQLite before we report
  * turn usage. The next steered turn would await `s.settlingPrompt` anyway, so
@@ -694,12 +698,16 @@ export function hasBlockingNativeTools(turn: ActiveTurn): boolean {
 
 export function hasBlockingToolsForSteer(turn: ActiveTurn): boolean {
   return Boolean(
-    hasBlockingNativeTools(turn) ||
+    turn.subagentSteer === "queue" || hasBlockingNativeTools(turn) ||
       turn.pendingForms?.size ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0 ||
       turn.pendingMcpCalls.size > 0,
   )
+}
+
+export function isWaitingForHost(turn?: ActiveTurn): boolean {
+  return !!turn && !turn.controller && !!(turn.awaitingSteer || turn.dispatchedCallIds?.size)
 }
 
 export function isTurnClosing(turn: ActiveTurn): boolean {

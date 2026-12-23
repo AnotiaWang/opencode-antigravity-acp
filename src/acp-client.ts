@@ -790,6 +790,8 @@ export function formatAcpAutoReviewNote(autoReview: AcpAutoReviewMetadata): stri
 }
 
 export const MIN_AGY_NATIVE_COMPACT_VERSION = "1.3.5"
+// agy CLI 1.5.0 documents steering a running turn with a second session/prompt.
+export const MIN_AGY_NATIVE_STEER_VERSION = "1.5.0"
 export const MIN_AGY_SINGLE_PROCESS_HTTP_MCP_VERSION = "1.5.26"
 export const MIN_AGY_MULTIMODAL_MEDIA_VERSION = "1.5.27"
 export const MIN_AGY_FORK_POINT_VERSION = "1.5.28"

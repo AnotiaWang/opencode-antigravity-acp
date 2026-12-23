@@ -154,7 +154,7 @@ function descriptorSignature(descriptors: readonly McpToolDescriptor[]): string 
 
 /**
  * Signature of the MCP tool set that `agy acp` actually sees for a session
- * (`tools/list` is fetched once at session/new and cached per acpSessionId).
+ * (the local relay URL changes on launch so agy fetches a fresh `tools/list`).
  * Standard Pure ACP (no host/OpenChamber custom tools) stays `"pure"`; Pure ACP
  * with host-injected non-MCP tools fingerprints only those relayed descriptors;
  * Code Mode fingerprints the live snapshot so a warmed empty-list session or a

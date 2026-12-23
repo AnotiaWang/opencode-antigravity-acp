@@ -72,7 +72,11 @@ The proxy forwards the client's `User-Agent` unless the server config sets one. 
 
 Enabled by default (`ANTIGRAVITY_ACP_STEER=0` or `options.steer: false` to disable). If you steer during ACP startup, authentication, or model selection, the plugin lets OpenCode combine the original request and the follow-up before sending them to the model. If you withdraw the follow-up or switch it back to `queue` during startup, the original request proceeds as usual.
 
-During a turn, the first `steer` waits for foreground tools and relayed calls to finish. The plugin returns Code Mode results and `ask_question` answers before cancelling the current request and continuing in the same session when possible. While the first `steer` is pending, you can withdraw it, switch it to `queue`, or send a second distinct `steer` to cancel immediately.
+During a turn, the first `steer` waits for foreground tools and relayed calls to finish. The plugin returns Code Mode results and `ask_question` answers first. While waiting, you can withdraw the follow-up or switch it to `queue`.
+
+Once a turn calls `invoke_subagent` or `send_message`, cancelling the parent request would also stop native child tasks. On `agy 1.5.0+`, the plugin sends follow-ups through native `session/prompt` in the same turn, keeping children running even across repeated steers. On older or unidentified versions, or when switching models, follow-ups wait for the current request to finish. Use **Stop** to end the task.
+
+For other turns the plugin cancels the current request and continues in the same session when possible. A second distinct `steer` cancels immediately while waiting for tools.
 
 With `steer` disabled, follow-ups received alongside tool results wait for the current request to finish normally. Recognized OpenCode notifications also wait when they arrive on their own.
 

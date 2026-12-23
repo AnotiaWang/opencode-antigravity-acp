@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
-import type { BridgeSession } from "./bridge-types.js"
+import { isWaitingForHost, type BridgeSession } from "./bridge-types.js"
 import {
   ACP_NOTICE_METADATA_SOURCE,
   ACP_PROVIDER_ID,
@@ -444,9 +444,9 @@ export async function resolvePromptInput(
   const history: LanguageModelV3Prompt = messages.slice(0, boundary)
   const checkpointID = completed?.id ?? preparedID ?? (!context ? session?.compaction?.observedID : undefined)
   const prior = session && dispatched.get(session)
-  const paused = !!session?.activeTurn?.dispatchedCallIds?.size && !session.activeTurn.controller
+  const paused = isWaitingForHost(session?.activeTurn)
   const users = origins && matchUsers(messages, origins, boundary, checkpointID, paused ? prior : undefined)
-  // OpenCode may omit an empty steered assistant. A paused tool batch is
+  // OpenCode may omit an empty steered assistant. A paused host step is
   // still the original turn; only a separate turn can retry the same ID.
   const hasNewId = prior && users && [...users].some(([i, { id }]) =>
     i >= boundary && id && !prior.has(id) && id !== checkpointID)
