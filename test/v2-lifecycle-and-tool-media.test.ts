@@ -14,9 +14,9 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
-  hasTrailingUserMessageAfterToolResults,
   isSyntheticToolResultMediaMessage,
 } from "../src/history-sanitizer.js"
+import { capturePromptOrigins, resolvePromptInput } from "../src/prompt-input.js"
 import pluginDef, { ACP_NOTICE_METADATA_SOURCE } from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
@@ -105,8 +105,90 @@ function makeMockCtx(opts?: {
   return { ...handle, sessionInfos }
 }
 
-describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
-  test("recognizes OpenCode synthetic tool-result media carrier and prevents false steer", () => {
+describe("oc relay tool-result image passthrough & steer guard", () => {
+  const incoming = (prompt: any[], hook?: any[]) => resolvePromptInput({
+    prompt, providerOptions: hook ? { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(hook, "ses") } } : undefined,
+  }, "ses", async () => undefined)
+  const hookResult = (id: string, data?: string) => ({ role: "tool", content: [{ type: "tool-result", id,
+    result: { type: "content", value: [{ type: "text", text: "before edit" },
+      ...(data ? [{ type: "file", mime: "image/png", uri: `data:image/png;base64,${data}` }] : [])] } }] })
+  const sdkResult = (toolCallId: string, value = OPENCODE_TOOL_MEDIA_PLACEHOLDER) => ({ role: "tool", content: [
+    { type: "tool-result", toolCallId, output: { type: "text", value } },
+  ] })
+  const carrier = (...files: (string | Uint8Array)[]) => ({ role: "user", content: [
+    { type: "text", text: OPENCODE_TOOL_MEDIA_USER_PREFIX },
+    ...files.map(data => ({ type: "file", mediaType: "image/png", data })),
+  ] })
+  const image = (data = SAMPLE_PNG_B64) => ({ type: "image", mimeType: "image/png", data })
+  const relayResults = async (hook: any[], ...prompt: any[]) => {
+    const input = await incoming(prompt, hook)
+    expect(input.active).toBeEmpty()
+    return extractToolResultsFromPrompt(prompt, new Set(["a", "b"]), input.media)
+  }
+
+  test("request-local tool result IDs include a subsequently removed result without any tool payload", async () => {
+    const hook = [{ role: "assistant", content: [{ type: "tool-call", id: "unfinished" }] },
+      hookResult("b", SAMPLE_PNG_B64), { role: "tool", content: [
+      { type: "tool-result", id: "a", result: { type: "text", value: "private marker" } },
+      { type: "tool-result", id: "c", result: { type: "error", value: "private failure" } },
+    ] }]
+    const encoded = JSON.stringify(capturePromptOrigins(hook as any, "ses"))
+    expect(encoded).not.toContain(SAMPLE_PNG_B64)
+    expect(encoded).not.toMatch(/before edit|private/)
+    const decode = (antigravityAcpInput: any) => resolvePromptInput({ prompt: [sdkResult("a", "final")] as any,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput } } }, "ses", async () => undefined)
+    const origins = JSON.parse(encoded)
+    expect((await decode(origins)).toolResultIds).toEqual(new Set(["a", "b", "c"]))
+    expect((await incoming([], [])).toolResultIds).toEqual(new Set())
+    expect((await incoming([])).toolResultIds).toBeUndefined()
+    for (const invalid of [{ sessionID: "other" }, { toolResultIds: ["a", 3] }, { toolResultIds: undefined }]) {
+      expect((await decode({ ...origins, ...invalid })).toolResultIds).toBeUndefined()
+    }
+  })
+
+  test.each([SAMPLE_PNG_B64, SAMPLE_PNG_BYTES])("only the surviving media placeholder can own identical tool images (%#)", async data => {
+    const hook = [hookResult("a", SAMPLE_PNG_B64), hookResult("b", SAMPLE_PNG_B64)]
+    const results = await relayResults(hook, sdkResult("a", "[redacted]"), sdkResult("b"), carrier(data))
+    expect(results.get("a")?.content).toEqual([{ type: "text", text: "[redacted]" }])
+    expect(results.get("b")?.content).toEqual([image()])
+  })
+
+  test("a missing copy of identical media cannot be guessed from sibling order", async () => {
+    const hook = [hookResult("a", SAMPLE_PNG_B64), hookResult("b", SAMPLE_PNG_B64)]
+    for (const copies of [1, 2]) {
+      const results = await relayResults(hook, sdkResult("b"), sdkResult("a"), carrier(...Array(copies).fill(SAMPLE_PNG_B64)))
+      for (const id of ["a", "b"]) {
+        expect(results.get(id)?.content).toEqual(copies === 2 ? [image()] :
+          [{ type: "text", text: "Tool media could not be attributed to this call." }])
+      }
+    }
+  })
+
+  test("a file from a filtered call cannot replace a sibling's image or become user input", async () => {
+    const hook = [hookResult("a", SAMPLE_PNG_B64), hookResult("b", Buffer.from([...SAMPLE_PNG_BYTES, 1]).toString("base64"))]
+    const results = await relayResults(hook, sdkResult("a", "[redacted]"), sdkResult("b"), carrier(SAMPLE_PNG_BYTES))
+    expect(results.get("a")?.content).toEqual([{ type: "text", text: "[redacted]" }])
+    expect(results.get("b")?.content).toEqual([{ type: "text", text: "Tool media could not be attributed to this call." }])
+    const removed = await relayResults(hook, sdkResult("b", "[redacted]"), carrier(SAMPLE_PNG_BYTES))
+    expect(removed.get("b")?.content).toEqual([{ type: "text", text: "[redacted]" }])
+  })
+
+  test("byte arrays and data URLs match by content, including a user's literal copy of a carrier", async () => {
+    const second = new Uint8Array([...SAMPLE_PNG_BYTES, 1])
+    const encoded = Buffer.from(second).toString("base64")
+    const hook: any[] = [hookResult("a", SAMPLE_PNG_B64), hookResult("b", encoded)]
+    const results = await relayResults(hook, sdkResult("a"), sdkResult("b"), carrier(second, SAMPLE_PNG_BYTES))
+    expect(results.get("a")?.content).toEqual([image()])
+    expect(results.get("b")?.content).toEqual([image(encoded)])
+    hook.push({ role: "user", id: "human", content: [carrier().content[0], {
+      type: "media", media: { mediaType: "image/png", source: { type: "base64", data: SAMPLE_PNG_B64 } },
+    }] })
+    const manual = carrier(SAMPLE_PNG_BYTES)
+    const final = await incoming([sdkResult("a", "[redacted]"), manual], hook)
+    expect(final.active).toEqual([manual])
+  })
+
+  test("recognizes OpenCode synthetic tool-result media carrier and prevents false steer", async () => {
     const expected = new Set(["call-img-1"])
     const syntheticMediaUser = {
       role: "user" as const,
@@ -140,7 +222,7 @@ describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
       syntheticMediaUser,
     ]
 
-    expect(hasTrailingUserMessageAfterToolResults(promptPlaceholder, expected)).toBe(false)
+    expect((await incoming(promptPlaceholder)).canSteer).toBe(false)
     const extracted = extractToolResultsFromPrompt(promptPlaceholder, expected)
     const res = extracted.get("call-img-1")!
     expect(res.isError).toBe(false)
@@ -168,7 +250,7 @@ describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
       syntheticMediaUser,
     ]
 
-    expect(hasTrailingUserMessageAfterToolResults(promptTextAndImage, expected)).toBe(false)
+    expect((await incoming(promptTextAndImage)).canSteer).toBe(false)
     const extractedB = extractToolResultsFromPrompt(promptTextAndImage, expected)
     expect(extractedB.get("call-img-1")?.content).toEqual([
       { type: "text", text: "Captured viewport 1280x720" },
@@ -216,8 +298,7 @@ describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
       { type: "image", data: SECOND_PNG_B64, mimeType: "image/png" },
     ])
 
-    // Case D: 2 image-only tool results with 3 images total -> target gets all 3,
-    // sibling placeholder is rewritten so it never claims a following user message.
+    // Insufficient attribution: never assign every file to the last sibling.
     const promptMismatchCounts: any = [
       {
         role: "tool",
@@ -250,13 +331,42 @@ describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
       promptMismatchCounts,
       new Set(["call-x", "call-y"]),
     )
-    expect(extractedD.get("call-x")?.content).toEqual([
-      { type: "text", text: "Media attached in sibling tool result." },
-    ])
-    expect(extractedD.get("call-y")?.content.length).toBe(3)
+    for (const id of ["call-x", "call-y"]) {
+      expect(extractedD.get(id)?.content).toEqual([
+        { type: "text", text: "Tool media could not be attributed to this call." },
+      ])
+    }
   })
 
-  test("handles non-image PDF attachments, inline image-data, real steer after media, and manual user image steer", () => {
+  test.each([true, false])("lifted media stay with their call across text edits (second has image: %s)", async second => {
+    const ids = ["a", "b"]
+    const data = [SAMPLE_PNG_B64, Buffer.from([...SAMPLE_PNG_BYTES, 1]).toString("base64")]
+    const hook = ids.map((id, i) => hookResult(id, !i || second ? data[i] : undefined))
+    const prompt: any[] = ids.map(id => ({ role: "tool", content: [{ type: "tool-result", toolCallId: id,
+      output: { type: "content", value: [{ type: "text", text: `edited ${id}` }] } }] }))
+    prompt.push(carrier(...data.slice(0, second ? 2 : 1)))
+    const input = await incoming(prompt, hook)
+    const results = extractToolResultsFromPrompt(prompt, new Set(ids), input.media)
+    expect(input.active).toBeEmpty()
+    for (const [i, id] of ids.entries()) {
+      expect(results.get(id)?.content).toEqual([{ type: "text", text: `edited ${id}` },
+        ...(!i || second ? [{ type: "image", mimeType: "image/png", data: data[i] }] : [])])
+    }
+    const removed = prompt.slice(0, -1)
+    const withoutFiles = extractToolResultsFromPrompt(removed, new Set(ids), (await incoming(removed, hook)).media)
+    expect(withoutFiles.get("a")).toMatchObject({ mediaResolved: true, content: [{ type: "text", text: "edited a" }] })
+    const edited = structuredClone(prompt)
+    const replacement = Buffer.from([...SAMPLE_PNG_BYTES, 3]).toString("base64")
+    edited.at(-1).content[1].data = replacement
+    const final = extractToolResultsFromPrompt(edited, new Set(ids), (await incoming(edited, hook)).media)
+    expect(final.get("a")?.content[1]).toMatchObject({ type: "image", data: replacement })
+    // A real user after a plain-text tool result can submit the same prefix and image.
+    const manual = await incoming(prompt, [{ id: "user", role: "user", content: [prompt.at(-1).content[0]] }])
+    expect(manual.active).toEqual([prompt.at(-1)])
+    expect(extractToolResultsFromPrompt(prompt, new Set(ids), manual.media).get("b")?.content).toHaveLength(1)
+  })
+
+  test("handles non-image PDF attachments, inline image-data, real steer after media, and manual user image steer", async () => {
     const expected = new Set(["call-1"])
 
     // PDF attachment falls back to text label without triggering steer
@@ -285,7 +395,7 @@ describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
         ],
       },
     ]
-    expect(hasTrailingUserMessageAfterToolResults(pdfPrompt, expected)).toBe(false)
+    expect((await incoming(pdfPrompt)).canSteer).toBe(false)
     expect(extractToolResultsFromPrompt(pdfPrompt, expected).get("call-1")?.content).toEqual([
       { type: "text", text: "[Attached file: report.pdf (application/pdf)]" },
     ])
@@ -339,7 +449,7 @@ describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
       },
       { role: "user", content: [{ type: "text", text: "Actually stop and switch branch" }] },
     ]
-    expect(hasTrailingUserMessageAfterToolResults(steeredAfterMedia, expected)).toBe(true)
+    expect((await incoming(steeredAfterMedia)).canSteer).toBe(true)
     expect(extractToolResultsFromPrompt(steeredAfterMedia, expected).get("call-1")?.content).toEqual([
       { type: "image", data: SAMPLE_PNG_B64, mimeType: "image/png" },
     ])
@@ -366,7 +476,7 @@ describe("Item 4: oc relay tool-result image passthrough & steer guard", () => {
       },
     ]
     expect(isSyntheticToolResultMediaMessage(manualImageSteer[1])).toBe(false)
-    expect(hasTrailingUserMessageAfterToolResults(manualImageSteer, expected)).toBe(true)
+    expect((await incoming(manualImageSteer)).canSteer).toBe(true)
 
     // Historical handoff skips synthetic tool-result media carrier lines
     const handoffBlocks = buildTextOnlyHandoffPromptBlocks([

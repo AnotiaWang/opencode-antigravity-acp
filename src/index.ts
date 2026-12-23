@@ -16,7 +16,6 @@ import {
 import {
   ACP_NOTICE_METADATA_SOURCE,
   ACP_PROVIDER_ID,
-  buildLocalCompactionSummary,
   hasUnseenNonAcpAssistantHistory,
   isNonRetryableAcpError,
   sanitizeForAcpModel,
@@ -25,6 +24,7 @@ import {
 import { AcpRpc, type AcpMcpPassthroughMode, type AcpMode } from "./rpc.js"
 import { AgyQuotaService, formatQuotaMarkdown, formatQuotaSummary } from "./quota.js"
 import { SessionBridgeManager } from "./session-bridge.js"
+import { capturePromptOrigins, compactionDraft } from "./prompt-input.js"
 
 export { ACP_NOTICE_METADATA_SOURCE }
 
@@ -316,6 +316,17 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
+      // OpenCode may install a precomputed checkpoint without invoking the
+      // compaction hook. Primary resolution runs after inbox promotion and is
+      // awaited before that decision, while the structured inputs still exist.
+      yield* ctx.session.hook(
+        "experimental.model.resolve",
+        input => input.kind === "primary" && input.model.providerID === ACP_PROVIDER_ID
+          ? Effect.promise(() => bridge.preparePromptInputs(input.sessionID))
+          : Effect.void,
+        { providerID: ACP_PROVIDER_ID as any },
+      )
+
       // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
       // catalog (and in Code Mode: ONLY `core/codemode` + host `api/*` session
       // instructions) before clearing outer system instructions. `input.tools`
@@ -336,6 +347,9 @@ export default Plugin.define({
             )
             stripDisallowedAcpInstructionMessages(input.messages)
             sanitizeForAcpModel(input.messages as any[])
+            if (input.options) {
+              input.options.antigravityAcpInput = capturePromptOrigins(input.messages, input.sessionID)
+            }
             const apiInstructions = codeModeEnabled
               ? extractApiInstructionsFromSystem(input.system as readonly unknown[])
               : undefined
@@ -418,40 +432,27 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Delegate compaction to the bridge:
-      // - Plan A: aborts speculative background `precompute` via `Effect.interrupt`
-      //   when an ACP turn is active/starting so OpenCode never caches a local
-      //   fallback summary over future idle/auto turns.
-      // - Plan B: on proven foreground compaction at a paused Code Mode relay
-      //   boundary, drains completed tool results, cancels the paused prompt,
-      //   and runs native `/compact` synchronously.
-      // - Idle / fallback: runs `agy acp`'s native `/compact` (`agy >= 1.3.5` /
-      //   `available_commands_update`) or rotates older sessions cleanly via handoff.
+      // An idle foreground checkpoint can use agy's native summary. Active
+      // prompts keep running; the bridge reconciles them on actual adoption.
       yield* ctx.session.hook(
         "compaction",
         (input) =>
           Effect.gen(function* () {
             const existingSummary = input.result
-            const rawMessages = input.messages as any[]
+            const rawMessages = compactionDraft(input)
             const nonNotice = rawMessages.filter(
               (m) => m?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE,
             )
             const messagesForCompaction =
               nonNotice.length > 0 ? nonNotice : rawMessages
-            const fallbackSummary = buildLocalCompactionSummary(messagesForCompaction)
-            // Side effects must run even when another plugin already supplied
-            // the summary: agy still needs native `/compact` so its trajectory
-            // really compacts, and the bridge re-baselines host instructions
-            // afterwards. Keep the other plugin's summary when present.
+            // Preserve another plugin's summary while tracking the same request.
             const res = yield* Effect.promise(() =>
               bridge.compactSession(String(input.sessionID), {
                 modelID: input.model?.id ? String(input.model.id) : undefined,
                 variant: input.model?.variant ? String(input.model.variant) : undefined,
-                fallbackSummary,
-                adoptedSummary:
-                  existingSummary && typeof existingSummary.summary === "string"
-                    ? existingSummary.summary
-                    : undefined,
+                // Build local history only after the bridge identifies the unsent tail.
+                fallbackSummary: existingSummary?.summary ?? "",
+                adoptedSummary: existingSummary?.summary,
                 hasExistingResult: Boolean(existingSummary),
                 hasUnseenNonAcpHistory: hasUnseenNonAcpAssistantHistory(
                   messagesForCompaction as any,
@@ -897,6 +898,39 @@ export default Plugin.define({
         recordBoundedInboxId(nonUserInboxIds, sid, inboxID)
       }
 
+      const onEventFailure = (evt: any) => (cause: Cause.Cause<never>) => {
+        if (Cause.hasInterrupts(cause)) return Effect.failCause(cause)
+        return Effect.logWarning("[opencode-antigravity-acp] session event handler failed", {
+          type: evt?.type,
+          sessionID: evt?.data?.sessionID,
+          cause: Cause.pretty(cause),
+        })
+      }
+
+      // Start immediately so the bridge captures ownership before any withdrawal.
+      // Independent limits keep slow compaction reads from starving steers.
+      const maxChecksPerKind = 32
+      const pendingChecks = { compaction: 0, steer: 0 }
+      const runContextCheck = (evt: any, check: () => Promise<void>) => {
+        const kind = evt.type === "session.compaction.ended" ? "compaction" : "steer"
+        if (pendingChecks[kind] >= maxChecksPerKind) {
+          // Never replay a stale notification against a later turn. The host
+          // retains inbox input and the next primary request checks the checkpoint.
+          if (kind === "compaction") bridge.markApiInstructionsDirty(evt.data.sessionID)
+          return Effect.logWarning("[opencode-antigravity-acp] session context checks saturated", {
+            type: evt.type, sessionID: evt.data.sessionID,
+          })
+        }
+        return Effect.promise(async () => {
+          pendingChecks[kind]++
+          try { await check() } finally { pendingChecks[kind]-- }
+        }).pipe(
+          Effect.catchCause(onEventFailure(evt)),
+          Effect.forkChild({ startImmediately: true }),
+          Effect.asVoid,
+        )
+      }
+
       const handleEvent = (evt: any) => {
         const sid = evt?.data?.sessionID
         if (typeof sid !== "string" || sid.length === 0) {
@@ -907,12 +941,10 @@ export default Plugin.define({
           return Effect.void
         }
         if (evt.type === "session.compaction.ended") {
-          if (evt.data.model !== undefined) {
-            bridge.handleCompactionEnded(sid, evt.data.text, evt.data.model)
-          } else {
-            bridge.handleCompactionEnded(sid, evt.data.text)
-          }
-          return Effect.void
+          if (!bridge.hasSession(sid)) return Effect.void
+          return runContextCheck(evt, () => evt.data.model !== undefined
+            ? bridge.handleCompactionEnded(sid, evt.data.text, evt.data.model)
+            : bridge.handleCompactionEnded(sid, evt.data.text))
         }
         if (evt.type === "form.replied" || evt.type === "form.cancelled") {
           bridge.handleFormSettled(sid, evt.data.id, evt.type === "form.replied" ? evt.data.answer : undefined)
@@ -972,7 +1004,7 @@ export default Plugin.define({
           ) {
             return Effect.void
           }
-          return Effect.promise(() => bridge.handleSteer(sid, inboxID))
+          return runContextCheck(evt, () => bridge.handleSteer(sid, inboxID))
         }
         if (evt.type === "session.inbox.delivery.changed") {
           const inboxID = evt?.data?.inboxID
@@ -997,7 +1029,7 @@ export default Plugin.define({
           ) {
             return Effect.void
           }
-          return Effect.promise(() => bridge.handleSteer(sid, inboxID))
+          return runContextCheck(evt, () => bridge.handleSteer(sid, inboxID))
         }
         if (!bridge.hasSession(sid)) {
           return Effect.void
@@ -1037,19 +1069,7 @@ export default Plugin.define({
           })
           .pipe(
             Stream.runForEach((evt) =>
-              Effect.suspend(() => handleEvent(evt)).pipe(
-                Effect.catchCause((cause) => {
-                  if (Cause.hasInterrupts(cause)) return Effect.failCause(cause)
-                  return Effect.logWarning(
-                    "[opencode-antigravity-acp] session event handler failed",
-                    {
-                      type: evt?.type,
-                      sessionID: evt?.data?.sessionID,
-                      cause: Cause.pretty(cause),
-                    },
-                  )
-                }),
-              ),
+              Effect.suspend(() => handleEvent(evt)).pipe(Effect.catchCause(onEventFailure(evt))),
             ),
             Effect.catch(() => Effect.void),
           ),

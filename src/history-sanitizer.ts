@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import { pathToFileURL } from "node:url"
 import type {
   LanguageModelV3Prompt,
@@ -401,6 +400,8 @@ export interface ExtractedToolResult {
   readonly text: string
   readonly content: ReadonlyArray<McpToolResultContentBlock>
   readonly isError: boolean
+  /** The SDK result includes any lifted media that survived the final request hooks. */
+  readonly mediaResolved?: boolean
 }
 
 /**
@@ -454,13 +455,35 @@ function summarizeMcpContentBlocksText(blocks: readonly McpToolResultContentBloc
     .join("\n")
 }
 
+/** Final AI SDK carrier index -> originating call ID for each lifted file, in file order. */
+export type ToolMediaOrigins = ReadonlyMap<number, readonly (string | undefined)[]>
+
+/** A text-only tool output cannot have produced an SDK media carrier. */
+export function mediaCandidates(prompt: LanguageModelV3Prompt, index: number): string[] {
+  let start = index
+  while (start && prompt[start - 1].role === "tool") start--
+  const eligible: string[] = []
+  for (let i = start; i < index; i++) {
+    const msg = prompt[i]
+    if (msg.role !== "tool") continue
+    for (const part of msg.content) {
+      if (part.type !== "tool-result") continue
+      const { output } = part
+      if (output.type === "content" || (output.type === "text" && output.value === OPENCODE_TOOL_MEDIA_PLACEHOLDER)) {
+        eligible.push(part.toolCallId)
+      }
+    }
+  }
+  return eligible
+}
+
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
   expectedCallIds: ReadonlySet<string>,
+  media?: ToolMediaOrigins,
 ): Map<string, ExtractedToolResult> {
   const results = new Map<string, ExtractedToolResult>()
-  const matchedToolPositions = new Map<string, { readonly msgIdx: number; readonly partIdx: number }>()
-
+  const owners = new Map<string, number>()
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]
     if (msg.role !== "tool" && msg.role !== "assistant") continue
@@ -468,87 +491,38 @@ export function extractToolResultsFromPrompt(
       const part = msg.content[partIdx]
       if (part.type !== "tool-result") continue
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
-      results.set(part.toolCallId, formatToolResultOutput(part.output))
-      if (msg.role === "tool") {
-        matchedToolPositions.set(part.toolCallId, { msgIdx: i, partIdx })
-      }
+      const result = formatToolResultOutput(part.output)
+      results.set(part.toolCallId, media ? { ...result, mediaResolved: true } : result)
+      if (msg.role === "tool") owners.set(part.toolCallId, i)
     }
     if (results.size >= expectedCallIds.size) break
   }
 
-  // Re-attach media that OpenCode's AI SDK adapter lifted out of contiguous
-  // `role: "tool"` messages into an immediately following synthetic user message.
-  if (matchedToolPositions.size > 0) {
-    const blocksByEnd = new Map<
-      number,
-      Array<{ readonly callId: string; readonly msgIdx: number; readonly partIdx: number }>
-    >()
-    for (const [callId, pos] of matchedToolPositions) {
-      let blockEnd = pos.msgIdx
-      while (blockEnd + 1 < prompt.length && prompt[blockEnd + 1].role === "tool") {
-        blockEnd++
-      }
-      const list = blocksByEnd.get(blockEnd) ?? []
-      list.push({ callId, msgIdx: pos.msgIdx, partIdx: pos.partIdx })
-      blocksByEnd.set(blockEnd, list)
+  if (!owners.size) return results
+  for (let i = 1; i < prompt.length; i++) {
+    if (prompt[i - 1].role !== "tool" || !isSyntheticToolResultMediaMessage(prompt[i])) continue
+    if (media && !media.has(i)) continue // a real user can paste the very same prefix
+    let start = i - 1
+    while (start > 0 && prompt[start - 1].role === "tool") start--
+    const blocks = extractMediaBlocksFromSyntheticUserMessage(prompt[i])
+    // With no hook, only a structured content result or an explicit placeholder
+    // can own lifted media. Include siblings outside expectedCallIds when deciding.
+    const eligible = mediaCandidates(prompt, i)
+    let origins = media?.get(i)
+    if (!origins && eligible.length === 1) origins = blocks.map(() => eligible[0])
+    if (!origins && eligible.length === blocks.length && eligible.every(id => results.get(id)?.text === OPENCODE_TOOL_MEDIA_PLACEHOLDER)) {
+      origins = eligible
     }
-
-    for (const [blockEnd, entries] of blocksByEnd) {
-      const nextMsg = prompt[blockEnd + 1]
-      if (!isSyntheticToolResultMediaMessage(nextMsg)) continue
-      const mediaBlocks = extractMediaBlocksFromSyntheticUserMessage(nextMsg)
-      if (mediaBlocks.length === 0) continue
-
-      // Preserve exact forward prompt order (msgIdx ASC, partIdx ASC) so 1-to-1
-      // attribution matches tool order across single or multiple tool messages.
-      const orderedCallIds = [...entries]
-        .sort((a, b) => a.msgIdx - b.msgIdx || a.partIdx - b.partIdx)
-        .map((e) => e.callId)
-      const placeholderCallIds = orderedCallIds.filter((id) => {
-        const res = results.get(id)
-        return res?.text.trim() === OPENCODE_TOOL_MEDIA_PLACEHOLDER
-      })
-
-      const attachToCall = (callId: string, extra: readonly McpToolResultContentBlock[]) => {
-        const cur = results.get(callId)
-        if (!cur || extra.length === 0) return
-        const baseBlocks = cur.content.filter(
-          (b) => !(b.type === "text" && b.text.trim() === OPENCODE_TOOL_MEDIA_PLACEHOLDER),
-        )
-        const merged = [...baseBlocks, ...extra]
-        results.set(callId, {
-          text: summarizeMcpContentBlocksText(merged),
-          content: merged,
-          isError: cur.isError,
-        })
-      }
-
-      if (placeholderCallIds.length === 1) {
-        attachToCall(placeholderCallIds[0], mediaBlocks)
-      } else if (
-        placeholderCallIds.length > 1 &&
-        placeholderCallIds.length === mediaBlocks.length
-      ) {
-        for (let k = 0; k < placeholderCallIds.length; k++) {
-          attachToCall(placeholderCallIds[k], [mediaBlocks[k]])
-        }
-      } else if (placeholderCallIds.length > 1) {
-        const targetCallId = placeholderCallIds[placeholderCallIds.length - 1]
-        for (const siblingId of placeholderCallIds) {
-          if (siblingId === targetCallId) continue
-          const sibling = results.get(siblingId)
-          if (!sibling) continue
-          const note = "Media attached in sibling tool result."
-          results.set(siblingId, {
-            text: note,
-            content: [{ type: "text", text: note }],
-            isError: sibling.isError,
-          })
-        }
-        attachToCall(targetCallId, mediaBlocks)
-      } else if (orderedCallIds.length > 0) {
-        attachToCall(orderedCallIds[orderedCallIds.length - 1], mediaBlocks)
-      }
+    origins ??= []
+    for (const id of new Set(eligible)) {
+      if (!id || !owners.has(id) || owners.get(id)! < start || owners.get(id)! >= i) continue
+      const result = results.get(id)!
+      const extra = blocks.filter((_, index) => origins[index] === id)
+      const placeholder = result.text === OPENCODE_TOOL_MEDIA_PLACEHOLDER
+      if (!extra.length && !placeholder) continue
+      const content = placeholder ? extra : [...result.content, ...extra]
+      if (!content.length) content.push({ type: "text", text: "Tool media could not be attributed to this call." })
+      results.set(id, { ...result, content, text: summarizeMcpContentBlocksText(content) })
     }
   }
 
@@ -577,54 +551,6 @@ export function isSyntheticSystemUpdateMessage(msg: LanguageModelV3Prompt[number
     sawBlock = true
   }
   return sawBlock
-}
-
-/**
- * Returns true when `prompt` contains a non-empty `role: "user"` message AFTER
- * the last message carrying a matched `tool-result` for `expectedCallIds` (for
- * example, when OpenCode delivers a queued `steer` user message at a Code Mode
- * or `ask_question` tool-result boundary).
- *
- * Ignores OpenCode's synthetic tool-result media carrier message immediately
- * following the contiguous `role: "tool"` block and pure `<system-update>`
- * notices so neither can falsely trigger a steer cancellation.
- */
-export function hasTrailingUserMessageAfterToolResults(
-  prompt: LanguageModelV3Prompt,
-  expectedCallIds: ReadonlySet<string>,
-): boolean {
-  let lastMatchedIdx = -1
-  for (let i = prompt.length - 1; i >= 0; i--) {
-    const msg = prompt[i]
-    if (msg.role !== "tool" && msg.role !== "assistant") continue
-    const hasMatch = msg.content.some(
-      (part) => part.type === "tool-result" && expectedCallIds.has(part.toolCallId),
-    )
-    if (hasMatch) {
-      lastMatchedIdx = i
-      break
-    }
-  }
-  if (lastMatchedIdx < 0) return false
-
-  let toolBlockEnd = lastMatchedIdx
-  if (prompt[lastMatchedIdx].role === "tool") {
-    while (toolBlockEnd + 1 < prompt.length && prompt[toolBlockEnd + 1].role === "tool") {
-      toolBlockEnd++
-    }
-  }
-
-  for (let i = toolBlockEnd + 1; i < prompt.length; i++) {
-    const msg = prompt[i]
-    if (msg.role !== "user" || !Array.isArray(msg.content)) continue
-    if (i === toolBlockEnd + 1 && isSyntheticToolResultMediaMessage(msg)) continue
-    if (isSyntheticSystemUpdateMessage(msg)) continue
-    const hasContent = msg.content.some((part) =>
-      part.type === "text" ? part.text.trim().length > 0 : true,
-    )
-    if (hasContent) return true
-  }
-  return false
 }
 
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): ExtractedToolResult {
@@ -782,40 +708,10 @@ function isInlineBase64(data: string): boolean {
   return /^[A-Za-z0-9+/]*={0,2}$/.test(data)
 }
 
-function findTrailingUserMessageRange(
-  nonSystem: readonly LanguageModelV3Prompt[number][],
-): { readonly startIdx: number; readonly endIdx: number } | undefined {
-  let endIdx = nonSystem.length - 1
-  while (endIdx >= 0 && nonSystem[endIdx].role !== "user") {
-    endIdx--
-  }
-  if (endIdx < 0) return undefined
-  let startIdx = endIdx
-  while (startIdx > 0 && nonSystem[startIdx - 1].role === "user") {
-    startIdx--
-  }
-  // If a real user message follows OpenCode's synthetic tool-result media
-  // carrier (e.g. steering right after a tool returned an image), skip the
-  // carrier so the tool's image isn't re-sent as a duplicate human turn.
-  if (
-    startIdx < endIdx &&
-    startIdx > 0 &&
-    nonSystem[startIdx - 1].role === "tool" &&
-    isSyntheticToolResultMediaMessage(nonSystem[startIdx])
-  ) {
-    startIdx++
-  }
-  return { startIdx, endIdx }
-}
-
-/**
- * Returns true when `prompt` contains any non-system, non-user history turn
- * (e.g. assistant or tool messages). A brand-new session whose only non-system
- * messages are consecutive user turns (such as original prompt + startup steer)
- * returns false so it stays on the thin prompt and preserves `forkCheckpoint`.
- */
-export function hasPriorHistoryBeforeTrailingUser(prompt: LanguageModelV3Prompt): boolean {
-  return prompt.some((m) => m.role !== "system" && m.role !== "user")
+function trailingInputStart(messages: LanguageModelV3Prompt, activeUserCount?: number): number {
+  const start = messages.findLastIndex(m => m.role !== "user") + 1
+  if (activeUserCount !== undefined) return Math.max(start, messages.length - activeUserCount)
+  return isSyntheticToolResultMediaMessage(messages[start]) && mediaCandidates(messages, start).length ? start + 1 : start
 }
 
 export interface AcpPromptMediaCapabilities {
@@ -878,36 +774,13 @@ export function buildAttachmentResourceUri(filename: string | undefined, baseMim
 function appendUserMessageBlocks(
   msg: LanguageModelV3Prompt[number],
   blocks: AcpContentBlock[],
-  options?: {
-    readonly stripCompactionCheckpoint?: boolean
-    readonly hasSubsequentUserMessage?: boolean
-    readonly mediaCapabilities?: AcpPromptMediaCapabilities
-  },
+  options?: { readonly mediaCapabilities?: AcpPromptMediaCapabilities },
 ): void {
   if (msg.role !== "user") return
-  const parts = msg.content
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i]
+  for (const part of msg.content) {
     if (part.type === "text") {
       if (part.text.length === 0) continue
-      if (options?.stripCompactionCheckpoint) {
-        let hasLaterContent = Boolean(options.hasSubsequentUserMessage)
-        if (!hasLaterContent) {
-          for (let j = i + 1; j < parts.length; j++) {
-            const later = parts[j]
-            if (later.type === "file" || (later.type === "text" && later.text.trim().length > 0)) {
-              hasLaterContent = true
-              break
-            }
-          }
-        }
-        const stripped = stripLiveSessionCheckpointText(part.text, hasLaterContent)
-        if (stripped && stripped.length > 0) {
-          blocks.push({ type: "text", text: stripped })
-        }
-      } else {
-        blocks.push({ type: "text", text: part.text })
-      }
+      blocks.push({ type: "text", text: part.text })
     } else if (part.type === "file") {
       const b64 = fileDataToBase64(part.data)
       const baseMime = normalizeBaseMimeType(part.mediaType)
@@ -953,87 +826,16 @@ function appendUserMessageBlocks(
  * serialization. Antigravity owns its own session history via
  * `session/new` / `session/resume` — never replay non-ACP turns.
  *
- * When `stripCompactionCheckpoint` is true (an already-live native `agy`
- * session receiving a turn right after outer OpenCode compaction), any
- * `<conversation-checkpoint>` summary wrapper is stripped so the live native
- * trajectory is never polluted with duplicate checkpoint text, while newly
- * arrived user/synthetic content inside `<recent-context>` or after the
- * checkpoint tag is preserved verbatim.
+ * Primary calls pass already selected input; isolated calls can pass a full prompt.
  */
 export function buildThinAcpPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: {
-    readonly stripCompactionCheckpoint?: boolean
-    readonly mediaCapabilities?: AcpPromptMediaCapabilities
-  },
+  options?: { readonly mediaCapabilities?: AcpPromptMediaCapabilities },
 ): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
-  }
-  // On an already-live native ACP session right after compaction, OpenCode may
-  // retain `[user(<checkpoint>), (user("Old task")?), assistant(tool-call),
-  // tool(tool-result), (synthetic tool-media carrier / system-update)?]` when
-  // no new human turn followed. Never walk backward past `assistant`/`tool` to
-  // replay stale user turns, `<recent-context>`, or tool-result media carriers.
-  if (options?.stripCompactionCheckpoint) {
-    let tailIdx = nonSystem.length - 1
-    while (tailIdx >= 0) {
-      const msg = nonSystem[tailIdx]
-      if (isSyntheticSystemUpdateMessage(msg)) {
-        tailIdx--
-        continue
-      }
-      if (
-        tailIdx > 0 &&
-        nonSystem[tailIdx - 1].role === "tool" &&
-        isSyntheticToolResultMediaMessage(msg)
-      ) {
-        tailIdx--
-        continue
-      }
-      break
-    }
-    if (tailIdx >= 0 && nonSystem[tailIdx].role !== "user") {
-      return [{ type: "text", text: "Continue." }]
-    }
-  }
-  const range = findTrailingUserMessageRange(nonSystem)
-  // Guard standalone trailing tool-result media carriers so they are never
-  // re-sent as a duplicate human prompt when no real user message follows.
-  if (
-    range &&
-    range.startIdx === range.endIdx &&
-    range.startIdx > 0 &&
-    nonSystem[range.startIdx - 1].role === "tool" &&
-    isSyntheticToolResultMediaMessage(nonSystem[range.startIdx])
-  ) {
-    return [{ type: "text", text: "Continue." }]
-  }
   const blocks: AcpContentBlock[] = []
-  if (range) {
-    for (let i = range.startIdx; i <= range.endIdx; i++) {
-      let hasSubsequentUserMessage = false
-      if (options?.stripCompactionCheckpoint) {
-        for (let k = i + 1; k <= range.endIdx; k++) {
-          const nextMsg = nonSystem[k]
-          if (
-            nextMsg?.role === "user" &&
-            nextMsg.content.some(
-              (p) => p.type === "file" || (p.type === "text" && p.text.trim().length > 0),
-            )
-          ) {
-            hasSubsequentUserMessage = true
-            break
-          }
-        }
-      }
-      appendUserMessageBlocks(nonSystem[i], blocks, {
-        stripCompactionCheckpoint: options?.stripCompactionCheckpoint,
-        hasSubsequentUserMessage,
-        mediaCapabilities: options?.mediaCapabilities,
-      })
-    }
+  for (let i = trailingInputStart(nonSystem); i < nonSystem.length; i++) {
+    appendUserMessageBlocks(nonSystem[i], blocks, options)
   }
   if (blocks.length === 0) {
     blocks.push({ type: "text", text: "Continue." })
@@ -1197,11 +999,8 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
   }
-  const range = findTrailingUserMessageRange(nonSystem)
-  const activeStart = range && options?.activeUserCount
-    ? Math.max(range.startIdx, range.endIdx - options.activeUserCount + 1)
-    : range?.startIdx
-  const priorMsgs = activeStart === undefined ? [] : nonSystem.slice(0, activeStart)
+  const activeStart = trailingInputStart(nonSystem, options?.activeUserCount)
+  const priorMsgs = nonSystem.slice(0, activeStart)
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
@@ -1211,8 +1010,8 @@ export function buildTextOnlyHandoffPromptBlocks(
     if (isLocalStatusMessage(msg as any)) continue
     // OpenCode's synthetic tool-result media carrier only holds attachments
     // for a dropped tool-result; don't replay its bare prefix as a user turn.
-    if (isSyntheticToolResultMediaMessage(msg)) continue
-    const text = extractHistoryText(msg)
+    if (options?.activeUserCount === undefined && isSyntheticToolResultMediaMessage(msg)) continue
+    const text = stripUnsafeInternalLines(extractHistoryText(msg))
     if (!text) continue
     lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
   }
@@ -1245,12 +1044,8 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  if (range && activeStart !== undefined) {
-    for (let i = activeStart; i <= range.endIdx; i++) {
-      appendUserMessageBlocks(nonSystem[i], blocks, {
-        mediaCapabilities: options?.mediaCapabilities,
-      })
-    }
+  for (let i = activeStart; i < nonSystem.length; i++) {
+    appendUserMessageBlocks(nonSystem[i], blocks, options)
   }
 
   if (blocks.length === 0) {
@@ -1331,74 +1126,44 @@ interface ParsedOpenCodeCheckpoint {
   readonly trailing: string
 }
 
-interface RecentContextEntry {
-  readonly role: "user" | "assistant" | "synthetic" | "system"
-  readonly text: string
+function checkpointBody(text: string) {
+  return text.slice(CHECKPOINT_OPEN.length).trimStart().replace(CHECKPOINT_INTRO_RE, "").trimStart()
 }
 
-function findTagSpan(
-  text: string,
-  openTag: string,
-  closeTag: string,
-  allowTruncatedNested: boolean,
-): { innerStart: number; innerEnd: number; end: number } | undefined {
-  if (!text.startsWith(openTag)) return undefined
-  let depth = 1
-  let cursor = openTag.length
-  while (cursor < text.length) {
-    const nextOpen = text.indexOf(openTag, cursor)
-    const nextClose = text.indexOf(closeTag, cursor)
-    if (nextClose === -1) break
-    if (nextOpen !== -1 && nextOpen < nextClose) {
-      depth++
-      cursor = nextOpen + openTag.length
-    } else {
-      depth--
-      if (depth === 0) {
-        return {
-          innerStart: openTag.length,
-          innerEnd: nextClose,
-          end: nextClose + closeTag.length,
-        }
-      }
-      cursor = nextClose + closeTag.length
-    }
-  }
-  // Local compaction can recover legacy nesting whose inner tag was truncated.
-  // Live stripping requires a complete wrapper before removing user text.
-  if (!allowTruncatedNested) return undefined
-  const lastClose = text.lastIndexOf(closeTag)
-  if (lastClose >= openTag.length) {
-    return {
-      innerStart: openTag.length,
-      innerEnd: lastClose,
-      end: lastClose + closeTag.length,
-    }
-  }
-  return undefined
+/** V2 serializes `recent` independently of the final compaction draft. Only
+ * carry the summary visible on the wire, never the transcript or job lists. */
+export function checkpointHandoffText(text: string, stored?: string): string {
+  const body = checkpointBody(text.trimStart())
+  if (!body.startsWith(SUMMARY_OPEN)) return "[Prior conversation checkpoint]"
+  const raw = body.slice(SUMMARY_OPEN.length)
+  // A stored summary can itself mention closing tags. If a plugin changed it,
+  // use the first complete visible field rather than restoring the old text.
+  const end = raw.indexOf(SUMMARY_CLOSE)
+  const verified = stored !== undefined && ((raw.startsWith(stored) && raw.startsWith(SUMMARY_CLOSE, stored.length)) ||
+    (raw.startsWith("\n") && raw.startsWith(stored, 1) && raw.startsWith(`\n${SUMMARY_CLOSE}`, stored.length + 1)))
+  const summary = verified ? stored : end < 0 ? "" : raw.slice(0, end).trim()
+  if (!summary || (!verified && summary.includes(RECENT_CONTEXT_OPEN))) return "[Prior conversation checkpoint]"
+  return `${CHECKPOINT_OPEN}\n${SUMMARY_OPEN}${summary}${SUMMARY_CLOSE}\n${CHECKPOINT_CLOSE}`
 }
 
-function parseOpenCodeCheckpoint(
-  raw: string,
-  allowTruncatedNested = false,
-): ParsedOpenCodeCheckpoint | undefined {
+/** Legacy text handoff only. The serialized transcript is unescaped, so an
+ * opening tag in prose carries no information about nesting or user intent. */
+export function parseOpenCodeCheckpoint(raw: string): ParsedOpenCodeCheckpoint | undefined {
   const text = raw.trimStart()
-  const span = findTagSpan(text, CHECKPOINT_OPEN, CHECKPOINT_CLOSE, allowTruncatedNested)
-  if (!span) return undefined
-
-  const trailing = text.slice(span.end).trim()
-  const body = text.slice(span.innerStart, span.innerEnd)
-    .trimStart()
-    .replace(CHECKPOINT_INTRO_RE, "")
-    .trimStart()
-  const summarySpan = findTagSpan(body, SUMMARY_OPEN, SUMMARY_CLOSE, allowTruncatedNested)
-  if (!summarySpan) return undefined
-  const summary = body.slice(summarySpan.innerStart, summarySpan.innerEnd).trim()
+  if (!text.startsWith(CHECKPOINT_OPEN)) return undefined
+  const end = text.lastIndexOf(CHECKPOINT_CLOSE)
+  if (end < CHECKPOINT_OPEN.length) return undefined
+  const trailing = text.slice(end + CHECKPOINT_CLOSE.length).trim()
+  const body = checkpointBody(text.slice(0, end))
+  if (!body.startsWith(SUMMARY_OPEN)) return undefined
+  const summaryEnd = body.lastIndexOf(SUMMARY_CLOSE)
+  if (summaryEnd < SUMMARY_OPEN.length) return undefined
+  const summary = body.slice(SUMMARY_OPEN.length, summaryEnd).trim()
 
   // The serialized recent block follows the summary. A literal opening tag
   // inside recent entries or the optional lists after it is just text.
   let recentContext = ""
-  const afterSummary = body.slice(summarySpan.end).trimStart()
+  const afterSummary = body.slice(summaryEnd + SUMMARY_CLOSE.length).trimStart()
   if (afterSummary.startsWith(RECENT_CONTEXT_OPEN)) {
     const recentStart = RECENT_CONTEXT_OPEN.length
     const recentClose = afterSummary.indexOf(RECENT_CONTEXT_CLOSE, recentStart)
@@ -1407,161 +1172,6 @@ function parseOpenCodeCheckpoint(
   }
 
   return { summary, recentContext, trailing }
-}
-
-function parseRecentContextEntries(raw: string): RecentContextEntry[] {
-  const lines = raw.replace(/\r\n/g, "\n").split("\n")
-  const entries: Array<{ role: RecentContextEntry["role"]; lines: string[] }> = []
-  const headerRe =
-    /^\[(User|Assistant|Assistant tool call|Tool result|Tool error|Synthetic context|System|Shell)\]: ?(.*)$/
-  const skillHeaderRe = /^\[Skill activated: .+\]$/
-  for (const line of lines) {
-    const match = headerRe.exec(line)
-    if (match) {
-      const tag = match[1]
-      const role: RecentContextEntry["role"] =
-        tag === "User"
-          ? "user"
-          : tag === "Synthetic context"
-            ? "synthetic"
-            : tag === "System"
-              ? "system"
-              : "assistant"
-      const text = role === "assistant" && tag !== "Assistant" ? line : match[2]
-      entries.push({ role, lines: [text] })
-    } else if (skillHeaderRe.test(line)) {
-      entries.push({ role: "synthetic", lines: [line] })
-    } else if (entries.length > 0) {
-      // Attachment markers are shared by user messages and tool results.
-      // Leave them attached to the entry that owns them.
-      entries[entries.length - 1].lines.push(line)
-    }
-  }
-  return entries.map((e) => ({ role: e.role, text: e.lines.join("\n").trim() }))
-}
-
-/**
- * Strips OpenCode v2's `<conversation-checkpoint>` wrapper before sending a
- * prompt to an already-live native `agy` session, keeping only newly arrived
- * user/synthetic content (outside the tag or trailing inside `<recent-context>`).
- */
-function stripLiveSessionCheckpointText(
-  raw: string,
-  hasSubsequentUserContent: boolean,
-): string | undefined {
-  const cp = parseOpenCodeCheckpoint(raw)
-  if (!cp) return raw
-
-  if (cp.trailing) return cp.trailing
-  if (hasSubsequentUserContent || !cp.recentContext) return undefined
-
-  const entries = parseRecentContextEntries(cp.recentContext)
-  const trailingUserContent: string[] = []
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i]
-    if (entry.role === "assistant") break
-    if ((entry.role === "user" || entry.role === "synthetic") && entry.text) {
-      trailingUserContent.unshift(entry.text)
-    }
-  }
-  return trailingUserContent.length > 0 ? trailingUserContent.join("\n\n") : undefined
-}
-
-const SANITIZED_COMPACTION_SUMMARY_PREFIX = "[Prior conversation summary]"
-const SANITIZED_COMPACTION_CHECKPOINT_TEXT = "[Prior conversation checkpoint]"
-
-function isCompactionOnlyTextPart(raw: string): boolean {
-  const trimmed = raw.trim()
-  if (!trimmed) return true
-  if (
-    trimmed === SANITIZED_COMPACTION_CHECKPOINT_TEXT ||
-    trimmed.startsWith(`${SANITIZED_COMPACTION_SUMMARY_PREFIX}\n`) ||
-    trimmed === SANITIZED_COMPACTION_SUMMARY_PREFIX
-  ) {
-    return true
-  }
-  // OpenCode may serialize the new steer *inside* recent-context, after
-  // the last tool result. Apply the same rule as the live prompt builder.
-  return stripLiveSessionCheckpointText(trimmed, false) === undefined
-}
-
-/**
- * Returns true when `prompt` represents a post-compaction continuation whose
- * non-system messages contain only OpenCode's compaction checkpoint wrapper
- * (`<conversation-checkpoint>` or `[Prior conversation summary]` /
- * `[Prior conversation checkpoint]`) with no subsequent real user message or
- * attachment inside recent-context or outside the checkpoint.
- */
-export function isCompactionCheckpointOnlyPrompt(prompt: LanguageModelV3Prompt): boolean {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) return false
-  let sawCheckpoint = false
-  for (const msg of nonSystem) {
-    if (msg.role !== "user" || !Array.isArray(msg.content)) return false
-    if (isSyntheticSystemUpdateMessage(msg)) continue
-    for (const part of msg.content) {
-      if (part.type === "file") return false
-      if (part.type !== "text") return false
-      if (!part.text.trim()) continue
-      if (!isCompactionOnlyTextPart(part.text)) return false
-      sawCheckpoint = true
-    }
-  }
-  return sawCheckpoint
-}
-
-/**
- * Returns a stable SHA-256 fingerprint for a compaction summary string so the
- * bridge can match a summary previously returned by the `compaction` hook
- * against a `<conversation-checkpoint>` or `[Prior conversation summary]`
- * later injected into an incoming prompt.
- */
-export function hashCompactionSummary(summary: string): string {
-  return createHash("sha256").update(`v2:${summary.trim()}`).digest("hex")
-}
-
-/**
- * Returns stable fingerprints for all compaction checkpoints present in
- * `prompt` (ignoring `<recent-context>`, `<subagents>`, `<background-work>`,
- * and trailing user text), or an empty array when none are present.
- */
-export function extractCompactionCheckpointFingerprints(
-  prompt: LanguageModelV3Prompt,
-): string[] {
-  const fingerprints: string[] = []
-  for (const msg of prompt) {
-    if (msg.role !== "user" || !Array.isArray(msg.content)) continue
-    for (const part of msg.content) {
-      if (part.type !== "text") continue
-      const trimmed = part.text.trim()
-      if (!trimmed) continue
-      const cp = parseOpenCodeCheckpoint(trimmed)
-      if (cp !== undefined) {
-        fingerprints.push(hashCompactionSummary(cp.summary))
-      } else if (trimmed === SANITIZED_COMPACTION_CHECKPOINT_TEXT) {
-        fingerprints.push(createHash("sha256").update("legacy:checkpoint").digest("hex"))
-      } else if (
-        trimmed === SANITIZED_COMPACTION_SUMMARY_PREFIX ||
-        trimmed.startsWith(`${SANITIZED_COMPACTION_SUMMARY_PREFIX}\n`)
-      ) {
-        const body = trimmed.slice(SANITIZED_COMPACTION_SUMMARY_PREFIX.length).trim()
-        fingerprints.push(hashCompactionSummary(body))
-      }
-    }
-  }
-  return fingerprints
-}
-
-function formatRecentContextForCheckpoint(raw: string): string[] {
-  const entries = parseRecentContextEntries(raw).filter((entry) => entry.text.length > 0)
-  if (entries.length === 0) {
-    const trimmed = raw.trim()
-    return trimmed ? [trimmed] : []
-  }
-  return entries.map((e) => {
-    const label = e.role === "assistant" ? "[Assistant]" : "[User]"
-    return `${label}\n${truncateText(e.text, 4000)}`
-  })
 }
 
 function stripLocalCompactionBoilerplate(raw: string): string {
@@ -1576,13 +1186,11 @@ function stripLocalCompactionBoilerplate(raw: string): string {
     if (out === LOCAL_COMPACTION_EMPTY_HEADER) return ""
 
     const withoutUserPrefix = out.startsWith("[User]\n") ? out.slice("[User]\n".length).trim() : out
-    const cp = parseOpenCodeCheckpoint(withoutUserPrefix, true)
+    const cp = parseOpenCodeCheckpoint(withoutUserPrefix)
     if (cp) {
       const parts: string[] = []
       if (cp.summary) parts.push(cp.summary)
-      if (cp.recentContext) {
-        parts.push(...formatRecentContextForCheckpoint(cp.recentContext))
-      }
+      if (cp.recentContext) parts.push(cp.recentContext)
       if (cp.trailing) parts.push(`[User]\n${cp.trailing}`)
       out = parts.join("\n\n").trim()
       continue
@@ -1635,10 +1243,15 @@ function truncateTextKeepTail(text: string, maxChars: number): string {
 export function buildLocalCompactionSummary(
   messages: readonly any[],
   maxChars = 24_000,
+  unsent?: ReadonlyMap<string, unknown>,
 ): string {
   const turns: Array<{ readonly text: string; readonly isPriorCheckpoint: boolean }> = []
+  const skipNotices = messages.some(msg => msg?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE)
   for (const msg of messages) {
     if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue
+    if (skipNotices && msg.metadata?.source === ACP_NOTICE_METADATA_SOURCE) continue
+    // Only the final, plugin-editable draft may supply these inputs after adoption.
+    if (msg.role === "user" && unsent?.has(msg.id)) continue
     if (!Array.isArray(msg.content)) continue
     if (msg.role === "assistant" && isLocalStatusMessage(msg)) continue
 
@@ -1652,18 +1265,13 @@ export function buildLocalCompactionSummary(
       } else if (part.type === "text" && typeof part.text === "string") {
         const trimmed = part.text.trim()
         if (!trimmed) continue
-        const cp = parseOpenCodeCheckpoint(trimmed, true)
+        const cp = parseOpenCodeCheckpoint(trimmed)
         if (cp) {
           const unwrappedSummary = cp.summary ? stripLocalCompactionBoilerplate(cp.summary) : ""
           if (unwrappedSummary) priorCheckpointChunks.push(unwrappedSummary)
-          if (cp.recentContext) {
-            const recentFormatted = formatRecentContextForCheckpoint(cp.recentContext)
-            for (const entry of recentFormatted) {
-              const tailSoFar = priorCheckpointChunks[priorCheckpointChunks.length - 1]
-              if (tailSoFar && tailSoFar.endsWith(entry)) continue
-              priorCheckpointChunks.push(entry)
-            }
-          }
+          // Role markers are unescaped transcript text. Keep them as history
+          // under the same budget without assigning new roles to their lines.
+          if (cp.recentContext && !unwrappedSummary.endsWith(cp.recentContext)) priorCheckpointChunks.push(cp.recentContext)
           if (cp.trailing) textChunks.push(cp.trailing)
         } else {
           textChunks.push(trimmed)
@@ -1721,6 +1329,9 @@ export function buildLocalCompactionSummary(
   return `${header}\n\n${kept.join("\n\n")}`
 }
 
+export const COMPACTED_INPUT_ERROR =
+  "Antigravity ACP could not restore the input hidden by compaction. Please resend the message and any attachments."
+
 const NON_RETRYABLE_MEDIA_ERROR_PATTERN =
   /\bINVALID_ARGUMENT\b|invalid[- ]media|zero[- ]duration\b|empty\s+(?:video|mp4|mov|media)\b|unsupported\s+(?:media|image|audio|video|file)(?:\s+(?:format|type|mime))?|(?:media|image|audio|video|attachment)\s+(?:too\s+large|exceeds\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:size|limit)|is\s+not\s+supported)|\(code 400\)/i
 
@@ -1758,6 +1369,7 @@ export function isNonRetryableAcpError(error: unknown): boolean {
   const combined = parts.join(" ")
   if (!combined) return false
   return (
+    combined.includes(COMPACTED_INPUT_ERROR) ||
     API_ERROR_ABORT_PATTERN.test(combined) ||
     NON_RETRYABLE_MEDIA_ERROR_PATTERN.test(combined) ||
     /\(ACP code -(?:32002|32602)\)/.test(combined) ||

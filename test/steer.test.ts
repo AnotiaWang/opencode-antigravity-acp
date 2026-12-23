@@ -7,13 +7,8 @@ import { createDeferredProcFactory, type DeferredProcHandle } from "./_helpers/f
 import { createMockCtx } from "./_helpers/mock-ctx.js"
 import { readAllParts } from "./_helpers/stream.js"
 import { resolvePluginConfig } from "../src/config.js"
-import {
-  ACP_PROVIDER_ID,
-  hasPriorHistoryBeforeTrailingUser,
-  hasTrailingUserMessageAfterToolResults,
-  isCompactionCheckpointOnlyPrompt,
-  isSyntheticSystemUpdateMessage,
-} from "../src/history-sanitizer.js"
+import { ACP_PROVIDER_ID, TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
+import { resolvePromptInput } from "../src/prompt-input.js"
 import pluginDef from "../src/index.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 
@@ -85,154 +80,22 @@ describe("Steer config & capability capture", () => {
     })
   })
 
-  test("hasTrailingUserMessageAfterToolResults distinguishes plain tool continuation from trailing user steer", () => {
-    const callIds = new Set(["oc_relay_1"])
-    expect(
-      hasTrailingUserMessageAfterToolResults(
-        [
-          { role: "user", content: [{ type: "text", text: "Initial ask" }] },
-          {
-            role: "tool",
-            content: [
-              {
-                type: "tool-result",
-                toolCallId: "oc_relay_1",
-                toolName: "execute",
-                output: { type: "text", value: "ok" },
-              },
-            ],
-          },
-        ] as any,
-        callIds,
-      ),
-    ).toBe(false)
-
-    expect(
-      hasTrailingUserMessageAfterToolResults(
-        [
-          { role: "user", content: [{ type: "text", text: "Initial ask" }] },
-          {
-            role: "tool",
-            content: [
-              {
-                type: "tool-result",
-                toolCallId: "oc_relay_1",
-                toolName: "execute",
-                output: { type: "text", value: "ok" },
-              },
-            ],
-          },
-          { role: "user", content: [{ type: "text", text: "Change direction now" }] },
-        ] as any,
-        callIds,
-      ),
-    ).toBe(true)
-
-    expect(
-      hasTrailingUserMessageAfterToolResults(
-        [
-          { role: "user", content: [{ type: "text", text: "Initial ask" }] },
-          {
-            role: "tool",
-            content: [
-              {
-                type: "tool-result",
-                toolCallId: "oc_relay_1",
-                toolName: "execute",
-                output: { type: "text", value: "ok" },
-              },
-            ],
-          },
-          { role: "user", content: [{ type: "text", text: "   \n  " }] },
-        ] as any,
-        callIds,
-      ),
-    ).toBe(false)
-
-    // Pure <system-update> user blocks after tool results must NOT trigger a false steer
-    const pureUpdate = {
-      role: "user" as const,
-      content: [
-        {
-          type: "text" as const,
-          text: "<system-update>\nThe following tool namespaces are no longer available: `3000`.\n</system-update>",
-        },
-      ],
+  test("only new user input after a tool result or checkpoint can steer the active prompt", async () => {
+    const user = (text: string): LanguageModelV3Prompt[number] => ({ role: "user", content: [{ type: "text", text }] })
+    const tool: LanguageModelV3Prompt[number] = { role: "tool", content: [{
+      type: "tool-result", toolCallId: "oc_relay_1", toolName: "execute", output: { type: "text", value: "ok" },
+    }] }
+    const checkpoint = user("<conversation-checkpoint><summary>History</summary></conversation-checkpoint>")
+    for (const prefix of [[user("Initial ask"), tool], [checkpoint]]) {
+      const inspect = (...tail: LanguageModelV3Prompt) => resolvePromptInput(
+        { prompt: [...prefix, ...tail] }, "steer", async () => undefined,
+      )
+      expect((await inspect()).canSteer).toBe(false)
+      expect((await inspect(user("  \n  "))).canSteer).toBe(false)
+      expect((await inspect(user("<system-update>a</system-update>"))).canSteer).toBe(false)
+      expect((await inspect(user("Change direction now"))).canSteer).toBe(true)
+      expect((await inspect(user("<system-update>a</system-update>\nStop and check logs\n<system-update>b</system-update>"))).canSteer).toBe(true)
     }
-    expect(isSyntheticSystemUpdateMessage(pureUpdate)).toBe(true)
-    expect(
-      hasTrailingUserMessageAfterToolResults(
-        [
-          { role: "user", content: [{ type: "text", text: "Initial ask" }] },
-          {
-            role: "tool",
-            content: [
-              {
-                type: "tool-result",
-                toolCallId: "oc_relay_1",
-                toolName: "execute",
-                output: { type: "text", value: "ok" },
-              },
-            ],
-          },
-          pureUpdate,
-        ] as any,
-        callIds,
-      ),
-    ).toBe(false)
-
-    // Mixed <system-update> + real human text MUST still trigger steer
-    const mixedUpdate = {
-      role: "user" as const,
-      content: [
-        {
-          type: "text" as const,
-          text: "<system-update>a</system-update>\nStop and check logs\n<system-update>b</system-update>",
-        },
-      ],
-    }
-    expect(isSyntheticSystemUpdateMessage(mixedUpdate)).toBe(false)
-    expect(
-      hasTrailingUserMessageAfterToolResults(
-        [
-          { role: "user", content: [{ type: "text", text: "Initial ask" }] },
-          {
-            role: "tool",
-            content: [
-              {
-                type: "tool-result",
-                toolCallId: "oc_relay_1",
-                toolName: "execute",
-                output: { type: "text", value: "ok" },
-              },
-            ],
-          },
-          mixedUpdate,
-        ] as any,
-        callIds,
-      ),
-    ).toBe(true)
-
-    // Parity in isCompactionCheckpointOnlyPrompt: trailing pure <system-update>
-    // alongside a compaction checkpoint is still checkpoint-only (not a steer).
-    expect(
-      isCompactionCheckpointOnlyPrompt([
-        {
-          role: "user",
-          content: [{ type: "text", text: "[Prior conversation summary]\nSummary" }],
-        },
-        pureUpdate,
-      ] as any),
-    ).toBe(true)
-    expect(
-      isCompactionCheckpointOnlyPrompt([
-        {
-          role: "user",
-          content: [{ type: "text", text: "[Prior conversation summary]\nSummary" }],
-        },
-        mixedUpdate,
-      ] as any),
-    ).toBe(false)
   })
 })
 
@@ -436,7 +299,7 @@ describe("SessionBridgeManager.handleSteer", () => {
       rawInput: { Path: "tsconfig.json" },
     })
 
-    // First steer arrives while tools are running: must arm pendingSteerCancel and NOT cancel yet
+    // The first steer lets active tools finish.
     await bridge.handleSteer(sid)
     expect(handle.cancelCalls).toEqual([])
     expect(bridge.getState(sid).busy).toBe(true)
@@ -497,7 +360,7 @@ describe("SessionBridgeManager.handleSteer", () => {
     await bridge.disposeAll()
   })
 
-  test("second steer while pendingSteerCancel is armed immediately cancels stuck command and unblocks pending permission waiters", async () => {
+  test("a second steer cancels a stuck command and unblocks pending permission waiters", async () => {
     const permissionNeverResolves = deferred<void>()
     const { ctx } = makeMockCtx({
       permissionAssert: () => Effect.promise(() => permissionNeverResolves.promise),
@@ -538,7 +401,7 @@ describe("SessionBridgeManager.handleSteer", () => {
       ],
     })
 
-    // First steer arms pendingSteerCancel (does not cancel yet)
+    // The first steer is deferred until tool completion.
     await bridge.handleSteer(sid)
     expect(handle.cancelCalls).toEqual([])
 
@@ -864,6 +727,59 @@ describe("SessionBridgeManager.handleSteer", () => {
     expect(parts2.filter((p) => p.type === "tool-result")).toEqual([])
     await bridge.disposeAll()
   })
+
+  test.each(["permission", "quota", "unsupported", "fallback"])(
+    "queued input requires a confirmed switch from Gemini to Claude: %s", async scenario => {
+      const { ctx } = makeMockCtx({ options: { steer: false } })
+      const { createProc, handles } = createFakeProcFactory({
+        onPromptStart: (h, i) => { if (i) h.promptCalls[i].settle.resolve({ stopReason: "end_turn" }) },
+      })
+      const bridge = new SessionBridgeManager(ctx, process.cwd(), undefined, { createProc })
+      const sid = `queued-model-${scenario}`
+      const headers = { "x-opencode-session-id": sid }
+      try {
+        const first = await bridge.createLanguageModel("gemini-4-neon").doStream({ headers,
+          prompt: [{ role: "user", content: [{ type: "text", text: "run" }] }] })
+        const session = bridge["sessions"].get(sid)!
+        const original = session.lastModelId
+        const reply = bridge["handleIncomingMcpCall"](sid, "execute", {}, new AbortController().signal)
+        bridge["tryFlushToolCalls"](session, session.activeTurn!)
+        const call = (await readAllParts(first.stream)).find(p => p.type === "tool-call")!
+        const h = handles[0]
+        const denied = new Error("PERMISSION_DENIED (code 403)")
+        const unsupported = new Error("Unsupported model ID")
+        const set = spyOn(h.proc, "setModel").mockRejectedValue(scenario === "permission" ? denied : unsupported)
+        const config = spyOn(h.proc, "setConfigOption")
+        if (scenario === "permission") config.mockRejectedValue(denied)
+        if (scenario === "quota") config.mockRejectedValue(new Error("RESOURCE_EXHAUSTED (code 429)"))
+        if (scenario === "unsupported") config.mockRejectedValue(unsupported)
+        const next = await bridge.createLanguageModel("claude-sonnet-5-5").doStream({
+          headers: { ...headers, "x-opencode-variant": "low" }, prompt: [
+            { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "execute", output: { type: "text", value: "ok" } }] },
+            { role: "user", content: [{ type: "text", text: "Claude only" }] },
+          ],
+        })
+        expect((await reply).isError).toBe(false)
+        bridge["tripCircuitBreaker"]("RESOURCE_EXHAUSTED", "gemini")
+        h.promptCalls[0].settle.resolve({ stopReason: "end_turn" })
+        const parts = await readAllParts(next.stream)
+        const success = scenario === "fallback"
+        expect(h.promptCalls).toHaveLength(success ? 2 : 1)
+        expect(session.lastModelId).toBe(success ? "claude-sonnet-5-5-low" : original)
+        expect(set).toHaveBeenCalledTimes(1)
+        const settings = config.mock.calls.map(([, key]) => key)
+        expect(settings).toEqual(scenario === "permission" ? [] : success ? ["model", "thought_level"] : ["model"])
+        expect(bridge["cooldownsByBucket"].has("global")).toBe(scenario === "permission")
+        expect(bridge["cooldownsByBucket"].has("claude-gpt")).toBe(scenario === "quota")
+        if (success) expect(h.promptCalls[1].blocks).toEqual([{ type: "text", text: "Claude only" }])
+        else {
+          const notice = parts.filter(p => p.type === "text-delta").map(p => p.delta).join("")
+          expect(notice).toMatch(/not sent|could not be delivered/)
+          if (scenario === "permission") expect(notice).toContain("denied")
+        }
+      } finally { await bridge.disposeAll() }
+    },
+  )
 
   test("a queued relay waits for actual command detachment, then closes the bash card exactly once", async () => {
     const { ctx } = makeMockCtx()
@@ -1688,6 +1604,79 @@ describe("Code Mode & ask_question trailing steer fix", () => {
 })
 
 describe("index.ts inbox steer event subscription", () => {
+  async function subscribedBridge(
+    mock: ReturnType<typeof makeMockCtx>, scope: Scope.Scope, createProc: ReturnType<typeof createFakeProcFactory>["createProc"],
+  ) {
+    let bridge!: SessionBridgeManager
+    const load = spyOn(SessionBridgeManager.prototype, "loadCachedModels").mockImplementation(async function (this: SessionBridgeManager) {
+      bridge = this
+      return { stale: false, changed: false }
+    })
+    try {
+      await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Effect.provideService(Scope.Scope, scope)))
+      bridge["createProcFn"] = createProc
+      return bridge
+    } finally { load.mockRestore() }
+  }
+
+  test.each(["withdrawn", "queued", "other session"])("a slow context read cannot cancel the active request: %s", async (scenario: string) => {
+    const mock = makeMockCtx()
+    const scope = Effect.runSync(Scope.make())
+    const { createProc, handles } = createFakeProcFactory()
+    const reading = deferred()
+    const context = deferred<never[]>()
+    const marker = deferred()
+    try {
+      const bridge = await subscribedBridge(mock, scope, createProc)
+      const sessionID = "sess-steer-active"
+      const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+      const start = (text: string, abortSignal?: AbortSignal) => lm.doStream({
+        headers: { "x-opencode-session-id": sessionID }, abortSignal,
+        prompt: [{ role: "user", content: [{ type: "text", text }] }],
+      })
+      const emit = (type: string, data: object) => mock.emitEvent({ type, data: { sessionID, ...data } })
+      const abort = new AbortController()
+      let { stream } = await start("Original", abort.signal)
+      const proc = handles[0]
+      mock.ctx.session.context = () => Effect.promise(() => {
+        mock.ctx.session.context = () => Effect.succeed([])
+        reading.resolve()
+        return context.promise
+      })
+      if (scenario === "other session") {
+        bridge.updateContextSnapshot("other", { systemText: "", agent: "build", tools: {} })
+        emit("session.compaction.ended", { sessionID: "other", text: "summary" })
+        await reading.promise
+        abort.abort()
+        await readAllParts(stream)
+        emit("session.execution.interrupted", { reason: "user" })
+        await new Promise<void>(resolve => setImmediate(resolve))
+        stream = (await start("Replacement")).stream
+      } else {
+        proc.emitUpdate({ sessionUpdate: "tool_call", toolCallId: "native", name: "read_file", status: "in_progress" })
+        const inboxID = "correction"
+        emit("session.inbox.enqueued", { inboxID, item: { type: "user", delivery: "steer" } })
+        await reading.promise
+        if (scenario === "withdrawn") emit("session.inbox.cancelled", { inboxID })
+        else emit("session.inbox.delivery.changed", { inboxID, delivery: "queue" })
+        await new Promise<void>(resolve => setImmediate(resolve))
+        proc.emitUpdate({ sessionUpdate: "tool_call_update", toolCallId: "native", status: "completed" })
+      }
+      // Wait for the subscription to consume the earlier events before ending the live prompt.
+      bridge.handleToolResult = () => marker.resolve()
+      emit("session.tool.success", { id: "marker" })
+      context.resolve([])
+      await marker.promise
+      proc.promptCalls.at(-1)!.settle.resolve({ stopReason: "end_turn" })
+      const last = (await readAllParts(stream)).at(-1)
+      expect(last?.type === "finish" ? last.finishReason.raw : last).toBe("end_turn")
+    } finally {
+      context.resolve([])
+      handles[0]?.promptCalls.at(-1)?.settle.resolve({ stopReason: "end_turn" })
+      await Effect.runPromise(Scope.close(scope, undefined as any))
+    }
+  })
+
   test.each(["promoted", "withdrawn", "interrupted"])("startup steer via inbox events: %s", async (scenario) => {
     const mock = makeMockCtx()
     const scope = Effect.runSync(Scope.make())
@@ -1699,14 +1688,8 @@ describe("index.ts inbox steer event subscription", () => {
         return resume.promise
       },
     })
-    let bridge!: SessionBridgeManager
-    const load = spyOn(SessionBridgeManager.prototype, "loadCachedModels").mockImplementation(async function () {
-      bridge = this
-      return { stale: false, changed: false }
-    })
     try {
-      await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Effect.provideService(Scope.Scope, scope)))
-      bridge["createProcFn"] = createProc
+      const bridge = await subscribedBridge(mock, scope, createProc)
       const sessionID = `sess-steer-${scenario}`
       const lm = bridge.createLanguageModel("gemini-4-hydrogen")
       const headers = { "x-opencode-session-id": sessionID }
@@ -1751,7 +1734,6 @@ describe("index.ts inbox steer event subscription", () => {
       )
     } finally {
       resume.resolve()
-      load.mockRestore()
       await Effect.runPromise(Scope.close(scope, undefined as any))
     }
   })
@@ -2203,7 +2185,7 @@ describe("index.ts inbox steer event subscription", () => {
           mcpAbort.signal,
         )
 
-        // First steer arms pendingSteerCancel while pendingMcpCalls is open (before 60ms flush).
+        // The first steer is deferred before the scheduled tool flush.
         await bridge.handleSteer(sid)
         expect(handle.cancelCalls).toEqual([])
 
@@ -2227,7 +2209,7 @@ describe("index.ts inbox steer event subscription", () => {
     }
   })
 
-  test("P0: deferred steer triggers after Step 2 deliverToolResults clears dispatchedCallIds, and pre-aborted MCP signal does not leak", async () => {
+  test("deferred steer triggers after the final tool result and a pre-aborted MCP signal does not leak", async () => {
     const { ctx } = makeMockCtx()
     const { createProc, handles } = createFakeProcFactory()
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
@@ -2277,12 +2259,11 @@ describe("index.ts inbox steer event subscription", () => {
       const toolCallPart = parts1.find((p) => p.type === "tool-call" && p.toolName === "execute")
       expect(toolCallPart).toBeDefined()
 
-      // Steer arrives while OpenCode is executing the tool -> arms pendingSteerCancel.
+      // Steer arrives while OpenCode is executing the tool.
       await bridge.handleSteer(sid)
       expect(handle.cancelCalls).toEqual([])
 
-      // Step 2 resumes without trailing user message -> deliverToolResults clears
-      // dispatchedCallIds/pendingMcpCalls and triggers deferred steer via setImmediate.
+      // Step 2 returns the result before triggering the deferred steer.
       const turn2 = await lm.doStream({
         headers: { "x-opencode-session-id": sid },
         prompt: [
@@ -2312,49 +2293,19 @@ describe("index.ts inbox steer event subscription", () => {
     }
   })
 
-  test("P1/P2: empty/reasoning-only/whitespace-only steered ACP steps do not mask non-ACP history, and hasPriorHistoryBeforeTrailingUser handles all prompt shapes", async () => {
-    expect(
-      hasPriorHistoryBeforeTrailingUser([
-        { role: "user", content: [{ type: "text", text: "First" }] },
-      ]),
-    ).toBe(false)
-    expect(
-      hasPriorHistoryBeforeTrailingUser([
-        { role: "user", content: [{ type: "text", text: "First" }] },
-        { role: "user", content: [{ type: "text", text: "Startup steer" }] },
-      ]),
-    ).toBe(false)
-    expect(
-      hasPriorHistoryBeforeTrailingUser([
-        { role: "user", content: [{ type: "text", text: "First" }] },
-        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
-      ]),
-    ).toBe(true)
-    expect(
-      hasPriorHistoryBeforeTrailingUser([
-        { role: "user", content: [{ type: "text", text: "First" }] },
-        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
-        {
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              toolCallId: "c1",
-              toolName: "execute",
-              output: { type: "text", value: "ok" },
-            },
-          ],
-        },
-      ] as any),
-    ).toBe(true)
-    expect(
-      hasPriorHistoryBeforeTrailingUser([
-        { role: "user", content: [{ type: "text", text: "First" }] },
-        { role: "assistant", content: [{ type: "text", text: "Reply" }] },
-        { role: "user", content: [{ type: "text", text: "Follow-up" }] },
-      ]),
-    ).toBe(true)
+  test("startup corrections are new input; prior replies and tool calls belong to history", async () => {
+    const first = { role: "user", content: [{ type: "text", text: "First" }] } as const
+    const reply = { role: "assistant", content: [{ type: "text", text: "Reply" }] } as const
+    const user = { role: "user", content: [{ type: "text", text: "Follow-up" }] } as const
+    const tool = { role: "tool", content: [{ type: "tool-result", toolCallId: "c1", toolName: "execute",
+      output: { type: "text", value: "ok" } }] } as const
+    for (const prompt of [[first], [first, user], [first, reply], [first, reply, tool], [first, reply, user]]) {
+      const input = await resolvePromptInput({ prompt: prompt as LanguageModelV3Prompt }, "history", async () => undefined)
+      expect(input.hasHistory).toBe(prompt.some(m => m.role === "assistant"))
+    }
+  })
 
+  test("empty steered ACP steps cannot mask prior non-ACP history", async () => {
     for (const steeredContent of [
       [],
       [{ type: "reasoning", text: "Thinking only..." }],
@@ -2392,15 +2343,16 @@ describe("index.ts inbox steer event subscription", () => {
         pluginConfig: resolvePluginConfig(undefined, {}),
       })
       try {
-        expect(await (bridge as any).hasUnseenNonAcpContextHistory("ses-empty-steered-ctx")).toBe(
-          true,
-        )
+        const messages = await bridge["readSessionContext"]("ses-empty-steered-ctx")
+        expect(bridge["hasUnseenNonAcpInContextMessages"](messages!)).toBe(true)
       } finally {
         await bridge.disposeAll()
       }
     }
 
-    // Post-compaction [<conversation-checkpoint>, U2] on freshSession preserves checkpoint verbatim.
+  })
+
+  test("a fresh ACP session receives the checkpoint as bounded history before new input", async () => {
     const { ctx } = makeMockCtx()
     const { createProc, handles } = createFakeProcFactory()
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-steer-test", undefined, {
@@ -2429,7 +2381,7 @@ describe("index.ts inbox steer event subscription", () => {
       expect(handles[0].promptCalls[0].blocks).toEqual([
         {
           type: "text",
-          text: "<conversation-checkpoint>\n<summary>Earlier work</summary>\n</conversation-checkpoint>\n\n",
+          text: expect.stringContaining(`${TEXT_ONLY_HANDOFF_HEADER}\n[Historical user]: <conversation-checkpoint>\n<summary>Earlier work</summary>\n</conversation-checkpoint>`),
         },
         { type: "text", text: "Continue task" },
       ])

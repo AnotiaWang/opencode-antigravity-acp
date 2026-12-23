@@ -2444,6 +2444,26 @@ describe("Trailing consecutive role:user messages (multi-quote / synthetic + use
   })
 })
 
+test("only ACP primary resolution awaits the promoted input window", async () => {
+  const reads: string[] = []
+  const { ctx, hooks } = createMockCtx({
+    eventSubscribe: () => Stream.empty,
+    sessionContext: ({ sessionID }) => Effect.sync(() => {
+      reads.push(sessionID)
+      return [{ type: "user", id: "promoted", text: "pending" }]
+    }),
+  })
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    yield* (plugin as any).effect(ctx)
+    const resolve = hooks.get("experimental.model.resolve")![0]
+    for (const kind of ["generate", "title", "compaction", "primary"]) {
+      yield* resolve({ sessionID: kind, kind, model: { providerID: "other" } })
+      yield* resolve({ sessionID: kind, kind, model: { providerID: ACP_PROVIDER_ID } })
+    }
+    expect(reads).toEqual(["primary"])
+  })))
+})
+
 describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
   test("stripDisallowedAcpInstructionMessages strips all system and instruction notice messages (including metadata-less role:system) with non-empty fallback", () => {
     const mkNotice = (id: string, instructionSources?: unknown) => ({
@@ -2544,6 +2564,7 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
           //    (api/* and core/codemode updates flow via the bridge's single delta path)
           const acpCm: any = {
             sessionID: "ses-notice-cm",
+            options: { temperature: 0.2 },
             model: { providerID: ACP_PROVIDER_ID },
             agent: "build",
             system: [],
@@ -2552,6 +2573,9 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
           }
           yield* contextHook!(acpCm)
           expect(acpCm.messages.map((m: any) => m.id)).toEqual(["user-turn"])
+          expect(acpCm.options.temperature).toBe(0.2)
+          expect(acpCm.options.antigravityAcpInput.users.map((u: any) => u.id)).toEqual(["user-turn"])
+          expect(JSON.stringify(acpCm.options)).not.toContain("可以")
 
           // 2. ACP model in Pure ACP: strips all system/instruction notices
           yield* rpcHandlers.setCodeMode({ sessionID: "ses-notice-pure", codeModeEnabled: false })
@@ -2569,6 +2593,7 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
           // 3. Non-ACP model: preserves all system & instruction notices intact
           const nonAcp: any = {
             sessionID: "ses-notice-non-acp",
+            options: {},
             model: { providerID: "anthropic" },
             agent: "build",
             system: [],
@@ -2576,6 +2601,7 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
             tools: {},
           }
           yield* contextHook!(nonAcp)
+          expect(nonAcp.options).toEqual({})
           expect(nonAcp.messages.map((m: any) => m.id ?? m.role)).toEqual([
             "system",
             "mcp-guidance",
@@ -2586,12 +2612,14 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
           // 4. Auxiliary generate hook on ACP model: strips all instruction notices
           const acpGen: any = {
             sessionID: "ses-notice-gen",
+            options: {},
             model: { providerID: ACP_PROVIDER_ID },
             system: [],
             messages: mkMessages(),
             tools: {},
           }
           yield* generateHook!(acpGen)
+          expect(acpGen.options).toEqual({})
           expect(acpGen.messages.map((m: any) => m.id)).toEqual(["user-turn"])
         }),
       ),

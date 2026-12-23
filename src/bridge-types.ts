@@ -37,6 +37,7 @@ import {
 } from "./history-sanitizer.js"
 import type { ApiInstructionHashes } from "./host-instructions.js"
 import type { McpCallToolResult, McpToolDescriptor } from "./mcp-relay.js"
+import type { PromptInput } from "./prompt-input.js"
 import type { readAcpPreamble } from "./preamble.js"
 import type {
   AcpContextUsage,
@@ -70,11 +71,7 @@ export interface CompactSessionOptions {
   readonly modelID?: string
   readonly variant?: string
   readonly fallbackSummary: string
-  /**
-   * Summary already supplied by another compaction hook. The hook preserves it
-   * as the committed summary, so deferred native compaction must fingerprint it
-   * instead of the locally generated fallback.
-   */
+  /** A summary supplied by another hook must survive speculative precomputation. */
   readonly adoptedSummary?: string
   /**
    * True when another compaction hook already populated `input.result` (even
@@ -88,10 +85,7 @@ export interface CompactSessionOptions {
    */
   readonly hasUnseenNonAcpHistory?: boolean
   /**
-   * Raw `input.messages` passed to OpenCode's `compaction` hook (`@opencode/ai`
-   * `SessionRequestMessage[]`). Used to distinguish speculative background
-   * `precompute` (which slices messages before the latest measured assistant)
-   * from committed foreground compaction, and as a fallback tool-result source.
+   * Messages received by OpenCode's compaction hook, before SDK lowering.
    */
   readonly inputMessages?: readonly unknown[]
 }
@@ -100,12 +94,7 @@ export interface CompactSessionResult {
   readonly summary: string
   readonly compactedNative: boolean
   readonly deferred?: boolean
-  /**
-   * True when a speculative background `precompute` fired while a turn was
-   * active or starting and no other plugin supplied a summary. The `compaction`
-   * hook exits via `Effect.interrupt` so OpenCode silently discards the fiber
-   * instead of caching a fallback summary and poisoning future idle/auto turns.
-   */
+  /** Skip a proven speculative precompute before it can cache a local fallback. */
   readonly abortedBackground?: boolean
 }
 
@@ -257,11 +246,8 @@ export interface SessionBridgeOptions {
 
 export interface PendingMcpCall {
   readonly toolCallId: string
-  readonly mcpName: string
   readonly openCodeToolName: string
   readonly args: unknown
-  emittedToOpenCode: boolean
-  resolved: boolean
   readonly resolve: (res: McpCallToolResult) => void
   /** Terminal host result, retained only until this particular relay resolves. */
   hostResult?: McpCallToolResult
@@ -310,31 +296,34 @@ export interface ActiveTurn extends StreamBlockState {
   readonly relayedUpdateIds: Set<string>
   /** In-flight relayed (`mcp_oc_*` / `ask_question`) ACP tool calls awaiting terminal `tool_call_update`. */
   readonly activeRelayedTools: Set<string>
-  relayedToolsDrainWaiters?: Array<() => void>
+  relayDrained?: () => void
   /** Cancel hooks for in-flight permission and form prompts. */
   readonly pendingPermissionCancels: Set<() => void>
   pendingForms?: Map<string, (answer?: Form.Answer) => void>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
-  readonly dispatchedCallIds: Set<string>
+  /** IDs handed to this host step, including HTTP callers that disconnected after dispatch. */
+  dispatchedCallIds: Set<string>
+  /** An already visible checkpoint cannot have flattened this batch. */
+  relayCheckpointID?: string
+  /** Resume only after all results belonging to the attached step have arrived. */
+  resumeRelay?: () => void
+  /** The latest host step selects the model for all its unsent input. */
+  queuedInput?: { input: PromptInput; modelID: string; variant?: string }
   flushTimer?: ReturnType<typeof setTimeout>
   idleTextFlushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   promptPromise?: Promise<AcpPromptResult>
-  aborted?: boolean
   finished?: boolean
-  abortedOnApiError?: boolean
   /** Set when `agent_message_chunk` reports a transient upstream NOT_FOUND (404) blip. */
   sawTransientNotFound404?: boolean
   /** Number of automatic `"Continue."` retries already dispatched on this turn (bounded to 1). */
   notFoundRetryCount?: number
   /** Set when `agent_message_chunk` (or prompt error) reports a Cortex trajectory desync. */
   sawTrajectoryDesyncError?: boolean
-  /** Armed on first steer while tool(s) are in flight; fires steer-cancel once all open tools settle. */
-  pendingSteerCancel?: boolean
+  /** Only outstanding, distinct user inbox items may trigger deferred cancellation. */
+  readonly pendingSteers: Set<string>
   /** True while Code Mode / ask_question trailing-steer handoff is draining relayed tool results before cancel. */
   handingOffSteer?: boolean
-  /** True once a steer-cancel has been initiated on this turn. */
-  steered?: boolean
   /**
    * Mirrors OpenCode's per-step `hasVisibleOutput` (`T || c.size > 0`): true once
    * the currently attached step controller has received non-whitespace `text-delta`
@@ -342,12 +331,12 @@ export interface ActiveTurn extends StreamBlockState {
    * attached or detached so multi-step relay turns track each step independently.
    */
   stepHasVisibleOutput?: boolean
-  steerCancelPromise?: Promise<void>
   promptResult?: AcpPromptResult
-  promptError?: Error
-  /** ACP session ID bound to this turn for SQLite `gen_metadata` fallback lookup. */
-  acpSessionId?: string
-  acpGeneration?: number
+  /** Ownership of the current native attempt, refreshed only on proven session loss. */
+  proc: AcpProcess
+  acpSessionId: string
+  acpGeneration: number
+  readonly interruptGeneration: number
   /** Last message/thought step in this ACP prompt, never an OpenCode message ID. */
   forkMessageId?: string
   sentHandoff?: boolean
@@ -413,8 +402,12 @@ export interface BridgeSession {
   lastTitleSent?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
+  /** Already promoted by the host before an inbox steer ended the previous step. */
+  steeredInput?: { input: PromptInput; generation: number }
   /** Only installed while a foreground request is preparing its first ACP prompt. */
   startupSteers?: Set<string>
+  /** A withdrawal can overtake the context lookup that verifies a steer. */
+  checkingSteers?: Map<string, symbol>
   startLock?: Promise<void>
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
   startGeneration: number
@@ -570,39 +563,22 @@ export interface BridgeSession {
   /** True while a native `/compact` prompt is actively executing on this session. */
   compactingNative?: boolean
   /**
-   * Deferred native `/compact` requested while `activeTurn` was running (e.g.
-   * OpenCode auto-compaction between MCP relay steps). Flushed on turn stop or
-   * right before the next foreground prompt.
+   * ACP session ID that owns a deferred `/compact`. A background resume or
+   * missing-session retry can replace the owner before the command runs.
+   * Cleared by native checkpoint advancement or when consumed.
    */
-  pendingNativeCompact?: boolean
-  /**
-   * Deferred session rotation fallback when compaction fired on an older `agy`
-   * (< 1.3.5) that does not support `/compact`. Consumed on the next turn via
-   * `softResetForHandoff` so the underlying context actually resets.
-   */
-  pendingCompactHandoff?: boolean
+  pendingNativeCompact?: string | false
+  /** Retired ACP owner to close on the next turn, or true for a cold
+   * handoff with no known owner. A proc exit can clear acpSessionId first. */
+  pendingCompactHandoff?: string | boolean
   /** In-flight native `/compact` barrier awaited by foreground turns and resets. */
-  compactingPromise?: Promise<void>
+  compactingPromise?: Promise<import("./bridge-compaction.js").NativeCompactOutcome>
   /**
    * False immediately after a successful compaction until a real prompt is
    * dispatched, preventing redundant back-to-back `/compact` RPCs.
    */
   hasPromptSinceLastCompact?: boolean
-  /**
-   * Fingerprint of the summary returned by the latest `compactSession()`
-   * call that has not yet appeared in an incoming OpenCode prompt. When
-   * OpenCode caches a background pre-compaction, runs intervening prompts
-   * (setting `hasPromptSinceLastCompact = true`), and only later adopts that
-   * cached summary without calling the `compaction` hook again, matching this
-   * fingerprint tells us `agy` needs a fresh `/compact` before the prompt runs.
-   */
-  unobservedCompactionSummaryFp?: string
-  /**
-   * True when `unobservedCompactionSummaryFp` came from a mid-turn deferred
-   * `compactSession()` call (no native `/compact` ran yet), false when idle
-   * `compactSession()` already ran native `/compact` or rotated the session.
-   */
-  unobservedCompactionDeferred?: boolean
+  compaction?: import("./bridge-compaction.js").CompactionState
   /** Monotonic counter bumped by `handleInterrupt` so in-flight compaction bails out cleanly. */
   interruptGeneration?: number
   /** Timestamp of the last failed native `/compact` attempt (for backoff). */
@@ -727,7 +703,7 @@ export function hasBlockingToolsForSteer(turn: ActiveTurn): boolean {
 }
 
 export function isTurnClosing(turn: ActiveTurn): boolean {
-  return !!(turn.finished || turn.aborted || turn.steered || turn.handingOffSteer || turn.abortedOnApiError)
+  return !!(turn.finished || turn.handingOffSteer)
 }
 
 export async function awaitWithTimeout(

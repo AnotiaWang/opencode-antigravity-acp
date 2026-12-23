@@ -575,7 +575,9 @@ export function readAgyToolStep(
 }
 
 const AGY_CHECKPOINT_STEP_TYPE = 23
-const SUMMARY_TAG_RE = /<summary>([\s\S]*?)<\/summary>/i
+// The payload is one summary field. Literal examples of the closing tag in
+// the prose must not truncate everything after the example.
+const SUMMARY_TAG_RE = /<summary>([\s\S]*)<\/summary>/i
 
 function extractSummaryTag(raw: string): string | undefined {
   const match = SUMMARY_TAG_RE.exec(raw)
@@ -668,16 +670,15 @@ export function readAgyLatestCheckpointSummary(
   baselineStepIdx?: number,
   options?: AgyDbPathOptions,
 ): string | undefined {
+  // -1 is an observed, empty trajectory. An unreadable baseline cannot
+  // establish which /compact wrote the latest row.
+  if (baselineStepIdx === undefined || !Number.isInteger(baselineStepIdx) || baselineStepIdx < -1) return undefined
   return withReadonlyAgyDb(acpSessionId, options, (db) => {
-    const minIdx =
-      typeof baselineStepIdx === "number" && Number.isInteger(baselineStepIdx) && baselineStepIdx >= -1
-        ? baselineStepIdx
-        : -1
     const row = db
       .prepare(
         "SELECT step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1",
       )
-      .get(AGY_CHECKPOINT_STEP_TYPE, minIdx) as { step_payload?: unknown } | undefined
+      .get(AGY_CHECKPOINT_STEP_TYPE, baselineStepIdx) as { step_payload?: unknown } | undefined
     return row ? decodeAgyCheckpointSummary(row.step_payload) : undefined
   })
 }

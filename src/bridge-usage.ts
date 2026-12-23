@@ -208,6 +208,18 @@ export function hasPromptUsageMetrics(raw?: AcpPromptResult["usage"]): boolean {
   })
 }
 
+/** Each session/prompt starts its own cumulative counters, even within one host turn. */
+export function beginPromptUsage(turn: ActiveTurn): void {
+  if (turn.streamedUsage) turn.streamedUsage.snapshot = undefined
+  turn.lastUsageUpdate = undefined
+  const { promptResult, consumedIntermediateUsage } = turn
+  if (!consumedIntermediateUsage || !promptResult?.usage) return
+  // Settle the previous RPC before mergePromptUsage replaces its input with the
+  // next window. Keep unreported output and SQLite's ownership of the cursor.
+  turn.promptResult = { ...promptResult, usage: subtractPromptUsage(promptResult.usage, consumedIntermediateUsage) }
+  turn.consumedIntermediateUsage = {}
+}
+
 export function recordStreamedUsage(turn: ActiveTurn, update: AcpSessionUpdate): void {
   // Once SQLite billed a relay, its cursor owns the remaining rows.
   if (turn.consumedIntermediateUsage) return
@@ -460,10 +472,12 @@ function maybeClearOverflowSuppressionOnCheckpoint(
   turn: ActiveTurn,
   acpSid: string | undefined,
 ): void {
-  if (!turn.suppressContextOverflowUsage || !acpSid) return
+  if (!turn.suppressContextOverflowUsage || !acpSid || s.acpSessionId !== acpSid ||
+    (turn.acpGeneration !== undefined && s.startGeneration !== turn.acpGeneration)) return
   if (host.didNativeCheckpointAdvance?.(s, acpSid)) {
     turn.suppressContextOverflowUsage = false
     s.pendingNativeCompact = false
+    if (!s.compaction?.foreign) s.pendingCompactHandoff = false
   }
 }
 
@@ -558,9 +572,9 @@ export function finalizeTurnStop(
   s: BridgeSession,
   turn: ActiveTurn,
 ): void {
-  const pendingSteer = Boolean(turn.pendingSteerCancel)
+  const pendingSteer = Boolean(turn.pendingSteers?.size)
   turn.finished = true
-  turn.pendingSteerCancel = false
+  turn.pendingSteers?.clear()
   host.drainTurnPendingResources(turn, "Turn ended before OpenCode tool dispatch.")
 
   host.closeOpenBlocks(turn)

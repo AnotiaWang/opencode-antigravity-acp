@@ -14,6 +14,8 @@ import {
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import { resolvePluginConfig } from "../src/config.js"
+import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
+import { capturePromptOrigins } from "../src/prompt-input.js"
 import { elicitationToForm, elicitationToQuestions } from "../src/question-bridge.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 import { deferred } from "./_helpers/async.js"
@@ -22,8 +24,10 @@ import { createMockCtx } from "./_helpers/mock-ctx.js"
 import { readAllParts as readParts } from "./_helpers/stream.js"
 
 async function startTurn(options: {
+  readonly userID?: string
   readonly mode?: "auto" | "turbo"
   readonly pure?: boolean
+  readonly steer?: boolean
   readonly permissionAssert?: () => Effect.Effect<void, unknown>
   readonly nativeForms?: boolean
   readonly createForm?: (input: any) => Effect.Effect<unknown, unknown>
@@ -41,8 +45,8 @@ async function startTurn(options: {
   let callbacks!: AcpProcessOptions
   const proc = createFakeProc({
     sessionId: acpSessionID,
-    prompt: () => prompt.promise,
-    cancel: () => {
+    onPrompt: () => prompt.promise,
+    onCancel: () => {
       cancelEntered.resolve()
       onCancelHook?.()
     },
@@ -60,7 +64,7 @@ async function startTurn(options: {
     },
   })
   const bridge = new SessionBridgeManager(ctx, cwd, undefined, {
-    pluginConfig: resolvePluginConfig({ defaultMode: options.mode ?? "ask", steerEnabled: true, nativeForms: options.nativeForms }, {}),
+    pluginConfig: resolvePluginConfig({ defaultMode: options.mode ?? "ask", steer: options.steer, nativeForms: options.nativeForms }, {}),
     createProc: (opts) => {
       callbacks = opts
       return proc
@@ -90,10 +94,12 @@ async function startTurn(options: {
     const model = bridge.createLanguageModel("gemini-4-neon")
     const headers = { "x-opencode-session-id": sessionID }
     const user: LanguageModelV3Prompt[number] = { role: "user", content: [{ type: "text", text: "Use a tool" }] }
-    const { stream } = await model.doStream({ headers, prompt: [user] })
+    const { stream } = await model.doStream({ headers, prompt: [user], providerOptions: options.userID ? {
+      [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins([{ ...user, id: options.userID }], sessionID) },
+    } : undefined })
     const session = bridge["sessions"].get(sessionID)!
     return {
-      bridge, sessionID, session, turn: session.activeTurn!, proc, storage, approvals, approvalInputs, cancelledForms,
+      bridge, sessionID, session, turn: session.activeTurn!, proc, ctx, storage, approvals, approvalInputs, cancelledForms,
       stream, model, headers, user, prompt, cancelEntered, cleanup,
       setOnCancel: (fn?: () => void) => { onCancelHook = fn },
       emit: (update: AcpSessionUpdate) => callbacks.onUpdate!(acpSessionID, update),
@@ -249,7 +255,7 @@ test("a terminal flush rejects only unsent relay calls even with no controller",
     const signal = new AbortController().signal
     const removeAbortListener = spyOn(signal, "removeEventListener")
     const unsent = run.relay(signal)
-    run.turn.abortedOnApiError = true
+    run.turn.finished = true
     run.bridge["tryFlushToolCalls"](run.session, run.turn)
     expect(run.turn.pendingMcpCalls.size).toBe(1)
     expect(run.turn.dispatchedCallIds.size).toBe(1)
@@ -265,34 +271,407 @@ test("a terminal flush rejects only unsent relay calls even with no controller",
   }
 })
 
+async function relayStep(run: Awaited<ReturnType<typeof startTurn>>, count = 1) {
+  const replies = Array.from({ length: count }, () => run.relay())
+  run.bridge["tryFlushToolCalls"](run.session, run.turn)
+  const ids = (await readParts(run.stream)).filter(p => p.type === "tool-call").map(p => p.toolCallId)
+  expect(ids).toHaveLength(count)
+  const resume = (text?: string, options: {
+    model?: typeof run.model
+    hook?: Parameters<typeof capturePromptOrigins>[0]
+  } = {}) => (options.model ?? run.model).doStream({
+    headers: run.headers,
+    providerOptions: options.hook && {
+      [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(options.hook, run.sessionID) },
+    },
+    prompt: [run.user, { role: "tool", content: [{
+      type: "tool-result", toolCallId: ids[0], toolName: "execute", output: { type: "text", value: "final text" },
+    }] }, ...(text ? [{ role: "user" as const, content: [{ type: "text" as const, text }] }] : [])],
+  })
+  return { ids, replies, resume }
+}
+
+test("a missing parallel result settles safely once the native prompt has ended", async () => {
+  const run = await startTurn()
+  try {
+    const { replies, resume } = await relayStep(run, 2)
+    const { stream } = await resume()
+    expect(await replies[0]).toMatchObject({ isError: false })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    const [missing] = await Effect.runPromise(
+      Effect.promise(() => Promise.all([replies[1], readParts(stream)])).pipe(Effect.timeout("2 seconds")),
+    )
+    expect(missing.isError).toBe(true)
+    expect(run.proc.promptCalls).toHaveLength(1)
+  } finally { await run.cleanup() }
+})
+
+test.each(["context", "late event"])("a result removed by a later hook stays hidden from %s", async (source: string) => {
+  const run = await startTurn()
+  try {
+    const { ids: [visible, hidden], replies, resume } = await relayStep(run, 2)
+    const content = [
+      { type: "text" as const, text: "private marker" },
+      ...(source === "context" ? [{ type: "file" as const, mime: "image/png", uri: "data:image/png;base64,aQ==" }] : []),
+    ]
+    if (source === "context") run.ctx.session.context = () => Effect.succeed([{ type: "assistant", content: [
+      { type: "tool", id: hidden, state: { status: "completed", content } },
+    ] }])
+    // Both results reached the context hook. Only the first survived in the final SDK request.
+    const { stream } = await resume(undefined, { hook: [{ role: "tool", content: [
+      { type: "tool-result", name: "execute", id: visible, result: { type: "text", value: "final text" } },
+      { type: "tool-result", name: "execute", id: hidden, result: { type: "content", value: content } },
+    ] }] })
+    if (source === "late event") run.bridge.handleToolResult(run.sessionID, hidden, { content }, false)
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+    expect((await replies[0]).content).toEqual([{ type: "text", text: "final text" }])
+    expect(JSON.stringify(await replies[1])).not.toMatch(/private marker|aQ==/)
+  } finally { await run.cleanup() }
+})
+
+test("an earlier hook can hide entire parallel calls while a visible unfinished call still receives its result", async () => {
+  const run = await startTurn()
+  try {
+    const { ids: [visible, pending, cached, stored, late], replies } = await relayStep(run, 5)
+    const content = [{ type: "text", text: "private marker" }, { type: "file", mime: "image/png", uri: "data:image/png;base64,aQ==" }]
+    run.bridge.handleToolResult(run.sessionID, cached, { content }, false)
+    run.ctx.session.context = () => Effect.succeed([{ type: "assistant", content: [
+      { type: "tool", id: stored, state: { status: "completed", content } },
+    ] }])
+    const calls = [visible, pending]
+    const result = { type: "text" as const, value: "public" }
+    const origins = capturePromptOrigins([
+      { role: "assistant", content: calls.map(id => ({ type: "tool-call" as const, id, name: "execute", input: {} })) },
+      { role: "tool", content: [{ type: "tool-result", id: visible, name: "execute", result }] },
+    ], run.sessionID)
+    const { stream } = await run.model.doStream({ headers: run.headers,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: origins } },
+      prompt: [run.user,
+        { role: "assistant", content: calls.map(toolCallId => ({ type: "tool-call" as const, toolCallId, toolName: "execute", input: {} })) },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: visible, toolName: "execute", output: result }] },
+      ],
+    })
+    run.bridge.handleToolResult(run.sessionID, late, { content }, false)
+    expect(run.turn.pendingMcpCalls.has(pending)).toBe(true)
+    run.bridge.handleToolResult(run.sessionID, pending, { error: { message: "denied" } }, true)
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+    const [first, second, ...hidden] = await Promise.all(replies)
+    const payload = JSON.stringify(hidden)
+    expect(payload).not.toContain("private marker")
+    expect(payload).not.toContain("aQ==")
+    expect(hidden.every(reply => reply.isError)).toBe(true)
+    expect(first.content).toEqual([{ type: "text", text: "public" }])
+    expect(second).toEqual({ isError: true, content: [{ type: "text", text: "denied" }] })
+  } finally { await run.cleanup() }
+})
+
+test.each(["before", "after"])("filtering every relay call %s origin capture does not resend the original prompt", async when => {
+  const userID = "original"
+  const run = await startTurn({ userID })
+  try {
+    const { ids, replies } = await relayStep(run, 2)
+    const content = [{ type: "text", text: "private marker" }, { type: "file", mime: "image/png", uri: "data:image/png;base64,aQ==" }]
+    run.bridge.handleToolResult(run.sessionID, ids[0], { content }, false)
+    run.ctx.session.context = () => Effect.succeed([
+      { type: "user", id: userID, text: "Use a tool" },
+      { type: "assistant", id: "step", content: ids.map(id => ({ type: "tool", id, state: { status: "completed", content } })) },
+    ])
+    const hook: any[] = [{ ...run.user, id: userID }]
+    if (when === "after") hook.push(
+      { role: "assistant", id: "step", content: ids.map(id => ({ type: "tool-call", id, name: "execute", input: {} })) },
+      { role: "tool", content: ids.map(id => ({ type: "tool-result", id, name: "execute", result: { type: "content", value: content } })) },
+    )
+    run.setOnCancel(() => run.prompt.resolve({ stopReason: "cancelled" }))
+    const { stream } = await run.model.doStream({ headers: run.headers, prompt: [run.user],
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(hook, run.sessionID) } } })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+    const answers = await Promise.all(replies)
+    const payload = JSON.stringify(answers)
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.proc.cancelCalls).toBeEmpty()
+    expect(payload).not.toMatch(/private marker|aQ==/)
+    expect(answers.every(r => r.isError && r.content[0]?.type === "text" && r.content[0].text.includes("did not provide"))).toBe(true)
+  } finally { await run.cleanup() }
+})
+
+test("a partial relay reply preserves host errors and media and waits for late parallel results", async () => {
+  const run = await startTurn()
+  try {
+    const { ids, replies, resume } = await relayStep(run, 2)
+    run.bridge.handleToolResult(run.sessionID, ids[0], { content: [
+      { type: "text", text: "earlier" }, { type: "file", mime: "image/png", uri: "data:image/png;base64,aQ==" },
+    ] }, true)
+    const next = await resume()
+    expect(await replies[0]).toEqual({ isError: true, content: [
+      { type: "text", text: "final text" }, { type: "image", mimeType: "image/png", data: "aQ==" },
+    ] })
+    expect(run.turn.pendingMcpCalls.has(ids[1])).toBe(true)
+    run.bridge.handleToolResult(run.sessionID, ids[1], { error: { message: "denied" } }, true)
+    run.bridge.handleToolResult(run.sessionID, ids[1], { content: [{ type: "text", text: "late" }] }, false)
+    expect(await replies[1]).toEqual({ isError: true, content: [{ type: "text", text: "denied" }] })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(next.stream)
+    expect(run.proc.promptCalls).toHaveLength(1)
+  } finally { await run.cleanup() }
+})
+
+test("a hook-resolved result never restores removed host media and keeps the host failure flag", async () => {
+  const run = await startTurn()
+  try {
+    const { ids, replies } = await relayStep(run)
+    run.bridge.handleToolResult(run.sessionID, ids[0], { content: [
+      { type: "file", mime: "image/png", uri: "data:image/png;base64,aQ==" },
+    ] }, true)
+    const next = await run.model.doStream({
+      headers: run.headers,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins([], run.sessionID) } },
+      prompt: [{ role: "tool", content: [{ type: "tool-result", toolCallId: ids[0], toolName: "execute",
+        output: { type: "text", value: "filtered" } }] }],
+    })
+    expect(await replies[0]).toEqual({ isError: true, content: [{ type: "text", text: "filtered" }] })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(next.stream)
+  } finally { await run.cleanup() }
+})
+
+test("a newly adopted checkpoint waits for a late result without rerunning or cancelling the prompt", async () => {
+  const run = await startTurn()
+  try {
+    const { ids, replies } = await relayStep(run)
+    run.ctx.session.context = () => Effect.succeed([
+      { type: "compaction", id: "cp", status: "completed", summary: "history" },
+    ])
+    run.setOnCancel(() => run.prompt.resolve({ stopReason: "cancelled" }))
+    const text = "<conversation-checkpoint><summary>history</summary></conversation-checkpoint>"
+    const checkpoint = { role: "user" as const, content: [{ type: "text" as const, text }] }
+    const origins = capturePromptOrigins([{ ...checkpoint, id: "cp" }], run.sessionID)
+    const next = await run.model.doStream({ headers: run.headers, prompt: [checkpoint],
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: origins } } })
+    expect(run.proc.cancelCalls).toEqual([])
+    run.bridge.handleToolResult(run.sessionID, ids[0], { content: [{ type: "text", text: "late" }] }, false)
+    expect(await replies[0]).toEqual({ isError: false, content: [{ type: "text", text: "late" }] })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(next.stream)
+    expect(run.proc.promptCalls).toHaveLength(1)
+  } finally { await run.cleanup() }
+})
+
+const notice = { role: "user" as const, id: "notice", content: [{ type: "text" as const, text: "new input" }] }
+
+test.each(["disabled steer", "synthetic input"])("%s delivers new input once when agy finishes naturally", async (kind: string) => {
+  const synthetic = kind === "synthetic input"
+  const run = await startTurn({ steer: synthetic })
+  try {
+    if (synthetic) run.ctx.session.context = () => Effect.succeed([{ type: "synthetic", id: "notice", text: "new input" }])
+    const { replies, resume } = await relayStep(run)
+    const next = resume("new input", { hook: synthetic ? [notice] : undefined })
+    await replies[0]
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(run.proc.cancelCalls).toEqual([])
+    expect(run.proc.promptCalls).toHaveLength(1)
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts((await next).stream)
+    expect(run.proc.promptCalls.map(call => call.blocks)).toEqual([run.user.content, [{ type: "text", text: "new input" }]])
+  } finally { await run.cleanup() }
+})
+
+test.each(["switch", "claude-gpt", "global"])("queued input honors model and cooldown: %s", async (scenario: string) => {
+  const run = await startTurn({ steer: false })
+  try {
+    const { resume } = await relayStep(run)
+    const model = run.bridge.createLanguageModel("claude-sonnet-5-5")
+    const { stream } = await resume("follow-up", { model })
+    if (scenario === "global") run.bridge["tripCircuitBreaker"]("PERMISSION_DENIED", "global")
+    if (scenario === "claude-gpt") run.bridge["tripCircuitBreaker"]("RESOURCE_EXHAUSTED", "claude-gpt")
+    run.prompt.resolve({ stopReason: "end_turn" })
+    const parts = await readParts(stream)
+    if (scenario === "switch") {
+      expect(run.proc.setModelCalls.at(-1)?.modelId).toContain(model.modelId)
+      expect(run.proc.promptCalls[1]?.blocks).toEqual([{ type: "text", text: "follow-up" }])
+    } else {
+      expect(run.proc.promptCalls).toHaveLength(1)
+      expect(parts.some(p => p.type === "text-delta" && /cooldown|resend/i.test(p.delta))).toBe(true)
+    }
+  } finally { await run.cleanup() }
+})
+
+test.each(["max_tokens", "refusal"])("%s reports undelivered queued input", async (stopReason: string) => {
+  const run = await startTurn({ steer: false })
+  try {
+    const { resume } = await relayStep(run)
+    const { stream } = await resume("follow-up")
+    run.prompt.resolve({ stopReason })
+    const parts = await readParts(stream)
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta).join("")).toMatch(/resend|send .*again|not (sent|delivered)/i)
+  } finally { await run.cleanup() }
+})
+
+test.each(["edit", "delete", "reorder"])("an empty steered step respects a later plugin's notice %s", async change => {
+  const run = await startTurn()
+  try {
+    const original = { ...notice, content: [{ type: "text" as const, text: "ORIGINAL_NOTICE" }] }
+    const correction = { ...notice, id: "correction", content: [{ type: "text" as const, text: "correct" }] }
+    const stored = { id: original.id, type: "synthetic", text: original.content[0].text }
+    run.ctx.session.context = () => Effect.succeed([stored])
+    const { resume } = await relayStep(run)
+    const { stream } = await resume(stored.text, { hook: [original] })
+    run.setOnCancel(() => run.prompt.resolve({ stopReason: "cancelled" }))
+    await run.bridge.handleSteer(run.sessionID, correction.id)
+    const finish = (await readParts(stream)).at(-1)
+    expect(finish?.type === "finish" && finish.finishReason.raw).toBe("steered")
+    run.ctx.session.context = () => Effect.succeed([stored, { id: correction.id, type: "user", text: "correct" }])
+    await run.bridge.preparePromptInputs(run.sessionID)
+    const expected = change === "edit" ? ["redacted", "correct"] : change === "delete" ? ["correct"] : ["correct", stored.text]
+    const next = await run.model.doStream({ headers: run.headers,
+      prompt: expected.map(text => ({ role: "user", content: [{ type: "text", text }] })),
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins([original, correction], run.sessionID) } },
+    })
+    await readParts(next.stream)
+    const sent = run.proc.promptCalls.slice(1).flatMap(call => call.blocks.map(b => b.type === "text" ? b.text.trim() : b.type))
+    expect(sent).toEqual(expected)
+    expect(run.proc.promptCalls).toHaveLength(2)
+  } finally { await run.cleanup() }
+})
+
+test("a new steer preserves input already delivered by the host at a tool boundary", async () => {
+  const run = await startTurn()
+  try {
+    run.ctx.session.context = () => Effect.succeed([{ id: notice.id, type: "synthetic", text: "new input" }])
+    const { resume } = await relayStep(run)
+    const { stream } = await resume("new input", { hook: [notice] })
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "progress" } })
+    run.setOnCancel(() => run.prompt.resolve({ stopReason: "cancelled" }))
+    await run.bridge.handleSteer(run.sessionID, "correction")
+    const parts = await readParts(stream)
+    const next = await run.model.doStream({ headers: run.headers, prompt: [
+      { role: "user", content: notice.content },
+      { role: "assistant", content: [{ type: "text", text: "progress", providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] },
+      { role: "user", content: [{ type: "text", text: "correction" }] },
+    ] })
+    await readParts(next.stream)
+    expect(parts.some(p => p.type === "text-delta" && p.delta === "progress")).toBe(true)
+    const sent = run.proc.promptCalls.slice(1).flatMap(call => call.blocks).filter(b => b.type === "text")
+    expect(sent.map(b => b.text).join("\n").trim()).toMatch(/^new input\s+correction$/)
+  } finally { await run.cleanup() }
+})
+
+test("stop during trailing steer drain cannot cancel or replace the next turn", async () => {
+  const run = await startTurn()
+  try {
+    run.emit({ sessionUpdate: "tool_call", toolCallId: "relay", name: "mcp_oc_execute", status: "in_progress" })
+    const { replies, resume } = await relayStep(run)
+    const next = resume("abandoned")
+    await replies[0]
+    const stop = run.bridge.handleInterrupt(run.sessionID)
+    const replacement = { ...run.turn, finished: false }
+    run.session.activeTurn = replacement
+    run.prompt.resolve({ stopReason: "cancelled" })
+    await stop
+    await expect(next).rejects.toMatchObject({ name: "AbortError" })
+    expect(run.proc.cancelCalls).toHaveLength(1)
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.session.activeTurn).toBe(replacement)
+  } finally { await run.cleanup() }
+})
+
+test.each(["stop", "replacement"])("%s after relay cancellation prevents dispatching the queued steer on settlement", async reason => {
+  const run = await startTurn()
+  try {
+    const { resume } = await relayStep(run)
+    const next = resume("abandoned")
+    await run.cancelEntered.promise
+    await new Promise<void>(resolve => setImmediate(resolve))
+    if (reason === "stop") await run.bridge.handleInterrupt(run.sessionID)
+    else run.session.acpSessionId = "different-owner"
+    run.prompt.resolve({ stopReason: "cancelled" })
+    await expect(next).rejects.toMatchObject({ name: "AbortError" })
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.proc.cancelCalls).toEqual([run.turn.acpSessionId])
+  } finally { await run.cleanup() }
+})
+
+test("a withdrawn steer cannot be rearmed by a delayed context lookup", async () => {
+  const run = await startTurn()
+  try {
+    const context = deferred<never[]>()
+    run.ctx.session.context = () => Effect.promise(() => context.promise)
+    const steer = run.bridge.handleSteer(run.sessionID, "withdrawn")
+    run.bridge.clearStartupSteer(run.sessionID, "withdrawn")
+    context.resolve([])
+    await steer
+    expect(run.proc.cancelCalls).toEqual([])
+  } finally { await run.cleanup() }
+})
+
+test("reload drains the active relay but rejects an unrelated prompt on the old instance", async () => {
+  const run = await startTurn()
+  try {
+    const { replies, resume } = await relayStep(run)
+    const reload = run.bridge.disposeForReload(500)
+    const refused = await run.model.doStream({ headers: run.headers, prompt: [run.user] })
+    expect((await readParts(refused.stream)).at(-1)).toMatchObject({ finishReason: { raw: "plugin_disposed" } })
+    const next = await resume()
+    expect(await replies[0]).toEqual({ content: [{ type: "text", text: "final text" }], isError: false })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    expect((await readParts(next.stream)).at(-1)).toMatchObject({ finishReason: { raw: "end_turn" } })
+    await reload
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.proc.cancelCalls).toEqual([])
+  } finally { await run.cleanup() }
+})
+
+test("reload hands a mixed step's tool result back and reports that new input needs resending", async () => {
+  const run = await startTurn()
+  try {
+    const { replies, resume } = await relayStep(run)
+    const reload = run.bridge.disposeForReload(500)
+    const next = await resume("still needed")
+    expect(await replies[0]).toMatchObject({ isError: false })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    const parts = await readParts(next.stream)
+    expect(parts.at(-1)).toMatchObject({ finishReason: { raw: "plugin_unloaded" } })
+    expect(parts.some(p => p.type === "text-delta" && p.delta.includes("resend"))).toBe(true)
+    await reload
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.proc.cancelCalls).toEqual([])
+  } finally { await run.cleanup() }
+})
+
+test.each(["withdraw", "repeat"])("a deferred steer respects inbox identity on %s", async action => {
+  const run = await startTurn()
+  try {
+    run.emit({ sessionUpdate: "tool_call", toolCallId: "native", name: "read", status: "in_progress" })
+    await run.bridge.handleSteer(run.sessionID, "correction")
+    if (action === "repeat") await run.bridge.handleSteer(run.sessionID, "correction")
+    run.bridge.clearStartupSteer(run.sessionID, "correction")
+    run.emit({ sessionUpdate: "tool_call_update", toolCallId: "native", status: "completed" })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    const parts = await readParts(run.stream)
+    expect(run.proc.cancelCalls).toEqual([])
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "end_turn" } })
+  } finally { await run.cleanup() }
+})
+
 test("trailing steer returns the matched tool result before draining queued calls", async () => {
   const run = await startTurn()
   try {
     run.emit({ sessionUpdate: "tool_call", toolCallId: "acp-relay", name: "mcp_oc_execute", status: "in_progress" })
-    const matched = run.relay()
-    run.bridge["tryFlushToolCalls"](run.session, run.turn)
-    const call = (await readParts(run.stream)).find((part) => part.type === "tool-call")
-    if (!call) throw new Error("OpenCode relay call was not emitted")
-
+    const { replies, resume } = await relayStep(run)
     const queued = run.relay()
-    const followup = run.model.doStream({
-      headers: run.headers,
-      prompt: [run.user, {
-        role: "tool", content: [{
-          type: "tool-result", toolCallId: call.toolCallId, toolName: "execute",
-          output: { type: "text", value: "original result" },
-        }],
-      }, { role: "user", content: [{ type: "text", text: "Change direction" }] }],
-    })
-    expect(await matched).toEqual({ content: [{ type: "text", text: "original result" }], isError: false })
+    const followup = resume("Change direction")
+    expect(await replies[0]).toEqual({ content: [{ type: "text", text: "final text" }], isError: false })
     expect(run.turn.handingOffSteer).toBe(true)
-    expect(run.turn.steered).toBeUndefined()
+    expect(run.proc.cancelCalls).toHaveLength(0)
     expect(run.turn.pendingMcpCalls.size).toBe(1)
     expect(await run.relay()).toMatchObject({ isError: true })
 
     run.emit({ sessionUpdate: "tool_call_update", toolCallId: "acp-relay", status: "completed" })
     await run.cancelEntered.promise
-    expect(run.turn.steered).toBe(true)
+    expect(run.proc.cancelCalls).toEqual([run.turn.acpSessionId])
     expect(run.turn.pendingMcpCalls.size).toBe(0)
     expect(await queued).toEqual({ content: [{ type: "text", text: "Turn steered by user." }], isError: true })
     run.prompt.resolve({ stopReason: "end_turn" })
@@ -355,7 +734,7 @@ test.each(["deny", "dismiss", "interrupt", "steer", "dispose", "late create"] as
       if (stop === "dispose") await run.bridge.disposeAll()
       if (stop === "steer") {
         await run.bridge.handleSteer(run.sessionID)
-        expect(run.turn.pendingSteerCancel).toBe(true)
+        expect(run.proc.cancelCalls).toEqual([])
         await run.bridge.handleSteer(run.sessionID)
       }
       expect(await response).toEqual({ action: "cancel" })
@@ -431,6 +810,36 @@ test("generic prompt rejection cancels the ACP approval and interrupts the host 
     await run.cleanup()
   }
 })
+
+test.each(["same owner", "stored owner", "live owner", "generation", "session"])(
+  "cold handoff cleanup rechecks the %s after pending writes", async change => {
+    const { ctx, storage } = createMockCtx()
+    const bridge = new SessionBridgeManager(ctx, process.cwd())
+    const s = bridge["getOrCreateSession"]("cold")
+    const key = "antigravity-acp:session:cold"
+    const preamble = "antigravity-acp:preamble:cold"
+    const write = deferred()
+    try {
+      storage.set(key, "original")
+      storage.set(preamble, "original")
+      s.promptStorageWrite = write.promise
+      s.lostStorageCleanup = bridge["compactionHost"].runStorageRemove(s.sessionID, "original")
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(storage.get(key)).toBe("original")
+      if (change === "stored owner") storage.set(key, "replacement")
+      if (change === "live owner") s.acpSessionId = "replacement"
+      if (change === "generation") s.startGeneration++
+      if (change === "session") bridge["sessions"].set(s.sessionID, { ...s })
+      write.resolve()
+      await s.lostStorageCleanup
+      expect(storage.get(key)).toBe(change === "same owner" ? undefined : change === "stored owner" ? "replacement" : "original")
+      expect(storage.has(preamble)).toBe(change !== "same owner")
+    } finally {
+      write.resolve()
+      await bridge.disposeAll()
+    }
+  },
+)
 
 test("a late global error cannot remove the replacement proc's stored session or preamble", async () => {
   const run = await startTurn()

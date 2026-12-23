@@ -7,7 +7,7 @@
 
 [English](./README.md) | **简体中文**
 
-通过 Google 官方本地 `agy acp` stdio 协议，在 **OpenCode v2**（Desktop、TUI 与 OpenChamber）中使用你的 **Antigravity 订阅模型**——遵守服务条款、零 OAuth 抓取、支持无缝跨模型切换、MCP 去重、回合中段 `steer` 与实时额度展示。
+通过 Google 官方本地 `agy acp` stdio 协议，在 **OpenCode v2**（Desktop、TUI 与 OpenChamber）中使用你的 **Antigravity 订阅模型**——遵守服务条款、零 OAuth 抓取、支持跨模型切换、MCP 去重、回合中段 `steer` 与实时额度展示。
 
 ![Antigravity ACP 在 OpenCode Desktop 中运行 Gemini 4 Hydrogen](./assets/screenshot.jpg)
 
@@ -34,7 +34,8 @@ opencode service restart
 本插件**仅**驱动 Google 官方本地 `agy acp --stdio --disable-telemetry` 服务（`agy >= 1.5.26` 默认单进程支持 HTTP MCP，旧版 `agy < 1.5.26` 自动回退 `--process-per-session`；与 Zed ACP、T3 Code 采用相同的官方 harness 架构）：
 
 - **零凭据抓取或伪造：** 从不读取 OAuth 存储、不篡改 `agy` 请求头、不重放私有 HTTP 接口。
-- **轻量化 ACP 提示词隔离：** 清空 `input.system = []`，避免把外层 agent 提示词、`AGENTS.md`、skills 或工具 schema 注入 `agy`。在 **+ Code Mode** 下，仅通过 `agy acp` 官方的 `_meta.antigravity.systemPrompt.append` 通道传递去重后的 OpenCode 动态 `core/codemode` 工具目录与客户端附加的 `api/*` 会话指令（如 OpenChamber Lead 模式、brief、UI guidance、checkout、memory），并在会话中途增量同步变更（在 **Pure ACP** 或不支持 `systemPrompt.append` 的旧版 `agy` 中保持严格零注入）。跨模型或模式切换时会开启新的 ACP 会话，并以纯文本方式衔接历史（`[Historical user]` / `[Historical assistant]`，上限 16k 字符——绝不重放工具调用或思考过程）。
+- **轻量化 ACP 提示词隔离：** 清空 OpenCode 的系统提示词，避免把外层 agent 指令、`AGENTS.md`、技能目录或工具 schema 注入 `agy`。在 **+ Code Mode** 下，仅通过 `agy acp` 官方的 `_meta.antigravity.systemPrompt.append` 通道传递去重后的 OpenCode 动态 `core/codemode` 工具目录与客户端附加的 `api/*` 会话指令（如 OpenChamber Lead 模式、brief、UI guidance、checkout、memory），并在会话中途增量同步变更（在 **Pure ACP** 或不支持 `systemPrompt.append` 的旧版 `agy` 中保持严格零注入）。
+- **会话历史：** `agy` 已保留对话历史时，插件只发送新增输入，跳过已识别的 OpenCode 摘要。恢复失败、切换模式或从非 ACP 模型切回时，若需新建 ACP 会话，插件最多带入 16,000 个字符的纯文本历史（含摘要），不重放工具调用和思考过程。新消息和受支持的附件不计入这个上限。
 - **官方 `authenticate()` 流程：** 默认使用 `oauth-personal`（会自动清除子进程环境中的 `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS`）；当显式设置 `GEMINI_API_KEY` 时自动选择 `gemini-api-key`；并支持通过 `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal|oauth-business|gemini-api-key|agent-platform` 强制指定认证方式（`agent-platform` 使用 `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` + ADC）。
 
 > 请求会消耗你真实的 Antigravity 账号与额度。请自行确认遵守 [Antigravity 服务条款](https://antigravity.google/terms)（[FAQ](https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login)、[ACP 认证文档](https://antigravity.google/docs/ide/extensions/acp#authentication)、[社区澄清](https://discuss.ai.google.dev/t/tos-clarification-is-opencode-antigravity-acp-official-agy-acp-in-opencode-permitted-under-the-antigravity-terms-of-service/202970/2)）。
@@ -43,7 +44,7 @@ opencode service restart
 
 ### Pure ACP 与 Code Mode
 
-通过 `/agy-codemode` 或 Desktop 弹窗在 **+ Code Mode** 与 **Pure ACP** 之间切换（切换时自动以纯文本衔接对话，无缝重连）：
+通过 `/agy-codemode` 或 Desktop 弹窗在 **+ Code Mode** 与 **Pure ACP** 之间切换：
 
 - **+ Code Mode *（默认）*：** 挂载单个 `oc` Code Mode MCP 服务（包含 `execute`、`subagent` 等工具，并标记 `antigravity/alwaysLoad: true` 防止被 `agy` 降级为懒加载），同时通过 `_meta.antigravity.systemPrompt.append` 动态传递去重后的 `core/codemode` 目录与客户端 `api/*` 会话指令（支持会话中途增量更新 `api/*` 指令与 Code Mode 工具目录变更而不重建活跃 ACP 会话；在旧版 `agy` 上自动回退为紧凑的单行命名空间摘要）。自动遮蔽重叠的 OpenCode 内置工具（`read`、`write`、`edit`、`multiedit`、`apply_patch`、`bash`、`shell`、`grep`、`glob`、`ls`、`list`、`webfetch`、`websearch`、`todowrite`、`todoread`、`codesearch`、`question`）、已直连的 MCP 服务（`401` 需 OAuth 认证的远程服务除外）以及 `dedup` 去重命中项，避免工具重复暴露。
 - **Pure ACP *（可选关闭）*：** 不桥接任何 Code Mode 或 OpenCode MCP 工具（除非显式开启直连透传，否则 `mcpServers: []`）。由 OpenCode 插件或宿主（如 OpenChamber）注入的非 MCP 自定义工具仍可正常中转（在 Desktop 中显示为 `Pure ACP (+N)`），重叠的 OpenCode 内置工具仍保持遮蔽。
@@ -71,7 +72,9 @@ opencode service restart
 
 默认启用（可通过 `ANTIGRAVITY_ACP_STEER=0` 或 `options.steer: false` 关闭）。如果在 ACP 启动、认证或设置模型时补发 `steer`，插件会等 OpenCode 把原问题和补充说明合在一起再发给模型。启动期间撤回补充或改回排队（`queue`）后，原问题会照常发送。
 
-当 Antigravity 正在执行回合时发送追问（steer），插件会先等待当前在途的原生或中转工具调用完成，再发起 `session/cancel`，随后在同一活跃 `acpSessionId` 上保留已完成工具上下文无缝续跑。连续第二次 steer 会触发立即取消安全阀；Code Mode 或 `ask_question` 边界处的尾部 steer 也会干净送达而不破坏工具输出。
+回合中首次发送 `steer` 时，插件会等前台工具和中转调用完成，先交还 Code Mode 的工具结果或 `ask_question` 的回答，再取消当前请求，尽量在原会话中继续。等待期间可以撤回这条补充消息、改回排队（`queue`），也可以再发一条新的 `steer` 立即取消当前请求。
+
+关闭 `steer` 后，随工具结果一起收到的补充消息会等当前请求正常结束后再发送。若只有 OpenCode 的自动通知，插件识别后也会等到请求正常结束再转发。
 
 ### 额度展示（`/agy-usage`）
 
@@ -95,11 +98,12 @@ opencode service restart
 - **原生工具卡与交互桥接：** 将常见 `agy` 工具（`run_command`、`read_file`、`write_to_file`、`edit_file`、`grep_search`、`find_by_name`、`list_dir`、`read_url_content`、`search_web` 等）映射为 OpenCode 原生工具卡（`bash`、`read`、`write`、`edit`、`grep`、`glob`、`list`、`webfetch`；可设 `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` 关闭），并将 `ask_question` 与审批弹窗桥接到 OpenCode 原生 UI。
 - **多段编辑（`agy` 1.5.22+）：** 单张编辑卡保留 `edit_file` 的全部替换片段与最终 diff；OpenChamber 和 OpenCode Desktop 审批框展示每段拟议改动，沿用现有 `antigravity.edit` 权限规则。注：OpenCode TUI 审批框目前不渲染带命名空间操作的 diff。
 - **子会话委派与原生进度追踪：** 在 `+ Code Mode` 下优先引导通用子任务使用 OpenCode 原生 `subagent`（`mcp_oc_subagent`），以获得宿主完整子会话实时 UI 与取消能力；保留 `agy` 原生 `invoke_subagent` 用于 Antigravity 专属能力（`research`、`image-generator`、`workspace: "branch"`、`send_message`）。调用 `invoke_subagent` 时，工具卡完成后即确认派发，插件会增量监听 `agy` 的 `transcript.jsonl` 日志，将子 Agent 步骤序号、工具名与完成状态流式推送到思考区；日志不可用时仍不影响父会话正常返回结果。
-- **生命周期与用量追踪：** 实时追踪 token / 上下文用量；本地执行自动标题而不消耗 ACP 回合；将压缩委派给 `agy` 内置 `/compact`（`agy >= 1.3.5`，支持中转期延迟压缩阻断循环与旧版 `agy` 干净会话轮换回退）；自动通过 `--add-dir` 挂载 OpenCode worktree；支持 `agy 1.5.23+` 原生 `session/fork` 与 `agy 1.6.1+` 跨目录迁移原生 `session/resume`（均带纯文本衔接回退）；会话删除或重载时自动回收子进程（插件重载时会为在途回合保留有限的自然收尾等待时间）。
+- **生命周期与用量追踪：** 实时追踪 token / 上下文用量；本地执行自动标题而不消耗 ACP 回合；自动通过 `--add-dir` 挂载 OpenCode worktree；支持 `agy 1.5.23+` 原生 `session/fork` 与 `agy 1.6.1+` 跨目录迁移原生 `session/resume`（均带纯文本衔接回退）；会话删除或重载时自动回收子进程（插件重载时会为在途回合保留有限的自然收尾等待时间）。
   注：`agy` 1.5.22 的无头工作流用量统计修复尚未覆盖 ACP，单轮 token 用量仍可能漏报 `run_workflow` 子工作流消耗。
 - **长任务的上下文占用：** 插件只读本地 `agy` 会话库，按调用 ID 将工具关联到模型轮次。能确认归属时，工具的 `native.contextUsage` 记录 `generationIndex` 和 `used`（未缓存输入 + 缓存读取）。并行工具共享一次占用，不能相加；工具返回内容在下一次模型请求中计入。纯 `agy` 内部调用会实时更新 ACP 状态，OpenCode 在工具中转或回合结束时判断压缩。
 - **流式用量回退（`agy 1.5.30+`）：** 本地用量记录不可用时，插件用相邻 `turnUsage` 快照的差值还原最近一次模型输入，累计新增的输出，工具中转和 `steer` 时也能上报。整轮累计消耗不会被当作当前上下文占用。
-- **后台预压缩：** 工具中转期间，插件在每个有新用量的步骤上报最新实测输入，OpenCode 按自己的窗口和 `compaction.buffer` 决定何时准备和采纳摘要。只有采纳后，插件才将本回合剩余步骤的输入报为 0，避免旧窗口重复触发压缩；实时占用、输出和推理量仍正常记录。工具结果按调用 ID 交还，原生压缩等到回合结束再执行。
+- **原生压缩：** `agy` 自行管理上下文。ACP 会话空闲且与 OpenCode 的历史一致时，前台压缩（包括手动压缩）可以使用 `agy` 内置 `/compact`（`agy >= 1.3.5`）生成的摘要。其他插件已提供的摘要会优先保留。若不支持 `/compact`，OpenCode 采纳摘要后，插件可新建会话并用纯文本衔接历史。
+- **后台预压缩与回合中压缩：** OpenCode 根据自己的上下文窗口和 `compaction.buffer` 决定何时准备和采纳摘要。仅在后台准备摘要不会触发 `/compact`。若 OpenCode 在回合中采纳摘要，当前请求会继续执行，工具结果按调用 ID 交还，原生压缩推迟到会话空闲时或下次请求前。为避免旧窗口反复触发压缩，插件会暂时将该窗口的输入量报为 0，实时占用、输出和推理量仍正常记录。
 - **后台命令：** 确认 `run_command` 已转后台后，中转工具可继续执行；`running_in_background` 只表示已转后台，不代表命令执行成功。
 - **按额度池熔断器：** 遇到 `429`/`RESOURCE_EXHAUSTED`/配额耗尽（`Individual` / `Third-party quota reached`、5 小时限额）/`403`/`PERMISSION_DENIED` 时首次即停并抑制 OpenCode 重试循环，按额度池（`claude-gpt`、`gemini`、`other`；`403`/`PERMISSION_DENIED` 为 `global`）触发持久化 60 秒冷却，未受影响的模型池可立即继续使用。
 - **可选前置说明与工具诊断：** 可在 `~/.config/opencode/antigravity-acp-preamble.md` 编写首轮前置说明（支持 `{{SESSION_ID}}` 与 `{{DIRECTORY}}` 占位符，每个会话跨重载仅注入一次；详见 [示例](./examples/antigravity-acp-preamble.example.md)）。设置 `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` 可输出脱敏后的 JSONL 工具结构日志。
@@ -170,6 +174,7 @@ opencode service restart
 - **触发 60 秒冷却：** 额度错误仅冷却对应模型的额度池（`claude-gpt`、`gemini` 或 `other`）——可切换到其他额度池模型立即继续，或等待 60 秒。
 - **MCP 工具重复或缺失：** 建议使用 `/agy-mcp dedup`（尤其是配合 CC Switch 时）自动跳过 `agy` 已启用或已禁用的服务；在 `agy >= 1.5.26` 上直连 MCP 默认走懒加载（如需急切加载特定服务可设置 `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS`）。
 - **模型列表过期或会话卡住：** 运行 `/agy-reload` 刷新模型列表，或运行 `/agy-reset` 重启当前 ACP 会话。
+- **压缩或插件重载后缺少输入：** 消息 ID 或附件数据丢失时，仅凭摘要可能无法还原完整输入。若插件提示重发，请连同附件一起重新发送消息。插件重载或请求提前结束时，工具可能已经执行完毕，但补充消息尚未发出。请先核对工具结果，只补发遗漏的内容。
 
 ## 本地开发
 

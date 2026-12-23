@@ -267,6 +267,39 @@ test.each(["primary", "generate"])("all-zero RPC usage falls back to SQLite for 
   })
 })
 
+test.each(["same", "next"])("RPC fallback after a relay keeps the unreported input of the %s prompt", async (which) => {
+  const db = openUsageDb()
+  db.createTable()
+  const retry = which === "next"
+  const { bridge, sessionID, stream, promptCalls } = createBridge(db, async ({ attempt, relay, emitText }) => {
+    if (attempt === 2) {
+      return { stopReason: "end_turn", usage: { inputTokens: 2_000, cachedReadTokens: 480_000, outputTokens: 60, thoughtTokens: 12 } }
+    }
+    db.insert(0, { inputTokens: 2_000, cachedReadTokens: 471_000, outputTokens: 80, thoughtTokens: 22 })
+    await relay()
+    // The relay row is visible; the remaining usage is only available in the RPC replies.
+    if (retry) emitText(notFound)
+    const usage = retry
+      ? { inputTokens: 2_000, cachedReadTokens: 471_000, outputTokens: 90, thoughtTokens: 25 }
+      : { inputTokens: 4_000, cachedReadTokens: 951_000, outputTokens: 150, thoughtTokens: 37 }
+    return { stopReason: "end_turn", usage }
+  })
+  bridge.updateContextSnapshot(sessionID, {
+    systemText: "", agent: "build", tools: { execute: { description: "Run JS", input: { type: "object" } } },
+  })
+  const first = await Array.fromAsync(await stream())
+  const call = first.find(p => p.type === "tool-call")!
+  expect(first.find(p => p.type === "finish")?.usage.inputTokens.total).toBe(473_000)
+  const last = await Array.fromAsync(await stream([{ role: "tool", content: [{
+    type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: "1" },
+  }] }]))
+  expect(promptCalls).toHaveLength(retry ? 2 : 1)
+  expect(last.find(p => p.type === "finish")?.usage).toEqual({
+    inputTokens: { total: 482_000, noCache: 2_000, cacheRead: 480_000, cacheWrite: 0 },
+    outputTokens: { total: 70, reasoning: 15, text: 55 },
+  })
+})
+
 test("404 after an intermediate relay step bills the SQLite cursor tail exactly once", async () => {
   const db = openUsageDb()
   db.writer.exec("PRAGMA journal_mode=WAL")

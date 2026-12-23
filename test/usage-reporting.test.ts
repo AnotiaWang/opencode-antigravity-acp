@@ -14,8 +14,10 @@ import {
 } from "../src/agy-usage-db.js"
 import {
   buildLocalCompactionSummary,
+  buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
 } from "../src/history-sanitizer.js"
+import { resolvePromptInput } from "../src/prompt-input.js"
 import {
   SessionBridgeManager,
   buildUsage,
@@ -695,7 +697,7 @@ describe("buildLocalCompactionSummary() repeated-compaction preservation", () =>
 })
 
 describe("Live-session <conversation-checkpoint> stripping & incremental relay step usage", () => {
-  test("buildThinAcpPromptBlocks strips <conversation-checkpoint> only when stripCompactionCheckpoint is true", () => {
+  test("a checkpoint stays in bounded history while explicit synthetic and image follow-ups stay active", async () => {
     const checkpointWithSynthetic = [
       "<conversation-checkpoint>",
       "The following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.",
@@ -719,19 +721,16 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       { role: "user" as const, content: [{ type: "text" as const, text: checkpointWithSynthetic }] },
     ]
 
-    // Default (fresh ACP session): keeps full checkpoint for handoff
-    const freshBlocks = buildThinAcpPromptBlocks(promptSynthetic)
+    const input = await resolvePromptInput({ prompt: promptSynthetic }, "ses", async () => undefined)
+    const freshBlocks = buildTextOnlyHandoffPromptBlocks(input.prompt, input)
     expect(freshBlocks).toHaveLength(1)
     expect((freshBlocks[0] as any).text).toContain("OLD_SUMMARY_STUFF")
 
-    // Live ACP session: strips summary and kept assistant turn, forwards only new synthetic event
-    const liveBlocks = buildThinAcpPromptBlocks(promptSynthetic, { stripCompactionCheckpoint: true })
-    expect(liveBlocks).toEqual([
-      {
-        type: "text",
-        text: '<openchamber-session sessionID="ses_child" state="completed">Child finished commit 01926d9</openchamber-session>',
-      },
-    ])
+    // Only the independent synthetic message is active. A tool can also print its serialized label.
+    expect(input.active).toBeEmpty()
+    const event = { type: "text" as const, text: '<openchamber-session sessionID="ses_child" state="completed">Child finished commit 01926d9</openchamber-session>' }
+    const followup = await resolvePromptInput({ prompt: [...promptSynthetic, { role: "user", content: [event] }] }, "ses", async () => undefined)
+    expect(buildThinAcpPromptBlocks(followup.active)).toEqual([event])
 
     // Live ACP session with trailing user text after </conversation-checkpoint> + image attachment
     const tinyJpegB64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS"
@@ -741,8 +740,7 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       "<recent-context>[Assistant]: Prev reply</recent-context>",
       "</conversation-checkpoint>[Screenshot.jpg]这真的有参考我的指示吗",
     ].join("\n")
-    const liveTrailingBlocks = buildThinAcpPromptBlocks(
-      [
+    const liveTrailing = await resolvePromptInput({ prompt: [
         {
           role: "user" as const,
           content: [
@@ -750,10 +748,8 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
             { type: "file" as const, data: tinyJpegB64, mediaType: "image/jpeg", filename: "shot.jpg" },
           ],
         },
-      ],
-      { stripCompactionCheckpoint: true },
-    )
-    expect(liveTrailingBlocks).toEqual([
+      ] }, "ses", async () => undefined)
+    expect(buildThinAcpPromptBlocks(liveTrailing.active)).toEqual([
       { type: "text", text: "[Screenshot.jpg]这真的有参考我的指示吗" },
       { type: "image", data: tinyJpegB64, mimeType: "image/jpeg" },
     ])
@@ -796,7 +792,8 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       await readAllParts(
         (
           await lm.doStream({
-            prompt: [{ role: "user", content: [{ type: "text", text: turn2Checkpoint }] }],
+            prompt: [{ role: "user", content: [{ type: "text", text: turn2Checkpoint }] },
+              { role: "user", content: [{ type: "text", text: "Follow-up instruction" }] }],
             headers: { "x-opencode-session-id": "ses-cp-live" },
           } as any)
         ).stream,

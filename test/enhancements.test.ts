@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { Effect, Scope } from "effect"
 import http from "node:http"
 import path from "node:path"
@@ -1956,49 +1956,104 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
   })
 })
 
-test("compaction hook still runs native compaction side effect when another hook already supplied the summary", async () => {
+test.each(["unchanged", "edited", "removed"])("local handoff delivers only the final promoted draft: %s", async edit => {
+  const { ctx, hooks } = makeMockCtx()
+  const sessionID = "ses-local-handoff"
+  const model = { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" }
+  const user = (id: string, text: string) => ({ role: "user", id, content: [{ type: "text" as const, text }] })
+  const prior = user("previous", "earlier request")
+  const pending = user("pending", "original input")
+  const checkpoint = { type: "compaction", id: "cp", reason: "auto", model }
+  let context: any[] = [
+    { type: "user", id: prior.id, text: prior.content[0].text }, { type: "idle", outcome: "succeeded" },
+    { type: "user", id: pending.id, text: pending.content[0].text },
+  ]
+  ctx.session.context = () => Effect.succeed(context)
+  let bridge!: SessionBridgeManager
+  const load = spyOn(SessionBridgeManager.prototype, "loadCachedModels").mockImplementation(async function (this: SessionBridgeManager) {
+    bridge = this
+    return { stale: false, changed: false }
+  })
+  const scope = Effect.runSync(Scope.make())
+  try {
+    await Effect.runPromise(pluginDef.effect(ctx).pipe(Scope.provide(scope)))
+    const proc = makeFakeProc()
+    bridge["createProcFn"] = () => proc
+    await bridge.setCodeMode(sessionID, false)
+    const resolve = () => Effect.runPromise(hooks.get("experimental.model.resolve")![0]({ sessionID, model, kind: "primary" }))
+    await resolve()
+    context.push({ ...checkpoint, status: "running" })
+    const draft: any = { sessionID, model, messages: [prior, pending] }
+    await Effect.runPromise(hooks.get("compaction")![0](draft))
+    if (edit === "edited") draft.messages = [prior, user(pending.id, "edited input")]
+    if (edit === "removed") draft.messages.pop()
+    const summary = draft.result.summary
+    expect(summary).toContain("earlier request")
+    expect(summary).not.toContain("original input")
+    context = [{ ...checkpoint, status: "completed", summary }]
+    await resolve()
+    const wrapper = user(checkpoint.id, `<conversation-checkpoint><summary>${summary}</summary></conversation-checkpoint>`)
+    const input = { sessionID, model, agent: "build", tools: {}, system: [], messages: [wrapper], options: {} }
+    await Effect.runPromise(hooks.get("context")![0](input))
+    const { stream } = await bridge.createLanguageModel(model.id).doStream({
+      headers: { "x-opencode-session-id": sessionID }, providerOptions: { [ACP_PROVIDER_ID]: input.options },
+      prompt: input.messages.map(({ content }) => ({ role: "user", content })),
+    })
+    await readAllParts(stream)
+    expect(proc.promptCalls).toHaveLength(1)
+    const text = proc.promptCalls[0].blocks.map(b => b.type === "text" ? b.text : "").join("")
+    expect(text).toContain("earlier request")
+    expect(text.split("original input").length - 1).toBe(edit === "unchanged" ? 1 : 0)
+    expect(text.split("edited input").length - 1).toBe(edit === "edited" ? 1 : 0)
+  } finally {
+    load.mockRestore()
+    await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
+  }
+})
+
+test("a populated compaction result reaches the bridge intact and is never replaced", async () => {
   const orig = SessionBridgeManager.prototype.compactSession
-  const calls: string[] = []
+  const calls: any[] = []
   SessionBridgeManager.prototype.compactSession = function (this: any, sessionID: string, opts: any) {
-    calls.push(sessionID)
+    calls.push({ sessionID, ...opts })
     return orig.call(this, sessionID, opts)
   }
   const mock = makeMockCtx()
   const scope = Effect.runSync(Scope.make())
   try {
     await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Scope.provide(scope)))
-    const compactionInput: any = {
-      sessionID: "ses-external-summary",
-      model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
-      messages: [{ role: "user", content: [{ type: "text", text: "latest user turn" }] }],
-      result: { summary: "sleep summary from OpenChamber" },
+    for (const result of [{ summary: "external", metadata: { key: "keep" } }, { summary: "", native: { messages: [] } }]) {
+      const input = {
+        sessionID: "ses-external-summary",
+        model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+        messages: [{ role: "user", content: [{ type: "text", text: "latest user turn" }] }], result,
+      }
+      for (const cb of mock.hooks.get("compaction") ?? []) await Effect.runPromise(cb(input))
+      expect(calls.at(-1)).toMatchObject({ sessionID: input.sessionID, adoptedSummary: result.summary, hasExistingResult: true })
+      expect(input.result).toBe(result)
     }
-    for (const cb of mock.hooks.get("compaction") ?? []) {
-      await Effect.runPromise(cb(compactionInput))
-    }
-    expect(calls).toContain("ses-external-summary")
-    expect(compactionInput.result).toEqual({ summary: "sleep summary from OpenChamber" })
   } finally {
     SessionBridgeManager.prototype.compactSession = orig
     await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
   }
 })
 
-test("compaction hook exits via Effect.interrupt (Cause.hasInterruptsOnly) without setting input.result when background precompute aborts", async () => {
+test("only proven precompute without an external result interrupts the summary fiber", async () => {
   const { Cause, Exit } = await import("effect")
-  const orig = SessionBridgeManager.prototype.compactSession
-  let receivedInputMessages: readonly unknown[] | undefined
-  SessionBridgeManager.prototype.compactSession = async function (_sessionID: string, opts: any) {
-    receivedInputMessages = opts.inputMessages
-    return { summary: "", compactedNative: false, abortedBackground: true }
-  }
   const mock = makeMockCtx()
+  const model = { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" }
+  const history: any[] = [
+    { id: "msg_u1", type: "user", text: "first turn" },
+    { id: "msg_a1", type: "assistant", model, content: [{ type: "reasoning", text: "work" }],
+      tokens: { input: 0, cache: { read: 123, write: 0 } } },
+  ]
+  mock.ctx.session.context = () => Effect.succeed(history)
   const scope = Effect.runSync(Scope.make())
   try {
     await Effect.runPromise(pluginDef.effect(mock.ctx).pipe(Scope.provide(scope)))
     const compactionInput: any = {
       sessionID: "ses-bg-abort",
-      model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" },
+      model,
       messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "first turn" }] }],
     }
     const [cb] = mock.hooks.get("compaction") ?? []
@@ -2009,9 +2064,14 @@ test("compaction hook exits via Effect.interrupt (Cause.hasInterruptsOnly) witho
       expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
     }
     expect(compactionInput.result).toBeUndefined()
-    expect(receivedInputMessages).toEqual(compactionInput.messages)
+    const result = { summary: "from another hook" }
+    const external = { ...compactionInput, result }
+    await Effect.runPromise(cb!(external))
+    expect(external.result).toBe(result)
+    history.push({ type: "compaction", status: "running", id: "msg_compact", reason: "auto" })
+    await Effect.runPromise(cb!(compactionInput))
+    expect(compactionInput.result.summary).toContain("first turn")
   } finally {
-    SessionBridgeManager.prototype.compactSession = orig
     await Effect.runPromise(Scope.close(scope, { _tag: "Success", value: undefined } as any))
   }
 })

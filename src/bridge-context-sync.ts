@@ -552,6 +552,10 @@ export function syncCheckpointAdvancement(
   if (liveCheckpointIdx === undefined) return false
   if (s.lastCheckpointStepIdx !== undefined && liveCheckpointIdx > s.lastCheckpointStepIdx) {
     revertDeliveredContextToBaseline(s, liveCheckpointIdx)
+    // This also runs on resume, before a parked session would consume its
+    // deferred /compact. A real checkpoint already freed the old window.
+    s.pendingNativeCompact = false
+    if (!s.activeTurn) s.hasPromptSinceLastCompact = false
     return true
   }
   if (s.lastCheckpointStepIdx === undefined) {
