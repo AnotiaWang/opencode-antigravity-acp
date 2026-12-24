@@ -13,14 +13,14 @@
 
 ## 快速开始
 
-**前置条件：** **OpenCode** `>= 2.3.2` 以及已完成登录的 **Antigravity CLI**（`agy --version`）。若 OpenCode Desktop 启动时 `PATH` 中未包含 `~/.local/bin` 或 `/opt/homebrew/bin`，插件会自动探测常见路径（或设置 `AGY_BIN=/path/to/agy`）。
+**前置条件：** **OpenCode** `>= 2.3.2`（ACP 状态胶囊与弹窗需 OpenCode Desktop `>= 2.6`）以及已完成登录的 **Antigravity CLI**（`agy --version`）。若 OpenCode Desktop 启动时 `PATH` 中未包含 `~/.local/bin` 或 `/opt/homebrew/bin`，插件会自动探测常见路径（或设置 `AGY_BIN=/path/to/agy`）。
 
 ```bash
 opencode plugin add opencode-antigravity-plugin
 opencode service restart
 ```
 
-也可以直接从 GitHub 安装（`opencode plugin add github:AnotiaWang/opencode-antigravity-acp`），或克隆到 OpenCode 自动发现的插件目录（已预构建 `dist/gui-experimental.cjs`）：
+也可以直接从 GitHub 安装（`opencode plugin add github:AnotiaWang/opencode-antigravity-acp`），或克隆到 OpenCode 自动发现的插件目录（`gui/plugin.toml` 为 Psychoscript GUI 插件，由 OpenCode Desktop 2.6+ 直接加载）：
 
 ```bash
 git clone https://github.com/AnotiaWang/opencode-antigravity-acp ~/.config/opencode/plugins/opencode-antigravity-plugin
@@ -99,7 +99,7 @@ opencode service restart
 
 ### Desktop GUI、原生工具卡与安全机制
 
-- **`ACP` 状态胶囊与弹窗：** 选中模型时预热 `agy acp`（`Standby` → `Starting...` → `Connected`），通过 OpenCode v2 的 `gui-experimental` API 提供审批模式、ACP/Code Mode、MCP 开关、按需额度条与模型重载，不影响其他 provider。
+- **`ACP` 状态胶囊与弹窗：** 选中模型时预热 `agy acp`（`Standby` → `Starting...` → `Connected`），通过 OpenCode Desktop 的 Psychoscript GUI API（`gui/plugin.toml`，Desktop 2.6+）提供审批模式、ACP/Code Mode、MCP 开关、按需额度条与模型重载，不影响其他 provider。
 - **动态模型、多模态输入与思考档位发现：** 从 `agy acp` 动态拉取可用模型与每模型推理档位（支持 `low`、`medium`、`high`、`xhigh`），缓存 6 小时，可通过 `/agy-reload` 强制刷新。全版本原生透传图片附件，并在 `agy >= 1.5.27` 上支持内联音频（`audio/*`）与嵌入视频（`video/*`）/ PDF（`application/pdf`）多模态输入（旧版 `agy` 自动文本降级，对 `-32602`、`INVALID_ARGUMENT`、空/零时长视频及不支持/超限媒体报错直接阻断无效重试）。
 - **原生工具卡与交互桥接：** 将常见 `agy` 工具（`run_command`、`read_file`、`write_to_file`、`edit_file`、`grep_search`、`find_by_name`、`list_dir`、`read_url_content`、`search_web` 等）映射为 OpenCode 原生工具卡（`bash`、`read`、`write`、`edit`、`grep`、`glob`、`list`、`webfetch`；可设 `ANTIGRAVITY_ACP_NATIVE_TOOLS=off` 关闭），并将 `ask_question` 与审批弹窗桥接到 OpenCode 原生 UI。
 - **多段编辑（`agy` 1.5.22+）：** 单张编辑卡保留 `edit_file` 的全部替换片段与最终 diff；OpenChamber 和 OpenCode Desktop 审批框展示每段拟议改动，沿用现有 `antigravity.edit` 权限规则。注：OpenCode TUI 审批框目前不渲染带命名空间操作的 diff。
@@ -189,8 +189,9 @@ opencode service restart
 bun install
 bun run typecheck
 bun test
-bun run build
 ```
+
+Desktop GUI 部分位于 [`gui/`](./gui)，由 OpenCode Desktop 2.6+ 直接加载，无需构建；修改 `gui/*.js` 后在 OpenCode Desktop 中重载插件即可。
 
 如需将新的 `agy` 工具映射为 OpenCode 原生工具卡，请在 [`src/native-tool-map.ts`](./src/native-tool-map.ts) 的 `toolMappings` 中添加条目，并在 [`test/native-tool-map.test.ts`](./test/native-tool-map.test.ts) 补充对应单元测试。
 
