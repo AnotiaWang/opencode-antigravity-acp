@@ -531,6 +531,18 @@ describe("SessionBridgeManager & index.ts dynamic Code Mode catalog alignment", 
       const delta3 = String(procs[0].promptBlocks[2]?.[0]?.text ?? "")
       expect(delta3).toContain("no longer available")
       expect(delta3).toContain("figma")
+
+      // A rejected address removes the proxy even though the live session
+      // still remembers the name it attached on turn 1.
+      bridge.updateAvailableMcpServers([
+        ["figma", { type: "remote", url: "https://example.test:/mcp" }],
+        ["tapd", { type: "local", command: ["npx", "-y", "tapd-mcp"] }],
+      ])
+      await runTurn("Turn 4 after invalid configuration")
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      const delta4 = String(procs[0].promptBlocks[3]?.[0]?.text ?? "")
+      expect(delta4).toContain("- figma (50 tools, 2 shown)")
+      expect(delta4).not.toContain("- tapd (")
     } finally {
       await bridge.disposeAll()
       await upstream.close()

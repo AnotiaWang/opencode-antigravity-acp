@@ -18,6 +18,40 @@ const makeMockCtx = () => createMockCtx({ directory: "/tmp/acp-sanitizer-test" }
 const makeFakeProc = () => createFakeProc({ sessionIdPrefix: "acp-ses-" })
 
 describe("Gemini JSON Schema sanitizer", () => {
+  test("warns on undeclared required fields without changing tool contracts in relay, JSON and SSE lists", async () => {
+    const warnings: string[] = []
+    const base = { type: "object", required: ["privateField"], properties: {} }
+    const tools = [base, { ...base, properties: { privateField: null } },
+      { ...base, properties: { privateField: { type: "string" } } },
+      { ...base, additionalProperties: true }, { ...base, additionalProperties: { type: "string" } },
+      { ...base, allOf: [{ $ref: "#/$defs/item" }] }, { ...base, $ref: "#/$defs/item" },
+    ].map((inputSchema, i) => ({ name: `tool_${i}`, description: "Example", inputSchema }))
+    const expected = structuredClone(tools)
+    const payload = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools } })
+    const upstream = await startTestServer((req, res) => {
+      const sse = req.url === "/sse"
+      res.writeHead(200, { "content-type": sse ? "text/event-stream" : "application/json" })
+      res.end(sse ? `data: ${payload}\n\n` : payload)
+    })
+    const relay = new McpRelayServer({ getTools: () => tools, callTool: async () => ({ content: [] }), warn: msg => warnings.push(msg) })
+    try {
+      await relay.start()
+      for (const route of ["relay", "json", "sse"]) {
+        const url = route === "relay" ? relay.urlForSession("session") : relay.registerHttpProxy(route, { url: `${upstream.url}/${route}` })
+        const res = await fetch(url, { method: "POST", headers: { Authorization: `Bearer ${relay.token}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) })
+        expect(JSON.parse((await res.text()).replace(/^data: /, "")).result.tools).toEqual(expected)
+        const log = warnings.splice(0).join(" ")
+        expect(log).toContain("tool_0")
+        expect(log).toContain("tool_1")
+        expect(log).not.toMatch(/privateField|tool_[2-6]|127\.0\.0\.1/)
+      }
+    } finally {
+      await relay.stop()
+      await upstream.close()
+    }
+  })
+
   test("sanitizes exact galileo-mcp get_profile_data profile_type enum and default without mutating input", () => {
     const original = {
       type: "object",

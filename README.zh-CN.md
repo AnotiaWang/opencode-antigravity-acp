@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.3-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.4-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -68,13 +68,15 @@ opencode service restart
 
 代理默认透传客户端的 `User-Agent`，服务器配置中的自定义值优先。工作区配置发现以最近的 Git（`.git`）或 Jujutsu（`.jj`）根目录为边界，支持含注释、尾逗号与 UTF-8 BOM 的 JSONC 配置、Agent Plugins 1.0/1.1 的 `mcp.json` 与 `com.google.antigravity/mcp_config.json` overlay，并将工作区 symlink 限制在规范仓库根内（同时保持受信任的全局插件正常工作）。
 
+为兼容 `agy 1.6.4`，请使用 ASCII 主机名的 HTTP(S) 地址，避免在地址中嵌入凭据或留空端口。插件会跳过无效地址，避免直连失败或去重时误隐藏宿主工具。显式禁用的配置仍然生效。工作区和 `plugin_data` 下的插件清单须位于各自的插件目录内。代理会忽略格式错误、过大或由传输层管理的请求头。工具的 `required` 引用未声明的字段时，插件会输出提示，保留原有必填约束交给 `agy` 校验。
+
 > 在 `agy >= 1.5.26` 上，客户端直连 MCP 默认通过 `call_mcp_tool` 懒加载（如需将特定已挂载服务设为急切加载，可配置 `eagerMcpServers` / `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS` 或 `forceAllToolsEager`）。在旧版 `agy < 1.5.26` 上，直连 MCP 共享约 20k token 的急切 schema 预算——建议优先使用 `dedup` 或 `manual` 避免重复或工具被截断。
 
 ### 回合中段 `steer` 支持
 
 默认启用（可通过 `ANTIGRAVITY_ACP_STEER=0` 或 `options.steer: false` 关闭）。如果在 ACP 启动、认证或设置模型时补发 `steer`，插件会等 OpenCode 把原问题和补充说明合在一起再发给模型。启动期间撤回补充或改回排队（`queue`）后，原问题会照常发送。
 
-回合中首次发送 `steer` 时，插件会等前台工具和中转调用完成，先交还 Code Mode 的工具结果或 `ask_question` 的回答。等待期间可以撤回补充消息或改回排队（`queue`）。
+回合中首次发送 `steer` 时，插件会等待审批、提问、前台工具和中转调用完成，先交还 Code Mode 的工具结果或 `ask_question` 的回答。审批先于工具通知到达时，后续提问也会受到保护。等待期间可以撤回补充消息或改回排队（`queue`）。
 
 如果本轮已调用 `invoke_subagent` 或 `send_message`，取消父请求也会停止原生子任务。此时插件通过 `agy 1.5.0+` 的原生 `session/prompt` 在同一回合补发消息，连续补发也会保留子任务。旧版、版本未知或同时切换模型时，补充消息等当前请求结束后再发送。需要终止任务时请使用「停止」。
 

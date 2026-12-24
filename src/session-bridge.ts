@@ -147,6 +147,7 @@ import {
   extractToolContentText,
   hasBlockingNativeTools,
   hasBlockingToolsForSteer,
+  hasPendingInteraction,
   isEffectiveForkMessage,
   isForkNotice,
   isGlobalBreakerError,
@@ -392,6 +393,7 @@ export class SessionBridgeManager {
       this.catalog = sharedCatalog
     }
     this.mcpRelay = new McpRelayServer({
+      warn: this.warnFn,
       getTools: (sessionID) => {
         const s = this.sessions.get(sessionID)
         if (s) ensureFreshDescriptors(this.mcpPassthroughHost, s)
@@ -1972,6 +1974,7 @@ export class SessionBridgeManager {
     }
     this.clearIdleTextFlushTimer(turn)
     this.cancelPendingPermissions(turn)
+    turn.pendingQuestionCalls?.clear()
     turn.pendingSteers?.clear()
     turn.queuedInput = undefined
     turn.resumeRelay = undefined
@@ -3270,6 +3273,14 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
+  private finishInteraction(s: BridgeSession, turn: ActiveTurn, cancel: () => void): void {
+    turn.pendingPermissionCancels.delete(cancel)
+    // Let the permission or elicitation response reach the ACP writer first.
+    if (turn.pendingSteers.size && !hasBlockingToolsForSteer(turn)) {
+      setImmediate(() => this.maybeTriggerDeferredSteer(s, turn))
+    }
+  }
+
   private async handlePermissionRequest(
     s: BridgeSession,
     params: AcpPermissionRequestParams,
@@ -3330,6 +3341,13 @@ export class SessionBridgeManager {
       }
     })
     turn?.pendingPermissionCancels.add(cancelWait)
+    // A PreToolUse approval can precede both tool_call and elicitation/create.
+    // Keep that gap tied to the actual call, including concurrent questions.
+    const questionId = toolName === "ask_question" ? params.toolCall?.toolCallId : undefined
+    if (turn && questionId && !turn.activeNativeTools.has(questionId)) {
+      ;(turn.pendingQuestionCalls ??= new Set()).add(questionId)
+    }
+    let approved = false
 
     try {
       const outcome = await Promise.race([
@@ -3374,6 +3392,7 @@ export class SessionBridgeManager {
         return { outcome: "cancelled" }
       }
       if (outcome === "allowed") {
+        approved = !!allowOpt
         return allowOpt
           ? { outcome: "selected", optionId: allowOpt.optionId }
           : { outcome: "cancelled" }
@@ -3382,7 +3401,10 @@ export class SessionBridgeManager {
         ? { outcome: "selected", optionId: denyOpt.optionId }
         : { outcome: "cancelled" }
     } finally {
-      turn?.pendingPermissionCancels.delete(cancelWait)
+      if (turn) {
+        if (questionId && !approved) turn.pendingQuestionCalls?.delete(questionId)
+        this.finishInteraction(s, turn, cancelWait)
+      }
     }
   }
 
@@ -3397,6 +3419,10 @@ export class SessionBridgeManager {
         return { action: "cancel" }
       }
       s.activeTurn.promptActivity = true
+      if (params.toolCallId && s.activeTurn.pendingQuestionCalls?.delete(params.toolCallId)) {
+        const turn = s.activeTurn
+        setImmediate(() => this.maybeTriggerDeferredSteer(s, turn))
+      }
     }
 
     // 1. Dedicated `ask_question` path (`qN` / `qN_other` schema): supports
@@ -3556,13 +3582,7 @@ export class SessionBridgeManager {
       return await Promise.race([reply, open()])
     } finally {
       pending.delete(formID)
-      turn.pendingPermissionCancels.delete(cancel)
-      if (turn.pendingSteers.size && !hasBlockingNativeTools(turn)) {
-        // Elicitation can precede tool_call. Let the ACP reply go out first.
-        setImmediate(() => {
-          if (s.activeTurn === turn) this.maybeTriggerDeferredSteer(s, turn)
-        })
-      }
+      this.finishInteraction(s, turn, cancel)
     }
   }
 
@@ -4102,6 +4122,13 @@ export class SessionBridgeManager {
       if (!callId) return
 
       const status = String(update.status ?? "")
+      if (kind === "tool_call") {
+        turn.pendingQuestionCalls?.delete(callId)
+      } else if (isTerminalToolStatus(status) && turn.pendingQuestionCalls?.delete(callId)) {
+        // The step ended before a tool card or form was opened.
+        this.maybeTriggerDeferredSteer(s, turn)
+        return
+      }
       if (turn.relayedUpdateIds.has(callId)) {
         if (turn.activeRelayedTools.has(callId) && isTerminalToolStatus(status)) {
           turn.activeRelayedTools.delete(callId)
@@ -4663,8 +4690,9 @@ export class SessionBridgeManager {
             [...batch].some(id => existingTurn.pendingMcpCalls.get(id)?.hostResult)
           if (existingTurn.awaitingSteer || matched.size || unfinished.size || folded || legacyResult) {
             for (const id of batch) bridge.deliverToolResult(existingTurn, id, matched.get(id))
+            const interacting = hasPendingInteraction(existingTurn)
             const steer = input.canSteer && bridge.isSteerEnabled() && !batch.size &&
-              !existingTurn.promptSettled && !bridge.reloadDraining
+              !interacting && !existingTurn.promptSettled && !bridge.reloadDraining
             if (!steer || existingTurn.subagentSteer) {
               const nativeSteer = steer && existingTurn.subagentSteer === "prompt"
               if (nativeSteer && !existingTurn.awaitingSteer) {
@@ -4675,7 +4703,7 @@ export class SessionBridgeManager {
               }
               // Inbox delivery events can lag this SDK request. Only retire
               // the input IDs the host has already promoted in this step.
-              if (existingTurn.subagentSteer) {
+              if (existingTurn.subagentSteer || interacting) {
                 for (const id of input.inputsById.keys()) existingTurn.pendingSteers.delete(id)
               }
               existingTurn.awaitingSteer = false
@@ -5267,6 +5295,7 @@ export class SessionBridgeManager {
                 }
 
                 turn.promptSettled = true
+                turn.pendingQuestionCalls?.clear()
                 if (!turn.sawTrajectoryDesyncError) {
                   s.lastError = null
                 }

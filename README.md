@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.3-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.4-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -68,13 +68,15 @@ Remote HTTP MCP tool schemas (alongside `oc` relay schemas) are automatically sa
 
 The proxy forwards the client's `User-Agent` unless the server config sets one. Workspace discovery stops at the nearest Git (`.git`) or Jujutsu (`.jj`) root, parses JSONC/UTF-8 BOM configs (comments and trailing commas), reads Agent Plugins 1.0/1.1 `mcp.json` manifests with `com.google.antigravity/mcp_config.json` overlays, and confines workspace symlinks inside the canonical repository root while keeping trusted global plugins working.
 
+For compatibility with `agy 1.6.4`, use HTTP(S) URLs with ASCII hostnames, no embedded credentials and no empty port. Invalid endpoints are skipped for direct passthrough and cannot hide host tools as active duplicates. Explicit disables still apply. Workspace and `plugin_data` plugin manifests must stay inside their respective plugin directories. The proxy skips malformed, oversized and transport-managed request headers. If a tool's `required` list references an undeclared property, the plugin warns and leaves the schema intact for `agy` to validate.
+
 > On `agy >= 1.5.26`, client-configured direct MCP servers load lazily through `call_mcp_tool` by default (opt specific mounted servers into eager schema loading via `eagerMcpServers` / `ANTIGRAVITY_ACP_EAGER_MCP_SERVERS`, or all via `forceAllToolsEager`). On older `agy < 1.5.26`, direct MCPs share a ~20k-token eager schema budget — prefer `dedup` or `manual` to avoid duplicates and dropped tools.
 
 ### Mid-Turn `steer` Support
 
 Enabled by default (`ANTIGRAVITY_ACP_STEER=0` or `options.steer: false` to disable). If you steer during ACP startup, authentication, or model selection, the plugin lets OpenCode combine the original request and the follow-up before sending them to the model. If you withdraw the follow-up or switch it back to `queue` during startup, the original request proceeds as usual.
 
-During a turn, the first `steer` waits for foreground tools and relayed calls to finish. The plugin returns Code Mode results and `ask_question` answers first. While waiting, you can withdraw the follow-up or switch it to `queue`.
+During a turn, the first `steer` waits for approvals, questions, foreground tools and relayed calls to finish. This includes an `ask_question` approval that arrives before the tool notification. The plugin returns Code Mode results and question answers first. While waiting, you can withdraw the follow-up or switch it to `queue`.
 
 Once a turn calls `invoke_subagent` or `send_message`, cancelling the parent request would also stop native child tasks. On `agy 1.5.0+`, the plugin sends follow-ups through native `session/prompt` in the same turn, keeping children running even across repeated steers. On older or unidentified versions, or when switching models, follow-ups wait for the current request to finish. Use **Stop** to end the task.
 

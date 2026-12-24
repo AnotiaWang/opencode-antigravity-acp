@@ -303,6 +303,8 @@ export interface ActiveTurn extends StreamBlockState {
   relayDrained?: () => void
   /** Cancel hooks for in-flight permission and form prompts. */
   readonly pendingPermissionCancels: Set<() => void>
+  /** ask_question approvals that arrived before their tool or form notification. */
+  pendingQuestionCalls?: Set<string>
   pendingForms?: Map<string, (answer?: Form.Answer) => void>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   /** IDs handed to this host step, including HTTP callers that disconnected after dispatch. */
@@ -698,10 +700,14 @@ export function hasBlockingNativeTools(turn: ActiveTurn): boolean {
   return false
 }
 
+export function hasPendingInteraction(turn: ActiveTurn): boolean {
+  return !!(turn.pendingPermissionCancels.size || turn.pendingQuestionCalls?.size || turn.pendingForms?.size)
+}
+
 export function hasBlockingToolsForSteer(turn: ActiveTurn): boolean {
   return Boolean(
     turn.subagentSteer === "queue" || hasBlockingNativeTools(turn) ||
-      turn.pendingForms?.size ||
+      hasPendingInteraction(turn) ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0 ||
       turn.pendingMcpCalls.size > 0,

@@ -816,6 +816,119 @@ test("trailing steer returns the matched tool result before draining queued call
   }
 })
 
+test.each(["parent", "native child"])("steer waits through early approval and ask_question (%s)", async scenario => {
+  const child = scenario === "native child"
+  const allow = deferred()
+  const created = deferred<string>()
+  const run = await startTurn({
+    permissionAssert: () => Effect.promise(() => allow.promise),
+    createForm: input => Effect.sync(() => created.resolve(input.id)),
+  })
+  try {
+    if (child) {
+      run.proc.agentVersion = "1.6.4"
+      run.emit({ sessionUpdate: "tool_call", name: "invoke_subagent", toolCallId: "launch", status: "completed" })
+    }
+    const toolCallId = "ask"
+    const approval = run.permission("ask_question", undefined, { toolCall: { toolCallId } })
+    await run.bridge.handleSteer(run.sessionID, "correction")
+    expect(run.proc.cancelCalls).toEqual([])
+    allow.resolve()
+    expect(await approval).toEqual({ outcome: "selected", optionId: "allow" })
+    // The CLI can only deliver the question after receiving the approval over stdio.
+    await new Promise<void>(resolve => setImmediate(resolve))
+    run.emit({ sessionUpdate: "tool_call", toolCallId: "other", name: "read_file", status: "completed" })
+    expect(run.proc.cancelCalls).toEqual([])
+    expect(run.turn.awaitingSteer).toBeFalsy()
+    run.emit({ sessionUpdate: "tool_call", toolCallId, name: "ask_question", status: "in_progress" })
+    const question = run.elicit(toolCallId)
+    run.bridge.handleFormSettled(run.sessionID, await created.promise, { q0: "Blue" })
+    expect(await question).toEqual({ action: "accept", content: { q0: "blue" } })
+    expect(run.proc.cancelCalls).toEqual([])
+    run.emit({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" })
+    expect(run.proc.cancelCalls).toEqual(child ? [] : [run.turn.acpSessionId])
+    expect(!!run.turn.awaitingSteer).toBe(child)
+    expect(run.approvals).toEqual(["ask_question", "question"])
+    expect(run.turn.pendingPermissionCancels.size).toBe(0)
+  } finally {
+    allow.resolve()
+    await run.cleanup()
+  }
+})
+
+test.each(["form only", "failed", "denied"])("early ask_question approval releases steer (%s)", async phase => {
+  const run = await startTurn({
+    permissionAssert: () => phase === "denied" ? Effect.fail("denied") : Effect.void,
+    createForm: input => Effect.sync(() => run.bridge.handleFormSettled(run.sessionID, input.id, { q0: "Blue" })),
+  })
+  try {
+    const toolCallId = "ask"
+    const approval = run.permission("ask_question", undefined, { toolCall: { toolCallId } })
+    await run.bridge.handleSteer(run.sessionID)
+    expect(await approval).toEqual({ outcome: "selected", optionId: phase === "denied" ? "deny" : "allow" })
+    if (phase === "form only") expect(await run.elicit(toolCallId)).toEqual({ action: "accept", content: { q0: "blue" } })
+    if (phase === "failed") run.emit({ sessionUpdate: "tool_call_update", toolCallId, status: "failed" })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(run.proc.cancelCalls).toEqual([run.turn.acpSessionId])
+  } finally { await run.cleanup() }
+})
+
+test("a relay result can return while its trailing input waits for a concurrent approval", async () => {
+  const allow = deferred()
+  const run = await startTurn({ permissionAssert: () => Effect.promise(() => allow.promise) })
+  try {
+    const { replies, resume } = await relayStep(run)
+    const approval = run.permission("run_command")
+    await run.bridge.handleSteer(run.sessionID, notice.id)
+    run.ctx.session.context = () => Effect.succeed([{ id: notice.id, type: "user", text: "new input" }])
+    const next = resume("new input", { hook: [notice] })
+    expect((await replies[0]).content).toEqual([{ type: "text", text: "final text" }])
+    expect(run.turn.handingOffSteer).toBeFalsy()
+    expect(run.proc.cancelCalls).toEqual([])
+    const { stream } = await next
+    expect(run.turn.pendingSteers.size).toBe(0)
+    allow.resolve()
+    expect(await approval).toEqual({ outcome: "selected", optionId: "allow" })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+    expect(run.proc.cancelCalls).toEqual([])
+    expect(run.proc.promptCalls).toHaveLength(2)
+    expect(run.proc.promptCalls[1].blocks).toEqual(notice.content)
+  } finally {
+    allow.resolve()
+    await run.cleanup()
+  }
+})
+
+test.each(["deny", "allow", "withdraw", "stop", "second steer"] as const)(
+  "steer during a standalone approval respects %s", async action => {
+    const reply = deferred()
+    const run = await startTurn({ permissionAssert: () => Effect.promise(() => reply.promise).pipe(
+      Effect.andThen(action === "deny" ? Effect.fail("denied") : Effect.void),
+    ) })
+    try {
+      const approval = run.permission("run_command")
+      await run.bridge.handleSteer(run.sessionID, "first")
+      expect(run.proc.cancelCalls).toEqual([])
+      if (action === "withdraw") run.bridge.clearStartupSteer(run.sessionID, "first")
+      if (action === "stop") await run.bridge.handleInterrupt(run.sessionID)
+      if (action === "second steer") await run.bridge.handleSteer(run.sessionID, "second")
+      reply.resolve()
+      const forced = action === "stop" || action === "second steer"
+      expect(await approval).toEqual(forced ? { outcome: "cancelled" } : {
+        outcome: "selected", optionId: action === "deny" ? "deny" : "allow",
+      })
+      if (!forced) expect(run.proc.cancelCalls).toEqual([])
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(run.proc.cancelCalls).toEqual(action === "withdraw" ? [] : [run.turn.acpSessionId])
+      expect(run.turn.pendingPermissionCancels.size).toBe(0)
+    } finally {
+      reply.resolve()
+      await run.cleanup()
+    }
+  },
+)
+
 test("native form accepts an immediate matching reply once without emitting a second question tool", async () => {
   const run = await startTurn({
     createForm: (input) => Effect.sync(() => {

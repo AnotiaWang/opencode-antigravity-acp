@@ -44,6 +44,26 @@ describe("agy MCP normalization & tiered dedup matcher", () => {
     expect(normalizeMcpUrl("")).toBeUndefined()
   })
 
+  test("dedup ignores rejected HTTP endpoints before name or URL matching, keeping explicit disables", () => {
+    const homeDir = makeTempDir()
+    const cwd = makeTempDir()
+    writeJson(path.join(cwd, ".agents", "mcp_config.json"), { mcpServers: {
+      calendar: { serverUrl: "https://example.test:/mcp" },
+      credentials: { url: "https://user:pass@example.test/mcp" },
+      unicode: { url: "https://例子.test/mcp" },
+      broken: { url: "https:/example.test/mcp" },
+      off: { url: "https://disabled.test:/mcp", disabled: true },
+      socket: { url: "unix:///var/run/example.sock" },
+      valid: { url: "https://[::1]:8443/路径?q=@" },
+    } })
+    const { active, disabled } = discoverAgyMcpServers({ homeDir, cwd })
+    expect(active.map(s => s.name)).toEqual(["socket", "valid"])
+    const remote = { type: "remote", url: "https://example.test/mcp" } as const
+    expect(findDuplicateAgyMcp("calendar", remote, active, disabled)).toBeUndefined()
+    expect(findDuplicateAgyMcp("another", remote, active, disabled)).toBeUndefined()
+    expect(findDuplicateAgyMcp("off", remote, active, disabled)?.disabledInAgy).toBe(true)
+  })
+
   test("normalizeStdioSignature canonicalizes launchers and strips runner-only flags while preserving target args", () => {
     const a = normalizeStdioSignature([
       "/opt/homebrew/bin/npx",
@@ -804,6 +824,30 @@ describe("agy 1.6.2 JSONC/BOM, Agent Plugins mcp.json overlay, and workspace sym
     expect(activeByName.has("future-srv")).toBe(false)
     expect(activeByName.has("ghost-srv")).toBe(false)
     expect(activeByName.has("should-not-fallback")).toBe(false)
+  })
+
+  test("confines plugin metadata to its own plugin directory and notices repaired links", () => {
+    const homeDir = makeTempDir()
+    const cwd = makeTempDir()
+    const plugins = path.join(cwd, ".agents", "plugins")
+    const shared = path.join(cwd, "shared")
+    writeJson(path.join(shared, "plugin.json"), { name: "shared" })
+    for (const [name, target] of [["root", "plugin.json"], ["nested", ".antigravity-plugin"], ["legacy", ".gemini-plugin"]]) {
+      const dir = path.join(plugins, name)
+      writeJson(path.join(dir, "mcp_config.json"), { mcpServers: { [name]: { command: "example" } } })
+      if (target === "plugin.json") fs.symlinkSync(path.join(shared, target), path.join(dir, target))
+      else fs.symlinkSync(shared, path.join(dir, target), "dir")
+    }
+    const dataDir = path.join(homeDir, ".gemini", "config", "plugin_data")
+    writeJson(path.join(homeDir, ".gemini", "config", "plugins.json"), { entries: [{ path: dataDir }] })
+    writeJson(path.join(dataDir, "data", "mcp_config.json"), { mcpServers: { data: { command: "example" } } })
+    fs.symlinkSync(path.join(shared, "plugin.json"), path.join(dataDir, "data", "plugin.json"))
+    expect(discoverAgyMcpServers({ homeDir, cwd }).active).toEqual([])
+    const root = path.join(plugins, "root")
+    fs.unlinkSync(path.join(root, "plugin.json"))
+    writeJson(path.join(root, "manifest.json"), { name: "root" })
+    fs.symlinkSync("manifest.json", path.join(root, "plugin.json"))
+    expect(discoverAgyMcpServers({ homeDir, cwd }).active.map(s => s.name)).toEqual(["root"])
   })
 
   test("confines workspace symlinks when opened through a symlinked repo path while keeping in-workspace and trusted global plugins working", () => {

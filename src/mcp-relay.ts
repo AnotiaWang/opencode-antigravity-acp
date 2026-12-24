@@ -1,5 +1,6 @@
 import http from "node:http"
 import crypto from "node:crypto"
+import { isMcpHttpUrl } from "./config.js"
 import { stripUnsafeInternalLines } from "./history-sanitizer.js"
 import { PLUGIN_VERSION } from "./version.js"
 
@@ -19,6 +20,7 @@ export interface McpCallToolResult {
 }
 
 export interface McpRelayHandlers {
+  readonly warn?: (message: string) => void
   readonly getTools: (sessionID: string) => McpToolDescriptor[]
   readonly callTool: (
     sessionID: string,
@@ -65,7 +67,7 @@ const FORWARDED_PROXY_REQUEST_HEADERS = [
   "mcp-protocol-version",
 ] as const
 
-const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
+const HOP_BY_HOP_HEADERS = [
   "connection",
   "keep-alive",
   "proxy-authenticate",
@@ -74,11 +76,27 @@ const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   "trailer",
   "transfer-encoding",
   "upgrade",
+  "content-length",
+]
+const MANAGED_REQUEST_HEADERS = new Set([...HOP_BY_HOP_HEADERS, "host", "expect", "proxy-connection"])
+const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
+  ...HOP_BY_HOP_HEADERS,
   // fetch transparently decompresses response bodies, so upstream encoding/length
   // headers no longer match the decoded payload we forward.
   "content-encoding",
-  "content-length",
 ])
+
+export function validUpstreamHeader({ name, value }: { name: string; value: string }): boolean {
+  if (MANAGED_REQUEST_HEADERS.has(name.toLowerCase()) ||
+    name.length + Buffer.byteLength(value) > http.maxHeaderSize) return false
+  try {
+    http.validateHeaderName(name)
+    http.validateHeaderValue(name, value)
+    return true
+  } catch {
+    return false
+  }
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value)
@@ -276,7 +294,20 @@ export function sanitizeMcpInputSchema(schema: unknown): Record<string, unknown>
   return sanitizeSchemaNode(schema, new WeakMap(), new WeakMap())
 }
 
-function sanitizeToolsListResponseItem(item: unknown): {
+// agy 1.6.4 can disable this tool at discovery. Preserve required fields
+// and leave composed or explicitly open schemas to the native validator.
+function warnMissingRequired(name: unknown, schema: Record<string, unknown>, warn: McpRelayHandlers["warn"]): void {
+  if (!warn || schema.type !== "object" || !Array.isArray(schema.required) ||
+    (schema.additionalProperties !== undefined && schema.additionalProperties !== false) ||
+    ["$ref", "allOf", "anyOf", "oneOf", "patternProperties", "if"].some(key => key in schema)) return
+  const properties = isPlainRecord(schema.properties) ? schema.properties : {}
+  if (schema.required.some(key => typeof key === "string" && (!Object.hasOwn(properties, key) || properties[key] == null))) {
+    const label = typeof name === "string" && /^[\w.-]{1,128}$/.test(name) ? ` ${name}` : ""
+    warn(`[antigravity-acp] MCP tool${label} may be disabled by agy: define each required field in properties.`)
+  }
+}
+
+function sanitizeToolsListResponseItem(item: unknown, warn?: McpRelayHandlers["warn"]): {
   readonly value: unknown
   readonly changed: boolean
 } {
@@ -291,6 +322,7 @@ function sanitizeToolsListResponseItem(item: unknown): {
     if (!isPlainRecord(tool) || !isPlainRecord(tool.inputSchema)) {
       return tool
     }
+    warnMissingRequired(tool.name, tool.inputSchema, warn)
     return {
       ...tool,
       inputSchema: sanitizeMcpInputSchema(tool.inputSchema),
@@ -312,17 +344,17 @@ function sanitizeToolsListResponseItem(item: unknown): {
  * Sanitizes upstream MCP `tools/list` JSON-RPC responses (both single objects
  * and batch arrays) without mutating the input payload.
  */
-export function sanitizeToolsListPayload(payload: unknown): unknown {
+export function sanitizeToolsListPayload(payload: unknown, warn?: McpRelayHandlers["warn"]): unknown {
   if (Array.isArray(payload)) {
     let anyChanged = false
     const mapped = payload.map((item) => {
-      const res = sanitizeToolsListResponseItem(item)
+      const res = sanitizeToolsListResponseItem(item, warn)
       if (res.changed) anyChanged = true
       return res.value
     })
     return anyChanged ? mapped : payload
   }
-  return sanitizeToolsListResponseItem(payload).value
+  return sanitizeToolsListResponseItem(payload, warn).value
 }
 
 interface RawSseLine {
@@ -341,7 +373,7 @@ function splitLinesPreservingEol(raw: string): RawSseLine[] {
   return lines
 }
 
-function sanitizeSseEvent(eventLines: readonly RawSseLine[]): string {
+function sanitizeSseEvent(eventLines: readonly RawSseLine[], warn?: McpRelayHandlers["warn"]): string {
   const dataParts: string[] = []
   let firstDataIdx = -1
   for (let i = 0; i < eventLines.length; i++) {
@@ -362,7 +394,7 @@ function sanitizeSseEvent(eventLines: readonly RawSseLine[]): string {
   } catch {
     return eventLines.map((l) => l.text + l.eol).join("")
   }
-  const sanitized = sanitizeToolsListPayload(parsed)
+  const sanitized = sanitizeToolsListPayload(parsed, warn)
   if (sanitized === parsed) {
     return eventLines.map((l) => l.text + l.eol).join("")
   }
@@ -385,14 +417,14 @@ function sanitizeSseEvent(eventLines: readonly RawSseLine[]): string {
  * Sanitizes `tools/list` JSON-RPC payloads embedded inside SSE `data:` frames
  * while preserving SSE framing, metadata lines, comments, and line endings.
  */
-export function sanitizeSseToolsListBody(raw: string): string {
+export function sanitizeSseToolsListBody(raw: string, warn?: McpRelayHandlers["warn"]): string {
   const lines = splitLinesPreservingEol(raw)
   let out = ""
   let currentEvent: RawSseLine[] = []
   for (const line of lines) {
     if (line.text === "") {
       if (currentEvent.length > 0) {
-        out += sanitizeSseEvent(currentEvent)
+        out += sanitizeSseEvent(currentEvent, warn)
         currentEvent = []
       }
       out += line.eol
@@ -401,7 +433,7 @@ export function sanitizeSseToolsListBody(raw: string): string {
     }
   }
   if (currentEvent.length > 0) {
-    out += sanitizeSseEvent(currentEvent)
+    out += sanitizeSseEvent(currentEvent, warn)
   }
   return out
 }
@@ -624,18 +656,15 @@ export class McpRelayServer {
     }
     const proxyUrl = `http://127.0.0.1:${this.port}/proxy/${encodeURIComponent(name)}`
     const url = target.url
-    let protocol: string | undefined
-    try {
-      protocol = new URL(url).protocol
-    } catch {}
-    if (protocol !== "http:" && protocol !== "https:") {
+    if (!isMcpHttpUrl(url)) {
       this.unregisterHttpProxy(name)
       return proxyUrl
     }
+    const headers = target.headers?.filter(validUpstreamHeader)
     const nextTarget: McpHttpProxyTarget = {
       url,
-      ...(target.headers && target.headers.length > 0
-        ? { headers: target.headers.map((h) => ({ name: h.name, value: h.value })) }
+      ...(headers?.length
+        ? { headers: headers.map((h) => ({ name: h.name, value: h.value })) }
         : {}),
     }
     const prevTarget = this.proxyTargets.get(name)
@@ -645,6 +674,9 @@ export class McpRelayServer {
       proxyHeadersEqual(prevTarget.headers, nextTarget.headers)
     ) {
       return proxyUrl
+    }
+    if (headers?.length !== target.headers?.length) {
+      this.handlers.warn?.("[antigravity-acp] Ignored invalid, oversized or transport-managed MCP request headers.")
     }
     this.proxyTargets.set(name, nextTarget)
     if (prevTarget) {
@@ -834,14 +866,18 @@ export class McpRelayServer {
             "OpenCode Code Mode & workspace tool relay. Use `execute` to run JavaScript in OpenCode Code Mode (`tools.<namespace>.<tool>(...)` and `search(...)` inside `execute` to discover available Code Mode tools), and `subagent` to launch OpenCode subagents (use only an `agent` listed under `Available subagents:` in the `subagent` tool description; optional `model` as `<provider>/<modelID>`).",
         }
       } else if (method === "tools/list") {
-        const tools = this.handlers.getTools(sessionID).map((t) => ({
-          name: t.name,
-          description: stripUnsafeInternalLines(t.description || "") || `Tool: ${t.name}`,
-          inputSchema: normalizeMcpInputSchema(t.inputSchema),
-          ...(ALWAYS_LOAD_RELAY_TOOLS.has(t.name)
-            ? { _meta: { "antigravity/alwaysLoad": true } }
-            : {}),
-        }))
+        const tools = this.handlers.getTools(sessionID).map((t) => {
+          const inputSchema = normalizeMcpInputSchema(t.inputSchema)
+          warnMissingRequired(t.name, inputSchema, this.handlers.warn)
+          return {
+            name: t.name,
+            description: stripUnsafeInternalLines(t.description || "") || `Tool: ${t.name}`,
+            inputSchema,
+            ...(ALWAYS_LOAD_RELAY_TOOLS.has(t.name)
+              ? { _meta: { "antigravity/alwaysLoad": true } }
+              : {}),
+          }
+        })
         result = { tools }
       } else if (method === "tools/call") {
         result = await this.handlers.callTool(
@@ -985,11 +1021,11 @@ export class McpRelayServer {
         const contentType = (upstreamRes.headers.get("content-type") ?? "").toLowerCase()
         let outText = rawText
         if (contentType.includes("text/event-stream")) {
-          outText = sanitizeSseToolsListBody(rawText)
+          outText = sanitizeSseToolsListBody(rawText, this.handlers.warn)
         } else {
           try {
             const parsed = JSON.parse(rawText)
-            const sanitized = sanitizeToolsListPayload(parsed)
+            const sanitized = sanitizeToolsListPayload(parsed, this.handlers.warn)
             if (sanitized !== parsed) {
               outText = JSON.stringify(sanitized)
             }
@@ -1051,13 +1087,17 @@ export class McpRelayServer {
         return
       }
       if (!res.headersSent) {
+        // Fetch error messages may contain the configured URL or header values.
+        const code = (err as NodeJS.ErrnoException | undefined)?.code ??
+          (err as { cause?: NodeJS.ErrnoException } | undefined)?.cause?.code
+        const detail = typeof code === "string" && /^[A-Z][A-Z0-9_]{1,48}$/.test(code) ? ` (${code})` : ""
         const errBody = Buffer.from(
           JSON.stringify({
             jsonrpc: "2.0",
             id: requestId,
             error: {
               code: -32603,
-              message: `Upstream MCP proxy error: ${err instanceof Error ? err.message : String(err)}`,
+              message: `Upstream MCP proxy error${detail}`,
             },
           }),
           "utf8",

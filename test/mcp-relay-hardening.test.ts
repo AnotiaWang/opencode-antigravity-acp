@@ -4,6 +4,9 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http"
 import net from "node:net"
 import { Readable } from "node:stream"
 import { McpRelayServer } from "../src/mcp-relay.js"
+import { resolvePluginConfig, toAcpMcpServer } from "../src/config.js"
+import { SessionBridgeManager } from "../src/session-bridge.js"
+import { createMockCtx } from "./_helpers/mock-ctx.js"
 
 const BODY_LIMIT = 16 * 1024 * 1024
 const TOOL_CALL = { jsonrpc: "2.0", method: "tools/call", params: { name: "example" } }
@@ -56,6 +59,66 @@ test("skips non-HTTP targets without leaving a stale target or breaking HTTP red
   }
 })
 
+test("unusable direct HTTP configurations keep OpenCode tools available and drop stale proxy targets", async () => {
+  const { ctx } = createMockCtx()
+  const bridge = new SessionBridgeManager(ctx, process.cwd(), undefined, {
+    pluginConfig: resolvePluginConfig({ mcpPassthroughMode: "dedup" }, {}), discoverAgyMcps: () => [],
+  })
+  const relay = bridge.mcpRelay
+  try {
+    await relay.start()
+    const sessionID = "http-config"
+    const valid = "https://example.test:443/工具?email=a@b.test"
+    bridge.updateAvailableMcpServers([["calendar", { type: "remote", url: valid }]])
+    bridge.updateContextSnapshot(sessionID, { agent: "build", systemText: "", tools: {
+      calendar_list: { input: { type: "object" }, description: "List" },
+    } })
+    expect(relay.getHttpProxyTarget("calendar")?.url).toBe(valid)
+    expect(bridge.getState(sessionID).relayedToolCount).toBe(0)
+    for (const url of ["https://example.test:/mcp", "http://user:pass@example.test", "https://例子.test/mcp", "https:///example.test", "file:///config"]) {
+      const config = { type: "remote", url } as const
+      expect(toAcpMcpServer("calendar", config)).toBeUndefined()
+      bridge.updateAvailableMcpServers([["calendar", config]])
+      expect(relay.getHttpProxyTarget("calendar")).toBeUndefined()
+      expect(bridge.getState(sessionID).availableMcpServers[0].enabled).toBe(false)
+      expect(bridge.getState(sessionID).relayedToolCount).toBe(1)
+      relay.registerHttpProxy("calendar", { url })
+      expect(relay.getHttpProxyTarget("calendar")).toBeUndefined()
+    }
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
+test("proxy drops invalid, oversized and framing headers, preserving valid upstream headers", async () => {
+  const warnings: string[] = []
+  const relay = new McpRelayServer({ getTools: () => [], callTool: async () => ({ content: [] }), warn: msg => warnings.push(msg) })
+  const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => Response.json({
+    auth: req.headers.get("authorization"), tenant: req.headers.get("x-tenant"), agent: req.headers.get("user-agent"),
+  }) })
+  try {
+    await relay.start()
+    const valid = [
+      { name: "Authorization", value: "Bearer fixture" }, { name: "X-Tenant", value: "test" },
+      { name: "User-Agent", value: "custom-client" },
+    ]
+    const url = relay.registerHttpProxy("calendar", { url: upstream.url.href, headers: [
+      ...valid, { name: "Host", value: "private.invalid" }, { name: "bad name", value: "private" },
+      { name: "X-Bad", value: "private\nvalue" }, { name: "X-Large", value: "z".repeat(http.maxHeaderSize + 1) },
+      { name: "CoNtent-Length", value: "0" }, { name: "Transfer-Encoding", value: "chunked" },
+      { name: "Connection", value: "close" },
+    ] })
+    expect(relay.getHttpProxyTarget("calendar")?.headers).toEqual(valid)
+    const res = await post(relay, url, JSON.stringify({ ...TOOL_CALL, id: 1 }))
+    expect(await res.json()).toEqual({ auth: "Bearer fixture", tenant: "test", agent: "custom-client" })
+    expect(warnings.join(" ")).toContain("header")
+    expect(warnings.join(" ")).not.toMatch(/private|fixture|127\.0\.0\.1/)
+  } finally {
+    await relay.stop()
+    await upstream.stop(true)
+  }
+})
+
 test("preserves single request IDs in handler and proxy errors", async () => {
   const upstream = http.createServer((req) => req.socket.destroy())
   const relay = new McpRelayServer({
@@ -71,7 +134,7 @@ test("preserves single request IDs in handler and proxy errors", async () => {
     if (!addr || typeof addr === "string") throw new Error("upstream did not bind")
     await relay.start()
     const local = relay.urlForSession("session")
-    const proxy = relay.registerHttpProxy("upstream", { url: `http://127.0.0.1:${addr.port}/mcp` })
+    const proxy = relay.registerHttpProxy("upstream", { url: `http://127.0.0.1:${addr.port}/mcp?tenant=private` })
 
     for (const id of ["tool-1", 0, ""]) {
       const body = JSON.stringify({ ...TOOL_CALL, id })
@@ -84,7 +147,9 @@ test("preserves single request IDs in handler and proxy errors", async () => {
       })
       const proxyError = await post(relay, proxy, body)
       expect(proxyError.status).toBe(502)
-      expect(await proxyError.json()).toMatchObject({ jsonrpc: "2.0", id, error: { code: -32603 } })
+      const failure = await proxyError.json() as any
+      expect(failure).toMatchObject({ jsonrpc: "2.0", id, error: { code: -32603 } })
+      expect(failure.error.message).not.toMatch(/127\.0\.0\.1|private/)
     }
 
     const batchError = await post(relay, proxy, JSON.stringify([

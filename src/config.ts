@@ -505,6 +505,14 @@ export function normalizeExtraDirs(dirs: readonly string[], cwd?: string): strin
   return out
 }
 
+/** Check the original authority before URL silently drops an empty port,
+ * encodes a Unicode host, or repairs missing slashes. Paths may be Unicode. */
+export function isMcpHttpUrl(url: string): boolean {
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(url)?.[1]
+  if (!authority || /[^\x21-\x7e]|[@%]|:$/.test(authority) || /[\\\x00-\x1f\x7f]/.test(url)) return false
+  return URL.canParse(url)
+}
+
 /**
  * Converts an OpenCode `Mcp.ServerConfig` into an ACP `session/new` `mcpServers`
  * entry. Disabled or incomplete configs return `undefined`.
@@ -517,7 +525,7 @@ export function toAcpMcpServer(
 
   if (config.type === "remote") {
     const url = config.url?.trim()
-    if (!url) return undefined
+    if (!url || !isMcpHttpUrl(url)) return undefined
     const headers = config.headers
       ? Object.entries(config.headers).map(([k, v]) => ({ name: k, value: String(v) }))
       : undefined

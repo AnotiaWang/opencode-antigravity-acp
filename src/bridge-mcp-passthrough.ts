@@ -26,7 +26,7 @@ import {
 } from "./config.js"
 import { ACP_PROVIDER_ID } from "./history-sanitizer.js"
 import { apiInstructionsSignature } from "./host-instructions.js"
-import type { McpRelayServer, McpToolDescriptor } from "./mcp-relay.js"
+import { validUpstreamHeader, type McpRelayServer, type McpToolDescriptor } from "./mcp-relay.js"
 import type { AcpMcpPassthroughMode } from "./rpc.js"
 
 export interface ResolvedPassthroughMcpEntry {
@@ -319,7 +319,7 @@ export function resolveEffectivePassthroughMcps(
     }
     const manualSelected = passthroughMcpNames.has(name)
     const skippedByDedup = !disabled && mode === "dedup" && duplicateOf !== undefined
-    const effectiveEnabled =
+    const selected =
       !disabled &&
       (mode === "all"
         ? true
@@ -328,7 +328,7 @@ export function resolveEffectivePassthroughMcps(
           : mode === "manual"
             ? manualSelected
             : false)
-    const acpServer = effectiveEnabled ? toAcpMcpServer(name, config) : undefined
+    const acpServer = selected ? toAcpMcpServer(name, config) : undefined
     if (acpServer) {
       activeAcpServers.push(acpServer)
       effectiveNames.push(name)
@@ -339,7 +339,7 @@ export function resolveEffectivePassthroughMcps(
       disabled,
       ...(duplicateOf ? { duplicateOf } : {}),
       skippedByDedup,
-      effectiveEnabled,
+      effectiveEnabled: !!acpServer,
       manualSelected,
       ...(acpServer ? { acpServer } : {}),
     })
@@ -543,6 +543,9 @@ export function buildMcpServersForSession(
         url: proxyUrl,
         headers: host.mcpRelay.authHeaders(),
       })
+    } else if ("type" in srv && srv.type === "http" && srv.headers) {
+      // A refresh may continue without the proxy if its listener could not start.
+      servers.push({ ...srv, headers: srv.headers.filter(validUpstreamHeader) })
     } else {
       servers.push(srv)
     }
@@ -584,7 +587,11 @@ export function liveCodeModeCatalogForSession(
   if (!raw) return undefined
   const resolved = preResolved ?? resolveEffectivePassthroughMcps(host, s.cwd)
   const excluded = new Set<string>(resolved.duplicateServerNames)
+  const configs = host.getAvailableMcpConfigs()
   for (const name of s.acpAttachedServerNames ?? []) {
+    // A live session remembers its launch names after a config change has
+    // removed an invalid HTTP target. Re-advertise the host namespace.
+    if (configs.get(name)?.type === "remote" && host.mcpRelay.isStarted() && !host.mcpRelay.getHttpProxyTarget(name)) continue
     if (!host.mcpRelay.isHttpProxyAuthRequired(name)) excluded.add(name)
   }
   return computeEffectiveCodeModeCatalog(true, raw, excluded)

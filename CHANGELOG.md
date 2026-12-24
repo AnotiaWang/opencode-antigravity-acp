@@ -5,6 +5,24 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.8.3 - 2026-12-24
+
+### 更新内容
+
+- **适配 `agy 1.6.4` 的 MCP 发现规则**：无效 HTTP 地址和越出插件目录的受限清单不会再导致 `dedup` 误隐藏 OpenCode 工具。显式禁用的服务仍保持禁用。直连地址失效后，活跃会话会在下一轮恢复对应的 Code Mode 工具目录。
+- **改进 MCP 代理与诊断**：过滤无效、过大及由传输层管理的请求头，代理错误不再带出上游地址。中转和 HTTP 工具的 `required` 引用未声明字段时，插件会提示工具名，保留必填约束交给 `agy` 校验。
+- **修复补发消息中断审批和提问的问题**：首次 `steer` 会等待审批结果。`ask_question` 先请求审批时，插件会按调用 ID 等待后续提问。并行中转工具仍可交还结果，撤回、主动停止和原生子任务保护继续生效。
+- **验证**：使用 `agy 1.6.4` 验证同进程预热、重新挂载、HTTP 工具发现和原生命令列表；使用模拟 ACP 验证审批、提问、原生子任务与补发消息的顺序。
+
+### What's Changed
+
+- **Align MCP discovery with `agy 1.6.4`.** Invalid HTTP endpoints and out-of-bounds manifests in confined plugins no longer hide OpenCode tools in `dedup` mode. Explicit disables still apply. When a direct endpoint becomes invalid, the next turn restores its Code Mode namespace in the live session.
+- **Improve MCP proxy handling and diagnostics.** Skip invalid, oversized and transport-managed request headers, and omit upstream URLs from proxy errors. For relayed and HTTP tools, warn when `required` references an undeclared property and preserve the constraints for `agy` to validate.
+- **Keep approvals and questions open during steering.** The first `steer` waits for pending approvals and tracks a subsequent `ask_question` by call ID. Concurrent relay results can still return. Withdrawals, explicit Stop and native child-task protection continue to work.
+- **Verification.** Tested same-process warm-up and remounting, HTTP tool discovery and command lists with `agy 1.6.4`. Used simulated ACP events to check the ordering of approvals, questions, native child tasks and follow-ups.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.8.2...v0.8.3
+
 ## v0.8.2 - 2026-12-24
 
 ### 更新内容

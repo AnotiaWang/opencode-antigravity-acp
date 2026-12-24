@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import type { OpenCodeMcpServerConfig } from "./config.js"
+import { isMcpHttpUrl, type OpenCodeMcpServerConfig } from "./config.js"
 
 export type AgyMcpSource = "global" | "workspace" | "plugin"
 export type AgyMcpMatchBy = "name" | "url" | "command"
@@ -653,12 +653,17 @@ function inspectPluginManifest(
     path.join(pluginDir, "plugin.json"),
     path.join(pluginDir, ".gemini-plugin", "plugin.json"),
   ]
-  for (const candidate of manifestCandidates) {
-    watched.add(candidate)
-  }
-
   let manifest: Record<string, unknown> | undefined
   for (const candidate of manifestCandidates) {
+    // Check the metadata directory itself before following it to plugin.json.
+    const dir = path.dirname(candidate)
+    if (dir !== pluginDir && canonicalAllowedRoot) {
+      watched.add(dir)
+      if (pathExistsOrSymlink(dir) && !isWithinAllowedRoot(dir, canonicalAllowedRoot)) {
+        return { loadable: false, enabled: false }
+      }
+    }
+    watched.add(candidate)
     if (!pathExistsOrSymlink(candidate)) continue
     if (!isWithinAllowedRoot(candidate, canonicalAllowedRoot)) {
       return { loadable: false, enabled: false }
@@ -918,12 +923,17 @@ function scanPluginsDirectory(
     } catch {
       continue
     }
+    // A plugin may itself be a trusted link. Confined metadata belongs to
+    // the resolved plugin, even when its sibling is in the same repository.
+    const confineManifest = canonicalAllowedRoot || [pluginDir, canonicalPluginDir].some(
+      dir => dir.split(path.sep).includes("plugin_data"),
+    )
     const inspected = inspectPluginManifest(
       pluginDir,
       dirName,
       overrides,
       watched,
-      canonicalAllowedRoot,
+      confineManifest ? canonicalPluginDir : undefined,
     )
     if (!inspected.loadable || !inspected.enabled) continue
 
@@ -1094,6 +1104,10 @@ function toDescriptor(entry: MergedEntry): AgyMcpServerDescriptor | undefined {
         : undefined
 
   if (rawUrl) {
+    // agy 1.6.4 rejects invalid HTTP servers. They must not shadow a
+    // working host tool by name either. Keep explicit disable overrides.
+    const url = rawUrl.trim()
+    if (!isDisabled && !/^unix:\/\//i.test(url) && !isMcpHttpUrl(url)) return undefined
     return {
       name: entry.name,
       normalizedName: normalizeMcpServerName(entry.name),
