@@ -310,6 +310,33 @@ describe("host precomputation and checkpoint adoption", () => {
     expect(f.proc.cancelCalls).toEqual([])
   })
 
+  test("a foreground request starting during the precompute read cannot adopt a local prefix", async () => {
+    const f = fixture()
+    await f.send(user("task"))
+    const read = deferred<any[]>()
+    const context = f.ctx.session.context
+    f.ctx.session.context = () => Effect.promise(() => read.promise)
+    const now = Date.now()
+    const clock = spyOn(Date, "now").mockReturnValueOnce(now - 1)
+    const pending = f.compact([transcript[0]], { fallbackSummary: "" })
+    clock.mockRestore()
+    f.ctx.session.context = context
+    // OpenCode publishes Started before joining the outstanding summary fiber.
+    const marker = { ...running(), time: { created: { epochMilliseconds: now } } }
+    f.state.context = [...history, marker]
+    read.resolve(f.state.context)
+    expect(await pending).toEqual({ compactedNative: false, summary: "", abortedBackground: true })
+    expect(f.prompts()).toEqual(["task"])
+    expect(f.session.compaction?.prepared).toBeUndefined()
+    expect((await f.compact([transcript[0]])).abortedBackground).toBeUndefined()
+    const foreground = await f.compact()
+    expect(foreground.summary).toBe("native summary")
+    await f.adopt(completed(foreground.summary))
+    await f.send(checkpoint(foreground.summary), user("next"))
+    expect(f.prompts()).toEqual(["task", "/compact", "next"])
+    expect(f.proc.cancelCalls).toEqual([])
+  })
+
   test("a matching ended text cannot adopt an unreadable, running or failed checkpoint", async () => {
     const f = fixture({ agentVersion: "1.2.0" })
     await f.send(user("task"))

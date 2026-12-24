@@ -1,6 +1,6 @@
 import type { Plugin } from "@opencode/plugin/effect"
 import { Effect } from "effect"
-import type { AcpMcpServer } from "./acp-client.js"
+import type { AcpMcpServer, AcpProcess } from "./acp-client.js"
 import {
   discoverAgyMcpServers,
   findDuplicateAgyMcp,
@@ -179,33 +179,22 @@ export function shouldMountOcRelay(s: BridgeSession): boolean {
   return (s.contextSnapshot?.mcpDescriptors.length ?? 0) > 0
 }
 
-function isOcRelayToolName(s: BridgeSession, toolName: string): boolean {
-  const prefix = "mcp_oc_"
-  return toolName.startsWith(prefix) &&
-    shouldMountOcRelay(s) &&
-    s.contextSnapshot?.mcpSafeToOriginal.has(toolName.slice(prefix.length)) === true
-}
-
 /**
- * Returns true when an ACP tool call targets our loopback `oc` MCP relay —
- * either directly via an eager `mcp_oc_<tool>` declaration or via `agy`'s
- * lazy MCP meta-tool `call_mcp_tool(ServerName: "oc", ToolName: "<tool>")`.
- *
- * Recognizing the lazy `call_mcp_tool` form is essential to avoid a circular
- * deadlock where `acp_call_mcp_tool` sits in `turn.activeNativeTools` while
- * `tryFlushToolCalls` waits for blocking native tools to settle before
- * dispatching the relayed tool call (`openchamber_render`, `openchamber_secret`,
- * `openchamber_workflow`, `skill`, etc.) to OpenCode.
+ * Both eager and lazy calls must match the installed relay and a registered
+ * tool. This also controls permission routing: never guess an agy alias from
+ * its shape. Treating a relay as native makes dispatch wait on itself.
  */
 export function isOcRelayToolCall(
   s: BridgeSession,
   toolName: string,
   rawInput?: unknown,
 ): boolean {
-  if (isOcRelayToolName(s, toolName)) return true
-  if (toolName.trim().toLowerCase() !== "call_mcp_tool" || !shouldMountOcRelay(s)) {
-    return false
-  }
+  const relay = s.acpRelayName
+  const tools = s.contextSnapshot?.mcpSafeToOriginal
+  if (!relay || !tools) return false
+  const prefix = `mcp_${relay}_`
+  if (toolName.startsWith(prefix)) return tools.has(toolName.slice(prefix.length))
+  if (toolName.trim().toLowerCase() !== "call_mcp_tool") return false
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
     return false
   }
@@ -214,9 +203,9 @@ export function isOcRelayToolCall(
   const targetTool = input.ToolName ?? input.toolName ?? input.tool_name
   return (
     typeof serverName === "string" &&
-    serverName.trim() === "oc" &&
+    serverName.trim() === relay &&
     typeof targetTool === "string" &&
-    s.contextSnapshot?.mcpSafeToOriginal.has(targetTool.trim()) === true
+    tools.has(targetTool.trim())
   )
 }
 
@@ -509,29 +498,40 @@ export async function persistPassthroughMcps(host: BridgeMcpPassthroughHost): Pr
   } catch {}
 }
 
+// agy keeps MCP registrations across session/close. A new URL refreshes
+// tools/list, but reusing the name makes agy silently append a hash. Choose
+// both ends of the binding ourselves, including on zero-turn warm refreshes.
+const reservedRelayNames = new WeakMap<AcpProcess, Set<string>>()
+
 export function buildMcpServersForSession(
   host: BridgeMcpPassthroughHost,
   cwd: string,
-  mountOcRelay: boolean,
+  proc: AcpProcess,
   relayUrl: string,
-  preResolved?: ResolvedPassthroughMcps,
-): AcpMcpServer[] {
+  resolved: ResolvedPassthroughMcps,
+): { mcpServers: AcpMcpServer[]; relayName?: string } {
   const servers: AcpMcpServer[] = []
-  const seen = new Set<string>()
-  if (mountOcRelay && relayUrl) {
-    seen.add("oc")
+  const taken = reservedRelayNames.get(proc) ?? new Set<string>()
+  reservedRelayNames.set(proc, taken)
+  for (const server of [...resolved.agyServers, ...resolved.activeAcpServers]) {
+    // Eager names flatten server and tool with an underscore.
+    const prefix = /^(oc\d*)(?:_|$)/i.exec(server.name)?.[1]
+    if (prefix) taken.add(prefix.toLowerCase())
+  }
+  let relayName: string | undefined
+  if (relayUrl) {
+    relayName = "oc"
+    for (let n = 2; taken.has(relayName); n++) relayName = `oc${n}`
+    taken.add(relayName)
     servers.push({
       type: "http",
-      name: "oc",
+      name: relayName,
       url: relayUrl,
       headers: host.mcpRelay.authHeaders(),
     })
   }
-  const resolved = preResolved ?? resolveEffectivePassthroughMcps(host, cwd)
   const relayStarted = host.mcpRelay.isStarted()
   for (const srv of resolved.activeAcpServers) {
-    if (seen.has(srv.name)) continue
-    seen.add(srv.name)
     if ("type" in srv && srv.type === "http" && relayStarted) {
       const proxyUrl = host.mcpRelay.registerHttpProxy(srv.name, {
         url: srv.url,
@@ -548,7 +548,7 @@ export function buildMcpServersForSession(
     }
   }
   syncHttpProxyTargets(host, cwd, resolved)
-  return servers
+  return { mcpServers: servers, relayName }
 }
 
 export function acpToolsSignatureForSession(

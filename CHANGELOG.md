@@ -5,6 +5,22 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.8.2 - 2026-12-24
+
+### 更新内容
+
+- **修复 `0.8.1` 中 `oc` 工具可能卡住三分钟的问题**：同一进程重建会话时，`agy` 会给换了地址的同名 MCP 服务自动加后缀，导致中转调用等待自身结束。插件现在为每次刷新分配未占用的服务名和新地址，按当前挂载名称与工具列表识别直接调用和 `call_mcp_tool`，保留权限检查。`eagerMcpServers` 仍可填写 `oc`。
+- **修复后台摘要与前台压缩重叠时的误判**：如果 OpenCode 在后台读取上下文期间启动前台压缩，插件会根据消息 ID 和开始时间识别较早的后台请求，避免把不完整的本地摘要写入缓存。其他插件提供的摘要仍会保留，后台准备期间不会提前执行 `agy /compact`。
+- **验证**：用 `agy 1.6.2` 复现服务重命名，在 `agy 1.6.3` 上验证了预热后的工具往返，并用 OpenCode `2.6.7` 和模拟 ACP 验证了缓存采纳、前台压缩与增量投递。
+
+### What's Changed
+
+- **Fix a three-minute `oc` tool stall introduced in `0.8.1`.** When a session reused a process and changed the MCP URL, `agy` could rename the relay, causing dispatch to wait on itself. Each refresh now gets an unused server name and a fresh URL. Both eager calls and `call_mcp_tool` match the mounted name and registered tools, preserving permission checks. Existing `eagerMcpServers` entries for `oc` still work.
+- **Fix a race between background and foreground compaction.** When foreground compaction starts during a background context read, the plugin uses message IDs and start times to identify the earlier request and keep a partial local summary out of the cache. Summaries supplied by other plugins are preserved. Background preparation leaves the native `agy` context intact.
+- **Verification.** Reproduced the server rename on `agy 1.6.2`, verified a relay round trip after warm-up on `agy 1.6.3`, and tested cache adoption, foreground compaction and incremental delivery with OpenCode `2.6.7` and a simulated ACP server.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.8.1...v0.8.2
+
 ## v0.8.1 - 2026-12-23
 
 ### 更新内容

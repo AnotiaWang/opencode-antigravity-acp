@@ -744,12 +744,15 @@ export class SessionBridgeManager {
 
   private eagerMcpServersForLaunch(
     mcpServers: readonly AcpMcpServer[],
+    relayName?: string,
   ): readonly string[] | undefined {
     if (this.pluginConfig.eagerMcpServers.length === 0 || mcpServers.length === 0) {
       return undefined
     }
     const mountedNames = new Set(mcpServers.map((srv) => srv.name))
-    const matched = this.pluginConfig.eagerMcpServers.filter((name) => mountedNames.has(name))
+    const matched = this.pluginConfig.eagerMcpServers
+      .map(name => name === "oc" && relayName ? relayName : name)
+      .filter(name => mountedNames.has(name))
     return matched.length > 0 ? matched : undefined
   }
 
@@ -1192,6 +1195,7 @@ export class SessionBridgeManager {
     s.acpToolsSignature = undefined
     s.systemPromptAppendSupported = undefined
     s.acpAttachedServerNames = undefined
+    s.acpRelayName = undefined
     clearContextSyncState(s, { preservePendingLegacy: opts?.preservePendingLegacy })
     s.acpSessionHasDispatchedPrompt = undefined
     s.nativeCompactSupported = undefined
@@ -1825,6 +1829,7 @@ export class SessionBridgeManager {
           s.acpToolsSignature = undefined
           s.systemPromptAppendSupported = undefined
           s.acpAttachedServerNames = undefined
+          s.acpRelayName = undefined
           s.nativeCompactSupported = undefined
           s.nativeUsageSupported = undefined
           s.lastModelId = undefined
@@ -2411,6 +2416,7 @@ export class SessionBridgeManager {
     readonly observedApiVersion: number
     readonly effectiveCodeModeCatalog: string | undefined
     readonly attachedServerNames: readonly string[]
+    readonly relayName?: string
   }> {
     s.systemPromptAppendSupported = procSupportsSystemPromptAppend(proc)
     const resolvedMcps = resolveEffectivePassthroughMcps(this.mcpPassthroughHost, s.cwd)
@@ -2434,14 +2440,14 @@ export class SessionBridgeManager {
         relayUrl = `${this.mcpRelay.urlForSession(s.sessionID)}?launch=${randomUUID()}`
       } catch {}
     }
-    const mcpServers = buildMcpServersForSession(
+    const { mcpServers, relayName } = buildMcpServersForSession(
       this.mcpPassthroughHost,
       s.cwd,
-      mountOc,
+      proc,
       relayUrl,
       resolvedMcps,
     )
-    const eagerMcpServers = this.eagerMcpServersForLaunch(mcpServers)
+    const eagerMcpServers = this.eagerMcpServersForLaunch(mcpServers, relayName)
     const forceAllToolsEager = this.pluginConfig.forceAllToolsEager
     const observedApiVersion = s.apiInstructionsVersion
     const resolvedApi =
@@ -2464,7 +2470,8 @@ export class SessionBridgeManager {
       effectiveCodeModeCatalog: s.codeModeEnabled
         ? s.contextSnapshot?.effectiveCodeModeCatalog
         : undefined,
-      attachedServerNames: mcpServers.map((srv) => srv.name).filter((name) => name !== "oc"),
+      relayName,
+      attachedServerNames: mcpServers.map((srv) => srv.name).filter((name) => name !== relayName),
     }
   }
 
@@ -2658,6 +2665,7 @@ export class SessionBridgeManager {
       s.pendingFreshHandoff = true
       s.acpToolsSignature = launch.appliedSignature
       s.acpAttachedServerNames = [...launch.attachedServerNames]
+      s.acpRelayName = launch.relayName
       installFreshContextBaseline(this.contextSyncHost, s, launch, newId, { freshSession: true })
       s.acpSessionHasDispatchedPrompt = false
       s.lastModelId = undefined
@@ -3114,6 +3122,7 @@ export class SessionBridgeManager {
           freshSession || forked || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         s.acpToolsSignature = appliedSignature
         s.acpAttachedServerNames = [...launch.attachedServerNames]
+        s.acpRelayName = launch.relayName
         // Set dispatch state before restoring context sync so checkpoint
         // advancement on a cold-resumed legacy session properly activates
         // `pendingLegacyContextRebaseline`.

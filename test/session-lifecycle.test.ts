@@ -188,7 +188,7 @@ test("a refreshed session on the same process cannot reuse an empty cached oc to
   const cache = new Map<string, string[]>()
   async function list() {
     await h.ensure()
-    const server = h.procs[0].newSession.mock.calls.at(-1)![0].mcpServers?.find(m => m.name === "oc")
+    const server = h.procs[0].newSession.mock.calls.at(-1)![0].mcpServers?.[0]
     if (!server || !("url" in server)) throw new Error("Expected an oc HTTP relay")
     if (!cache.has(server.url)) {
       const response = await fetch(server.url, {
@@ -207,6 +207,19 @@ test("a refreshed session on the same process cannot reuse an empty cached oc to
   expect(await list()).toEqual(["execute"])
   expect(h.procs).toHaveLength(1)
   expect(h.procs[0].newSession).toHaveBeenCalledTimes(2)
+  expect(h.procs[0].newSession.mock.calls.map(([params]) => params.mcpServers?.[0].name)).toEqual(["oc", "oc2"])
+})
+
+test("a refresh skips names cached for previously attached passthrough servers", async () => {
+  const h = setup()
+  h.bridge.updateAvailableMcpServers([["oc2", { type: "local", command: ["sample"] }]])
+  await h.bridge.setPassthroughMcp(SESSION_ID, "oc2", true)
+  await h.ensure()
+  h.bridge.updateAvailableMcpServers([])
+  h.changeTools()
+  await h.ensure()
+  expect(h.procs[0].newSession.mock.calls.map(([params]) => params.mcpServers?.map(s => s.name)))
+    .toEqual([["oc", "oc2"], ["oc3"]])
 })
 
 test("concurrent ensures join a single in-place refresh", async () => {

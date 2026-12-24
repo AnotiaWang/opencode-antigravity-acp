@@ -275,20 +275,18 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
       })
       const reader = stream.getReader()
       async function nextProgress(): Promise<string> {
-        const deadline = Date.now() + 5_000
-        while (Date.now() < deadline) {
+        for (;;) {
           const { done, value } = await reader.read()
           if (done) throw new Error("parent stream finished before reporting worker progress")
           if (value.type === "reasoning-delta") return value.delta
         }
-        throw new Error("timed out waiting for subagent progress")
       }
 
       const first = await nextProgress()
       expect(first).toContain("Inspect parser: step 3 (read_file)")
       expect(first).not.toContain("Old Worker")
 
-      // Append a new step to child transcript -> fs.watch triggers incremental progress.
+      // A file notification or the watcher's fallback scan picks up each append.
       appendJsonLine(childPath, {
         step_index: 5,
         type: "PLANNER_RESPONSE",
@@ -314,7 +312,7 @@ describe("SessionBridgeManager subagent transcript progress & Code Mode preferen
       else process.env.HOME = prevHome
       await bridge.disposeAll()
     }
-  })
+  }, 12_000) // Allow two 5s fallback scans if the OS coalesces file notifications.
 
   test("Code Mode steers delegation toward OpenCode subagent via systemPromptAppend and tool description, while Pure ACP stays clean", async () => {
     const subagentDesc = enrichMcpToolDescription(

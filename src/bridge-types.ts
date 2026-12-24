@@ -148,7 +148,7 @@ export const CODE_MODE_ONLY_TOOLS = new Set(["execute", "search", "subagent"])
 
 export const CODE_MODE_SUBAGENT_GUIDANCE = [
   "# Subagent Delegation",
-  "When delegating general tasks to a subagent, prefer OpenCode's `mcp_oc_subagent` tool over native `invoke_subagent` so the host UI streams live child-session progress, tool calls, and cancellation. Reserve native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: \"branch\"`, or `send_message` coordination).",
+  "When delegating general tasks to a subagent, prefer OpenCode's `subagent` tool over native `invoke_subagent` so the host UI streams live child-session progress, tool calls, and cancellation. Reserve native `invoke_subagent` for Antigravity-specific capabilities (`research`, `image-generator`, `workspace: \"branch\"`, or `send_message` coordination).",
 ].join("\n")
 
 export const CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE = [
@@ -162,7 +162,7 @@ export const CODE_MODE_NATIVE_BACKGROUND_TASK_GUIDANCE = [
  * or wait window. Within a single OpenCode step they remain in
  * `turn.activeNativeTools` so `finishUnconfirmedNativeTools` still emits a
  * terminal `cancelled` tool-result on steer/turn cancellation, while never
- * blocking steer deferral or relayed `mcp_oc_*` tool call flushing. If a
+ * blocking steer deferral or relayed tool call flushing. If a
  * relayed flush closes the current OpenCode step while they are still open,
  * `settleOpenNativeToolsBeforeStepClose` closes them in that step and ignores
  * their late terminal `tool_call_update` in subsequent steps so OpenCode never
@@ -298,7 +298,7 @@ export interface ActiveTurn extends StreamBlockState {
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
   readonly relayedUpdateIds: Set<string>
-  /** In-flight relayed (`mcp_oc_*` / `ask_question`) ACP tool calls awaiting terminal `tool_call_update`. */
+  /** In-flight relay and `ask_question` calls awaiting terminal `tool_call_update`. */
   readonly activeRelayedTools: Set<string>
   relayDrained?: () => void
   /** Cancel hooks for in-flight permission and form prompts. */
@@ -498,6 +498,8 @@ export interface BridgeSession {
    * excluding servers that are only desired for a future launch.
    */
   acpAttachedServerNames?: string[]
+  /** Exact loopback server registered for this ACP session, if mounted. */
+  acpRelayName?: string
   /** Signature for which the live-session drift diagnostic was already logged. */
   softToolDriftSignature?: string
   /**

@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.2-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.3-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 **English** | [简体中文](./README.zh-CN.md)
@@ -50,6 +50,8 @@ Toggle between **+ Code Mode** and **Pure ACP** via `/agy-codemode` or the Deskt
 - **Pure ACP *(opt-out)*:** Zero bridged Code Mode or OpenCode MCP tools (`mcpServers: []` unless direct passthrough is enabled). Custom non-MCP tools injected by OpenCode plugins or hosts (such as OpenChamber) still relay cleanly (shown as `Pure ACP (+N)` in Desktop) while overlapping OpenCode built-ins remain shadowed.
 - **Approval Modes (`/agy-mode`):** Bidirectionally synced via `current_mode_update` — `Turbo` (`--dangerously-skip-permissions`, bypasses `Auto`'s terminal sandbox), `Auto` *(default)*, `Accept edits`, `Ask`, and `Plan`.
   Starting with `agy 1.5.30`, ACP honors saved `allow`, `deny`, and `ask` rules in `settings.json`. Outside Turbo, explicit `autoReview` escalations go through OpenCode's permission checks even for `oc` relay tools.
+
+  `agy` keeps MCP registrations after a session closes. When refreshing tools in the same process, the plugin gives the relay a fresh URL and an unused name (`oc`, `oc2`, `oc3`, etc.). Keep `oc` in `eagerMcpServers`. The plugin routes a call to OpenCode for approval and execution only when both the mounted relay name and the registered tool match.
 
 ### MCP Passthrough & Deduplication
 
@@ -107,7 +109,8 @@ Inspect live subscription limits at **0 turns and 0 tokens**: on `agy >= 1.5.31`
 - **Long-running context usage:** The plugin reads the local `agy` conversation database in read-only mode to match tool call IDs to model generations. When verified, `native.contextUsage` on the tool records `generationIndex` and `used` (uncached input + cache reads). Parallel tools share a measurement; don't sum them. Tool results count when sent in the next model request. Internal `agy` calls update ACP state live. OpenCode checks compaction at relay and turn boundaries.
 - **Streaming usage fallback (`agy 1.5.30+`):** When local usage rows are unavailable, the bridge differences consecutive `turnUsage` snapshots to recover the latest model input and sum newly generated output, including at relay boundaries and during `steer`. The cumulative token total is not the current context size.
 - **Native compaction:** `agy` manages its own context. When the ACP session is idle and its history matches OpenCode's, foreground compaction (including manual compaction) can use the summary from `agy`'s built-in `/compact` (`agy >= 1.3.5`). A summary already supplied by another plugin takes precedence. If `/compact` is unavailable, the plugin can start a fresh session with a text handoff once OpenCode applies the summary.
-- **Background and mid-turn compaction:** OpenCode uses its own context window and `compaction.buffer` to decide when to prepare and apply a summary. Background preparation alone doesn't trigger `/compact`. If OpenCode applies a summary mid-turn, the plugin keeps the request running, returns tool results by call ID, and defers native compaction until the session is idle or just before the next request. To avoid repeated compaction, it temporarily reports zero input for the old window. Live occupancy, output and reasoning remain available.
+- **Background compaction:** OpenCode can cache a summary and add intervening messages when it applies the checkpoint. `agy /compact` changes the native context immediately. The plugin preserves background summaries supplied by earlier plugins. Otherwise it skips confirmed ACP precomputation and waits for foreground compaction. Messages already in the native session stay there without being replayed.
+- **Mid-turn compaction:** If OpenCode applies a summary mid-turn, the plugin keeps the request running, returns tool results by call ID, and defers native compaction until the session is idle or just before the next request. To avoid repeated compaction, it temporarily reports zero input for the old window. Live occupancy, output and reasoning remain available.
 - **Background commands:** A confirmed background `run_command` lets relays proceed; `running_in_background` acknowledges detachment, not a successful exit.
 - **Per-pool circuit breaker:** Halts on attempt #1 for `429`/`RESOURCE_EXHAUSTED`/quota-exhaustion (`Individual` / `Third-party quota reached`, 5-hour limits)/`403`/`PERMISSION_DENIED`, suppresses OpenCode retry loops, and trips a persisted 60s cooldown per quota pool (`claude-gpt`, `gemini`, `other`) — or `global` on `403`/`PERMISSION_DENIED` — keeping unaffected pools usable immediately.
 - **Optional preamble & tool diagnostics:** Put a first-prompt note in `~/.config/opencode/antigravity-acp-preamble.md` (substitutes `{{SESSION_ID}}` and `{{DIRECTORY}}`, delivered once per session across reloads; see [example](./examples/antigravity-acp-preamble.example.md)). Set `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` for redacted JSONL tool-shape logging.

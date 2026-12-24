@@ -104,14 +104,15 @@ export function latestContextActivity(
 }
 
 /**
- * The V2 hook has no trigger field. Only a positively identified prefix before
- * the measured assistant, with no running request, can be interrupted. A
- * foreground request can be waiting for a precompute fiber. A filtered draft
- * can veto recovery of removed input without authorizing a native command.
+ * V2 publishes Started before invoking a foreground hook, but can also publish
+ * it while awaiting an earlier precompute. A marker created during our read
+ * belongs to that later request. On ties or missing times keep the foreground
+ * guard: a plugin may have filtered its draft down to a prefix.
  */
 function compactionRequest(
   context: readonly SessionMessage.Info[] | undefined,
   messages: readonly unknown[],
+  startedAt: number,
 ): { id: string; canCompact: boolean } | "background" | undefined {
   if (!context?.length) return
   const running = context.findLast((m) => m.type === "compaction")
@@ -135,8 +136,11 @@ function compactionRequest(
       m.model?.providerID === ACP_PROVIDER_ID && m.tokens &&
       (m.tokens.input ?? 0) + (m.tokens.cache?.read ?? 0) + (m.tokens.cache?.write ?? 0) > 0)
     for (let i = 0; i < anchor; i++) ids.delete(context[i].id)
-    // A precompute can finish while the foreground operation is waiting for it.
-    if (!ids.size) return foreground ? undefined : "background"
+    // Interrupt only a measured prefix that cannot be the foreground draft.
+    if (!ids.size) {
+      if (!foreground || foreground.time?.created.epochMilliseconds > startedAt) return "background"
+      return
+    }
   }
   if (foreground) return { id: foreground.id, canCompact: false }
 }
@@ -552,13 +556,14 @@ export async function compactSession(
   const owner = existing?.acpSessionId
   const previousRequest = existing?.compaction?.prepared?.id
   const busy = existing?.activeTurn || existing?.foregroundTurnCount
+  const startedAt = Date.now()
   // Capture the mapping alongside the transcript. A warm resume can install
   // that same owner while session.context is in flight.
   const [context, stored] = await Promise.all([
     host.readSessionContext(sessionID), owner ?? host.runStorageGet(sessionID),
   ])
   // Only an explicit bridge call (no hook transcript) is intrinsically manual.
-  const request = options.inputMessages && compactionRequest(context, options.inputMessages)
+  const request = options.inputMessages && compactionRequest(context, options.inputMessages, startedAt)
   if (request === "background") {
     return options.hasExistingResult || options.adoptedSummary !== undefined
       ? fallbackFor() : { ...skipped, summary: "", abortedBackground: true }

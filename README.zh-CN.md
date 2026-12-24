@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/opencode-antigravity-plugin.svg)](https://www.npmjs.com/package/opencode-antigravity-plugin)
 [![CI](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/AnotiaWang/opencode-antigravity-acp/actions/workflows/ci.yml)
-[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.2-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
+[![agy CLI](https://img.shields.io/badge/agy%20CLI-1.6.3-0ea5e9.svg)](https://antigravity.google/docs/ide/extensions/acp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [English](./README.md) | **简体中文**
@@ -50,6 +50,8 @@ opencode service restart
 - **Pure ACP *（可选关闭）*：** 不桥接任何 Code Mode 或 OpenCode MCP 工具（除非显式开启直连透传，否则 `mcpServers: []`）。由 OpenCode 插件或宿主（如 OpenChamber）注入的非 MCP 自定义工具仍可正常中转（在 Desktop 中显示为 `Pure ACP (+N)`），重叠的 OpenCode 内置工具仍保持遮蔽。
 - **审批模式（`/agy-mode`）：** 通过 `current_mode_update` 与宿主双向同步——支持 `Turbo`（`--dangerously-skip-permissions`，绕过 `Auto` 的终端沙箱）、`Auto` *（默认）*、`Accept edits`、`Ask` 和 `Plan`。
   从 `agy 1.5.30` 起，ACP 会应用 `settings.json` 中保存的 `allow`、`deny` 和 `ask` 规则。非 Turbo 模式下，`autoReview` 明确要求审批的 `oc` 中转调用也会交给 OpenCode 做权限检查。
+
+  `agy` 在同一进程内会保留已关闭会话的 MCP 注册。刷新工具列表时，插件会同时更新中转地址和服务名（`oc`、`oc2`、`oc3` 等），避开已占用的名称。`eagerMcpServers` 仍填 `oc`。插件只将当前挂载名称和已注册工具都匹配的调用交给 OpenCode 审批和执行。
 
 ### MCP 透传与去重
 
@@ -107,7 +109,8 @@ opencode service restart
 - **长任务的上下文占用：** 插件只读本地 `agy` 会话库，按调用 ID 将工具关联到模型轮次。能确认归属时，工具的 `native.contextUsage` 记录 `generationIndex` 和 `used`（未缓存输入 + 缓存读取）。并行工具共享一次占用，不能相加；工具返回内容在下一次模型请求中计入。纯 `agy` 内部调用会实时更新 ACP 状态，OpenCode 在工具中转或回合结束时判断压缩。
 - **流式用量回退（`agy 1.5.30+`）：** 本地用量记录不可用时，插件用相邻 `turnUsage` 快照的差值还原最近一次模型输入，累计新增的输出，工具中转和 `steer` 时也能上报。整轮累计消耗不会被当作当前上下文占用。
 - **原生压缩：** `agy` 自行管理上下文。ACP 会话空闲且与 OpenCode 的历史一致时，前台压缩（包括手动压缩）可以使用 `agy` 内置 `/compact`（`agy >= 1.3.5`）生成的摘要。其他插件已提供的摘要会优先保留。若不支持 `/compact`，OpenCode 采纳摘要后，插件可新建会话并用纯文本衔接历史。
-- **后台预压缩与回合中压缩：** OpenCode 根据自己的上下文窗口和 `compaction.buffer` 决定何时准备和采纳摘要。仅在后台准备摘要不会触发 `/compact`。若 OpenCode 在回合中采纳摘要，当前请求会继续执行，工具结果按调用 ID 交还，原生压缩推迟到会话空闲时或下次请求前。为避免旧窗口反复触发压缩，插件会暂时将该窗口的输入量报为 0，实时占用、输出和推理量仍正常记录。
+- **后台预压缩：** OpenCode 可以提前缓存历史摘要，采纳时再补上这期间的消息。`agy /compact` 会立即替换原生上下文，因此插件保留其他插件已提供的后台摘要；没有现成结果时，跳过已确认的 ACP 后台预计算，等到前台压缩时再生成摘要。原生会话已有的增量不会重复投递。
+- **回合中压缩：** 若 OpenCode 在回合中采纳摘要，当前请求会继续执行，工具结果按调用 ID 交还，原生压缩推迟到会话空闲时或下次请求前。为避免旧窗口反复触发压缩，插件会暂时将该窗口的输入量报为 0，实时占用、输出和推理量仍正常记录。
 - **后台命令：** 确认 `run_command` 已转后台后，中转工具可继续执行；`running_in_background` 只表示已转后台，不代表命令执行成功。
 - **按额度池熔断器：** 遇到 `429`/`RESOURCE_EXHAUSTED`/配额耗尽（`Individual` / `Third-party quota reached`、5 小时限额）/`403`/`PERMISSION_DENIED` 时首次即停并抑制 OpenCode 重试循环，按额度池（`claude-gpt`、`gemini`、`other`；`403`/`PERMISSION_DENIED` 为 `global`）触发持久化 60 秒冷却，未受影响的模型池可立即继续使用。
 - **可选前置说明与工具诊断：** 可在 `~/.config/opencode/antigravity-acp-preamble.md` 编写首轮前置说明（支持 `{{SESSION_ID}}` 与 `{{DIRECTORY}}` 占位符，每个会话跨重载仅注入一次；详见 [示例](./examples/antigravity-acp-preamble.example.md)）。设置 `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` 可输出脱敏后的 JSONL 工具结构日志。

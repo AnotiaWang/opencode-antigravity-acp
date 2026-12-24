@@ -27,6 +27,7 @@ async function startTurn(options: {
   readonly userID?: string
   readonly mode?: "auto" | "turbo"
   readonly pure?: boolean
+  readonly warm?: boolean
   readonly steer?: boolean
   readonly permissionAssert?: () => Effect.Effect<void, unknown>
   readonly nativeForms?: boolean
@@ -64,7 +65,10 @@ async function startTurn(options: {
     },
   })
   const bridge = new SessionBridgeManager(ctx, cwd, undefined, {
-    pluginConfig: resolvePluginConfig({ defaultMode: options.mode ?? "ask", steer: options.steer, nativeForms: options.nativeForms }, {}),
+    pluginConfig: resolvePluginConfig({
+      defaultMode: options.mode ?? "ask", steer: options.steer, nativeForms: options.nativeForms,
+      eagerMcpServers: options.warm ? ["oc"] : [],
+    }, {}),
     createProc: (opts) => {
       callbacks = opts
       return proc
@@ -82,6 +86,7 @@ async function startTurn(options: {
   }
   try {
     if (options.pure) await bridge.setCodeMode(sessionID, false)
+    if (options.warm) await bridge["ensureAcpSession"](bridge["getOrCreateSession"](sessionID))
     bridge.updateContextSnapshot(sessionID, {
       systemText: "",
       agent: "build",
@@ -290,6 +295,38 @@ async function relayStep(run: Awaited<ReturnType<typeof startTurn>>, count = 1) 
   })
   return { ids, replies, resume }
 }
+
+test.each(["eager", "lazy"])("%s relay after warm refresh never waits on its own ACP tool", async kind => {
+  const run = await startTurn({ warm: true, permissionAssert: () => Effect.fail("denied") })
+  try {
+    const [warm, live] = run.proc.newSessionCalls
+    const initial = warm.mcpServers![0].name
+    const requested = live.mcpServers![0].name
+    // agy 1.6.2 disambiguates the same server name on a new URL, even after close.
+    const server = requested === initial ? `${initial}_7bcf1fae` : requested
+    const name = kind === "eager" ? `mcp_${server}_execute` : "call_mcp_tool"
+    const rawInput = kind === "eager" ? {} : { ServerName: server, ToolName: "execute", Arguments: {} }
+    run.emit({ sessionUpdate: "tool_call", toolCallId: "relay", name, rawInput, status: "in_progress" })
+    expect(run.turn.activeNativeTools.size).toBe(0)
+    expect(run.turn.activeRelayedTools.has("relay")).toBe(true)
+    expect(live.eagerMcpServers).toEqual([server])
+    expect(await run.permission(name, undefined, { toolCall: { rawInput } })).toEqual({ outcome: "selected", optionId: "allow" })
+    for (const other of [initial, "oc_deadbeef"]) {
+      const denied = { outcome: "selected", optionId: "deny" }
+      expect(await run.permission(`mcp_${other}_execute`)).toEqual(denied)
+      expect(await run.permission("call_mcp_tool", undefined, { toolCall: {
+        rawInput: { ServerName: other, ToolName: "execute" },
+      } })).toEqual(denied)
+    }
+    const { replies, resume } = await relayStep(run)
+    const { stream } = await resume()
+    expect((await replies[0]).content).toEqual([{ type: "text", text: "final text" }])
+    run.emit({ sessionUpdate: "tool_call_update", toolCallId: "relay", status: "completed" })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    expect((await readParts(stream)).some(p => p.type === "tool-result")).toBe(false)
+    expect(run.proc.cancelCalls).toEqual([])
+  } finally { await run.cleanup() }
+})
 
 test("a missing parallel result settles safely once the native prompt has ended", async () => {
   const run = await startTurn()

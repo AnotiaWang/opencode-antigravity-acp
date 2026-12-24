@@ -533,7 +533,7 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
       // Same live proc reused via softResetForHandoff; new session has oc + context7 + localfs.
       expect(procs).toHaveLength(1)
       const secondMcps = procs[0].newSessionCalls[1].mcpServers
-      expect(secondMcps.map((m: any) => m.name)).toEqual(["oc", "context7", "localfs"])
+      expect(secondMcps.map((m: any) => m.name)).toEqual(["oc2", "context7", "localfs"])
       expect(secondMcps[2]).toEqual({
         name: "localfs",
         command: "mcp-fs",
@@ -1064,7 +1064,7 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
         ).stream,
       )
       expect(procs[0].newSessionCalls[1].mcpServers.map((m: any) => m.name)).toEqual([
-        "oc",
+        "oc2",
         "context7",
         "figma",
         "localfs",
@@ -1081,7 +1081,7 @@ describe("Custom MCP passthrough and lifecycle hooks", () => {
           } as any)
         ).stream,
       )
-      expect(procs[0].newSessionCalls[2].mcpServers.map((m: any) => m.name)).toEqual(["oc"])
+      expect(procs[0].newSessionCalls[2].mcpServers.map((m: any) => m.name)).toEqual(["oc3"])
     } finally {
       await bridge.disposeAll()
     }
