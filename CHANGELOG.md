@@ -5,6 +5,22 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.9.0 - 2026-12-26
+
+### 更新内容
+
+- **中途补充消息时保留正在执行的任务**：在 `agy 1.5.0+` 上，`steer` 默认通过同一会话的原生 `session/prompt` 发送。连续补充消息也不会打断思考、后台命令、`/swarm` 协作或原生子任务。需要中断时，仍可使用「停止」或 Esc。旧版和版本未知的 `agy` 保留兼容行为。
+- **改进补发时机和消息顺序**：插件会等前台工具、审批和提问完成，先交还工具结果。命令转入后台后即可补发。切换模型或思考档位时，插件会等当前请求结束，再按顺序发送保留下来的消息，避免漏发或重发已被过滤的内容。
+- **修复请求交接与用量统计**：补发被拒时，插件会保留原请求的输出并提示重发。停止后，新回合与延迟压缩会等待旧请求收尾。修复了并发请求乱序返回、SQLite 延迟写入和流式通知重叠时的用量漏报与重复上报。
+
+### What's Changed
+
+- **Keep work running during mid-turn follow-ups.** On `agy 1.5.0+`, `steer` now uses native `session/prompt` in the same session by default. Repeated follow-ups preserve ongoing reasoning, background commands, `/swarm` workers and native subagents. Use Stop or Esc to interrupt a turn. Older and unidentified `agy` versions retain their existing fallback behavior.
+- **Improve follow-up timing and ordering.** The plugin waits for foreground tools, approvals and questions, returning tool results first. Follow-ups can proceed as soon as a command moves to the background. When you change models or thinking levels, the plugin waits for the current request to finish and sends the remaining messages in order, respecting host and plugin filters.
+- **Fix request handoff and token reporting.** If a follow-up is rejected, the plugin preserves the original output and asks you to resend it. After Stop, new turns and deferred compaction wait for outstanding requests to settle. Fixed missing and duplicate token counts when replies arrive out of order, SQLite writes lag or streaming usage notifications overlap.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.8.3...v0.9.0
+
 ## v0.8.3 - 2026-12-24
 
 ### 更新内容

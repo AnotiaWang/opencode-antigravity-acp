@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, test } from "bun:test"
 import { unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { createFakeProc } from "./_helpers/fake-proc.js"
+import { waitUntil } from "./_helpers/async.js"
+import { createDeferredProcFactory, createFakeProc } from "./_helpers/fake-proc.js"
 import { createMockCtx } from "./_helpers/mock-ctx.js"
 import { encodeGenMetadataBlob } from "./_helpers/protobuf.js"
 import { readAllParts } from "./_helpers/stream.js"
@@ -1223,5 +1224,179 @@ describe("Live-session <conversation-checkpoint> stripping & incremental relay s
       await bridge.disposeAll()
       db.close()
     }
+  })
+
+})
+
+describe("native steer usage", () => {
+  const usage = (inputTokens: number, outputTokens: number, thoughtTokens: number, cachedReadTokens = 0) =>
+    ({ inputTokens, outputTokens, thoughtTokens, cachedReadTokens, totalTokens: inputTokens + outputTokens + cachedReadTokens })
+  const first = usage(1_000, 50, 10, 10_000)
+  const second = usage(1_500, 70, 20, 12_000)
+  const third = usage(2_000, 40, 15, 15_000)
+
+  async function fixture() {
+    const dir = makeTempDir("agy-native-steer-")
+    const factory = createDeferredProcFactory({ sessionIdPrefix: crypto.randomUUID() })
+    const bridge = new SessionBridgeManager(createFakeCtx(), dir, undefined, {
+      readPreamble: () => undefined,
+      readUsageDbBaseline: sid => readAgyUsageBaselineMaxIdx(sid, { conversationsDir: dir }),
+      readUsageDbDeltaWithCursor: (sid, cursor) => readAgyUsageDeltaWithCursor(sid, cursor, { conversationsDir: dir }),
+      createProc: opts => {
+        const proc = factory.createProc(opts)
+        factory.handles[0].proc.agentVersion = "1.6.4"
+        return proc
+      },
+    })
+    const sid = crypto.randomUUID()
+    const model = bridge.createLanguageModel("gemini-4-neon")
+    bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: {
+      execute: { description: "Run code", input: { type: "object" } },
+    } })
+    const send = (text: string) => model.doStream({ headers: { "x-opencode-session-id": sid },
+      prompt: [{ role: "user", content: [{ type: "text", text }] }],
+    })
+    let step = await send("first")
+    const { promptCalls, emitUpdate } = factory.handles[0]
+    const db = new Database(join(dir, `${promptCalls[0].sid}.db`))
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
+    const finish = async () => (await readAllParts(step.stream)).find(p => p.type === "finish")!.usage
+    return {
+      finish,
+      insert: (idx: number, row: typeof first) => db.run("INSERT INTO gen_metadata VALUES (?, ?)", [idx, encodeGenMetadataBlob(row)]),
+      emit: (turnUsage: typeof first) => emitUpdate({ sessionUpdate: "usage_update", used: turnUsage.totalTokens,
+        size: 1_000_000, _meta: { antigravity: { turnUsage } } }),
+      async relay() {
+        const reply = bridge["handleIncomingMcpCall"](sid, "execute", {}, new AbortController().signal)
+        const parts = await readAllParts(step.stream)
+        const call = parts.find(p => p.type === "tool-call")!
+        step = await model.doStream({ headers: { "x-opencode-session-id": sid }, prompt: [{ role: "tool", content: [{
+          type: "tool-result", toolCallId: call.toolCallId, toolName: "execute", output: { type: "text", value: "ok" },
+        }] }] })
+        await reply
+        return parts.find(p => p.type === "finish")!.usage.outputTokens.total
+      },
+      async steer(text: string) {
+        const count = promptCalls.length
+        await bridge.handleSteer(sid, text)
+        const previous = await finish()
+        step = await send(text)
+        await waitUntil(() => promptCalls.length === count + 1)
+        return previous.outputTokens.total
+      },
+      async settle(index: number, usage?: typeof first) {
+        promptCalls[index].settle.resolve({ stopReason: "end_turn", usage })
+        await new Promise<void>(resolve => setImmediate(resolve))
+      },
+      async cleanup() { await bridge.disposeAll(); db.close() },
+    }
+  }
+
+  test("late older RPC preserves newer occupancy when the final reply has no metrics", async () => {
+    const f = await fixture()
+    try {
+      await f.steer("second")
+      await f.steer("third")
+      await f.settle(1, second)
+      await f.settle(0, first)
+      await f.settle(2)
+      const result = await f.finish()
+      expect(result.inputTokens).toMatchObject({ noCache: 1_500, cacheRead: 12_000 })
+      expect(result.outputTokens).toMatchObject({ total: 120, reasoning: 30 })
+    } finally { await f.cleanup() }
+  })
+
+  test.each([0, 1, 2])("SQLite accounting subtracts %i delayed rows once in either RPC order", async rows => {
+    for (const early of [true, false]) {
+      const f = await fixture()
+      try {
+        expect(await f.steer("second")).toBeUndefined()
+        if (early) await f.settle(0, first)
+        if (rows >= 1) f.insert(0, first)
+        if (rows === 2) f.insert(1, second)
+        const paid = await f.steer("third")
+        expect(paid).toBe([undefined, 50, 120][rows])
+        await f.settle(1, second)
+        if (!early) await f.settle(0, first)
+        await f.settle(2, third)
+        const result = await f.finish()
+        expect(result.inputTokens).toMatchObject({ noCache: 2_000, cacheRead: 15_000 })
+        expect(result.outputTokens.total! + (paid ?? 0)).toBe(160)
+        expect(result.outputTokens.reasoning).toBe([45, 35, 15][rows])
+      } finally { await f.cleanup() }
+    }
+  })
+
+  test.each([true, false])("SQLite already paid the first prompt (first RPC reports usage: %s)", async metrics => {
+    const f = await fixture()
+    try {
+      f.insert(0, first)
+      expect(await f.steer("second")).toBe(50)
+      await f.settle(0, metrics ? first : undefined)
+      await f.settle(1, second)
+      const result = await f.finish()
+      expect(result.inputTokens).toMatchObject({ noCache: 1_500, cacheRead: 12_000 })
+      expect(result.outputTokens).toMatchObject({ total: 70, reasoning: 20 })
+    } finally { await f.cleanup() }
+  })
+
+  test("streamed snapshots only add the unreported tails of both RPCs", async () => {
+    const f = await fixture()
+    try {
+      f.emit(usage(1_000, 50, 10))
+      expect(await f.steer("second")).toBe(50)
+      f.emit(usage(3_000, 70, 20))
+      await f.settle(0, usage(1_000, 65, 15))
+      await f.settle(1, usage(3_000, 90, 25))
+      const result = await f.finish()
+      expect(result.inputTokens.noCache).toBe(3_000)
+      expect(result.outputTokens).toMatchObject({ total: 105, reasoning: 30 })
+    } finally { await f.cleanup() }
+  })
+
+  test.each([1, 2])("a superseded RPC without metrics cannot consume the next RPC's usage (%i late SQLite rows)", async rows => {
+    const f = await fixture()
+    try {
+      await f.steer("second")
+      f.insert(0, first)
+      if (rows === 2) f.insert(1, second)
+      const paid = await f.steer("third")
+      await f.settle(0)
+      await f.settle(1, second)
+      await f.settle(2, third)
+      const result = await f.finish()
+      expect(result.outputTokens.total! + paid!).toBe(160)
+      expect(result.outputTokens.reasoning).toBe(rows === 1 ? 35 : 15)
+      expect(result.inputTokens).toMatchObject({ noCache: 2_000, cacheRead: 15_000 })
+    } finally { await f.cleanup() }
+  })
+
+  test("an unattributed late usage_update during overlapping RPCs cannot be billed twice", async () => {
+    const f = await fixture()
+    try {
+      f.emit(usage(1_000, 50, 10))
+      expect(await f.steer("second")).toBe(50)
+      f.emit(usage(1_000, 65, 15))
+      await f.settle(0, usage(1_000, 65, 15))
+      f.emit(usage(2_000, 20, 5))
+      await f.settle(1, usage(2_000, 20, 5))
+      const result = await f.finish()
+      expect(result.outputTokens).toMatchObject({ total: 35, reasoning: 10 })
+      expect(result.inputTokens.noCache).toBe(2_000)
+    } finally { await f.cleanup() }
+  })
+
+  test.each([first, usage(4_000, 110, 50, 20_000)])("a late row from a missing reply cannot consume the current relay window (%#)", async old => {
+    const f = await fixture()
+    try {
+      await f.steer("second")
+      f.insert(0, old)
+      expect(await f.relay()).toBe(old.outputTokens)
+      await f.settle(0)
+      await f.settle(1, second)
+      const result = await f.finish()
+      expect(result.inputTokens).toMatchObject({ noCache: 1_500, cacheRead: 12_000 })
+      expect(result.outputTokens).toMatchObject({ total: 70, reasoning: 20 })
+    } finally { await f.cleanup() }
   })
 })

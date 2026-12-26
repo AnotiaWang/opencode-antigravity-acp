@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import type { LanguageModelV3CallOptions, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
 import type { SessionMessage } from "@opencode/schema/session-message"
-import { isWaitingForHost, type BridgeSession } from "./bridge-types.js"
+import { isWaitingForHost, type ActiveTurn, type BridgeSession } from "./bridge-types.js"
 import {
   ACP_NOTICE_METADATA_SOURCE,
   ACP_PROVIDER_ID,
@@ -69,7 +69,7 @@ function toUser(message: SessionRequestMessage): User {
 }
 
 /** Request-local JSON only. The AI SDK discards user IDs and moves tool files into a new user message. */
-export function capturePromptOrigins(messages: readonly SessionRequestMessage[], sessionID: string): Origins {
+export function capturePromptOrigins(messages: readonly SessionRequestMessage[], sessionID: string, includeQueuedHistory = true): Origins {
   const users: Origin[] = []
   const media: Origin[] = []
   const toolResultIds = new Set<string>()
@@ -84,18 +84,17 @@ export function capturePromptOrigins(messages: readonly SessionRequestMessage[],
   const tail = messages.findLastIndex(m => m.role === "assistant" || m.role === "tool")
   const lastAssistant = messages.findLastIndex(m => m.role === "assistant")
   // A later hook can remove the entire relay step, exposing its already-sent
-  // user prefix. Keep just that adjacent group's IDs and fingerprints.
+  // user prefix. Queued users can span multiple assistant/tool groups; only
+  // fingerprint older groups while the bridge actually has a queue to match.
   let start = tail + 1
-  while (start && messages[start - 1].role === "tool") start--
-  const assistant = messages[start - 1]
-  if (assistant?.role === "assistant" && assistant.content.some(p => p.type === "tool-call")) start--
+  while (start && (messages[start - 1].role === "tool" || messages[start - 1].role === "assistant")) start--
   if (start <= tail) {
     while (start && messages[start - 1].role === "user") start--
   }
   for (const [i, msg] of messages.entries()) {
     if (msg.role === "user") {
       const wrapper = msg.content[0]?.type === "text" && msg.content[0].text.trimStart().startsWith(OPEN)
-      if (i >= start || wrapper) users.push({
+      if (includeQueuedHistory || i >= start || wrapper) users.push({
         id: msg.id ?? "", hash: userHash(toUser(msg)), ...(i < tail && !wrapper && { beforeTools: true as const }),
       })
     }
@@ -134,6 +133,10 @@ type PendingInputs = {
 }
 const pending = new WeakMap<BridgeSession, PendingInputs>()
 const dispatched = new WeakMap<BridgeSession, ReadonlySet<string>>()
+// SDK-only callers can omit both message IDs and an empty steered assistant.
+// Keep only the ordered fingerprints of the acknowledged prefix on this live turn.
+type SentPrefix = { offset: number; hashes: string[] }
+const sentPrefix = new WeakMap<ActiveTurn, SentPrefix>()
 type PrimaryRead = {
   generation: number
   interrupt?: number
@@ -246,6 +249,13 @@ export interface PromptInput {
   activeUserCount: number
   hasHistory: boolean
   canSteer: boolean
+  /** References to `active` messages whose provenance authorizes mid-turn steer. */
+  steerable?: ReadonlySet<User>
+  historyOrigins?: readonly Origin[]
+  /** Count before the active user group, retained when the queue drops history. */
+  historyUserCount?: number
+  sent?: SentPrefix
+  ambiguousPrefix?: boolean
   syntheticRestart: boolean
   checkpoint?: Checkpoint
   context?: Context
@@ -262,6 +272,44 @@ export interface PromptInput {
 export function acknowledgePromptInput(session: BridgeSession, input: PromptInput) {
   if (input.batch && pending.get(session)?.token === input.batch) discardPending(session)
   if (input.inputsById.size) dispatched.set(session, new Set(input.inputsById.keys()))
+  if (session.activeTurn && input.active.length) {
+    const offset = input.historyUserCount ?? 0
+    const previous = sentPrefix.get(session.activeTurn)
+    const hashes = input.active.map(userHash)
+    if (previous && previous.offset + previous.hashes.length === offset) previous.hashes.push(...hashes)
+    else sentPrefix.set(session.activeTurn, { offset, hashes })
+  }
+}
+
+/** Match only queued IDs, in final SDK order. Earlier groups may have been
+ * trimmed, so absolute positions cannot prove or disprove a match. */
+export function queuedPrefix(input: PromptInput, prior: PromptInput): Map<User, User> {
+  const prefix = new Map<User, User>()
+  const history = input.prompt.slice(0, input.prompt.length - input.activeUserCount)
+  const end = history.findLastIndex(m => m.role === "assistant" || m.role === "tool")
+  if (end < 0) return prefix
+  const queued = new Map(prior.active.map(m => [m, userHash(m)]))
+  const wanted = new Set(queued.values())
+  const users = history.slice(0, end).filter((m): m is User => m.role === "user")
+  const candidates = users.map((item, index) => ({ item, index, hash: userHash(item) })).filter(m => wanted.has(m.hash))
+  const origins = input.historyOrigins
+  const covered = new Set([...prior.inputsById].filter(([id]) => input.inputsById.has(id)).map(([, msg]) => msg))
+  for (const { item, index, hash } of candidates) {
+    if (origins) {
+      const copies = origins.filter(o => o.hash === hash)
+      const final = candidates.filter(m => m.hash === hash)
+      // A filtered duplicate cannot authorize replay of its surviving sibling.
+      if (copies.length !== final.length) continue
+      const id = copies[final.findIndex(m => m.index === index)].id
+      const original = prior.inputsById.get(id)
+      if (original && original !== "dispatched" && !covered.has(original) && queued.get(original) === hash) prefix.set(original, item)
+    } else {
+      if (index < (prior.historyUserCount ?? 0) && prior.sent?.hashes.includes(hash)) continue
+      const matches = prior.active.filter(m => !covered.has(m) && queued.get(m) === hash)
+      if (matches.length === 1) prefix.set(matches[0], item)
+    }
+  }
+  return prefix
 }
 
 /** Called only on a successful startup yielding to a steer before proc.prompt.
@@ -419,13 +467,13 @@ export async function resolvePromptInput(
   if (prepared && session) preparing.delete(session)
   const preparedID = prepared?.checkpointID && origins?.users.some(u => u.id === prepared.checkpointID)
     ? prepared.checkpointID : undefined
-  const needsContext = possibleCheckpoint || restart || origins?.assistantHint ||
+  const needsContext = possibleCheckpoint || restart || origins?.assistantHint || session?.activeTurn?.awaitingSteer ||
     (!batch && origins?.users.length && (!session || session.activeTurn) && options.prompt.at(-1)?.role === "user")
   const cached = !possibleCheckpoint || preparedID ? prepared?.window?.deref() : undefined
   const tailID = origins?.users.at(-1)?.id
   const sameWindow = !tailID || tailID === preparedID || cached?.findLast(m => m.id === tailID)
   const snapshot = sameWindow ? cached : undefined
-  const context = needsContext ? snapshot ?? await readContext().catch(() => undefined) : undefined
+  const context = snapshot ?? (needsContext ? await readContext().catch(() => undefined) : undefined)
   options.abortSignal?.throwIfAborted()
   const completed = context?.findLast((m): m is SessionMessage.CompactionCompleted =>
     m.type === "compaction" && m.status === "completed" && m.native?.messages === undefined)
@@ -442,9 +490,21 @@ export async function resolvePromptInput(
   const active: User[] = []
   const boundary = messages.findLastIndex(m => m.role !== "user") + 1
   const history: LanguageModelV3Prompt = messages.slice(0, boundary)
+  let historyUserCount = history.filter(m => m.role === "user").length
+  const historyOrigins = origins?.users.filter(o => o.beforeTools)
   const checkpointID = completed?.id ?? preparedID ?? (!context ? session?.compaction?.observedID : undefined)
   const prior = session && dispatched.get(session)
   const paused = isWaitingForHost(session?.activeTurn)
+  const sent = session?.activeTurn && sentPrefix.get(session.activeTurn)
+  const prefix = sent && session?.activeTurn?.awaitingSteer && !origins?.users.some(u => u.id) &&
+    !possibleCheckpoint && historyUserCount >= sent.offset ? sent.hashes.slice(historyUserCount - sent.offset) : undefined
+  let matched = 0
+  let ambiguousPrefix = false
+  if (prefix?.length && boundary < messages.length) {
+    while (matched < prefix.length && boundary + matched < messages.length &&
+      userHash(messages[boundary + matched] as User) === prefix[matched]) matched++
+    ambiguousPrefix = matched > 0 && (matched < prefix.length || boundary + matched === messages.length)
+  }
   const users = origins && matchUsers(messages, origins, boundary, checkpointID, paused ? prior : undefined)
   // OpenCode may omit an empty steered assistant. A paused host step is
   // still the original turn; only a separate turn can retry the same ID.
@@ -456,12 +516,16 @@ export async function resolvePromptInput(
   }
   let checkpoint: Checkpoint | undefined
   let canSteer = false
+  const steerable = new Set<User>()
   let syntheticRestart = false
   const add = (msg: User, id?: string, type?: string) => {
     if (!msg.content.some(p => p.type === "file" || p.text.trim())) return
     active.push(msg)
     if (id) inputsById.set(id, msg)
-    if (type === "user" || (!type && !raw)) canSteer = true
+    if (type === "user" || (!type && !raw)) {
+      canSteer = true
+      steerable.add(msg)
+    }
   }
 
   for (const [i, msg] of messages.entries()) {
@@ -505,7 +569,13 @@ export async function resolvePromptInput(
       }
     }
     if (i < boundary) continue
+    if (ambiguousPrefix || i < boundary + matched) {
+      historyUserCount++
+      history.push(msg)
+      continue
+    }
     if ((paused || hasNewId) && id && prior?.has(id)) {
+      historyUserCount++
       history.push(msg)
       inputsById.set(id, "dispatched")
       continue
@@ -535,15 +605,19 @@ export async function resolvePromptInput(
       if (!user.content.some(p => p.type === "file" || p.text.trim())) continue
       recovered.push(user)
       inputsById.set(msg.id, user)
-      if (batch.inputs.get(msg.id)?.type === "user") canSteer = true
+      if (batch.inputs.get(msg.id)?.type === "user") {
+        canSteer = true
+        steerable.add(user)
+      }
     }
     active.unshift(...recovered)
   }
   const consume = current && (recover || (!batch.checkpointID && (!checkpoint || checkpoint.id === batch.previousID)))
   if (consume) for (const id of batch.inputs.keys()) if (!inputsById.has(id)) inputsById.set(id, undefined)
   return {
-    prompt: [...history, ...active], active, canSteer, activeUserCount: active.length,
+    prompt: [...history, ...active], active, canSteer, steerable, activeUserCount: active.length,
     hasHistory: history.length > 0, inputsById, syntheticRestart: syntheticRestart && active.length === 1,
-    media, toolResultIds, checkpoint, context, batch: consume ? batch.token : undefined,
+    media, toolResultIds, checkpoint, context, historyOrigins, historyUserCount, sent, ambiguousPrefix,
+    batch: consume ? batch.token : undefined,
   }
 }

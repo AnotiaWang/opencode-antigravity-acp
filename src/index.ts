@@ -348,7 +348,7 @@ export default Plugin.define({
             stripDisallowedAcpInstructionMessages(input.messages)
             sanitizeForAcpModel(input.messages as any[])
             if (input.options) {
-              input.options.antigravityAcpInput = capturePromptOrigins(input.messages, input.sessionID)
+              input.options.antigravityAcpInput = capturePromptOrigins(input.messages, input.sessionID, bridge.hasQueuedInput(input.sessionID))
             }
             const apiInstructions = codeModeEnabled
               ? extractApiInstructionsFromSystem(input.system as readonly unknown[])

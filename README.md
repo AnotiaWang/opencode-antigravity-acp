@@ -76,11 +76,11 @@ For compatibility with `agy 1.6.4`, use HTTP(S) URLs with ASCII hostnames, no em
 
 Enabled by default (`ANTIGRAVITY_ACP_STEER=0` or `options.steer: false` to disable). If you steer during ACP startup, authentication, or model selection, the plugin lets OpenCode combine the original request and the follow-up before sending them to the model. If you withdraw the follow-up or switch it back to `queue` during startup, the original request proceeds as usual.
 
-During a turn, the first `steer` waits for approvals, questions, foreground tools and relayed calls to finish. This includes an `ask_question` approval that arrives before the tool notification. The plugin returns Code Mode results and question answers first. While waiting, you can withdraw the follow-up or switch it to `queue`.
+During a turn, `steer` waits for foreground tools, relayed calls, approvals, and questions to finish (including an `ask_question` approval that arrives before the tool notification), returning Code Mode results and question answers first. While waiting, you can withdraw the follow-up or switch it to `queue`.
 
-Once a turn calls `invoke_subagent` or `send_message`, cancelling the parent request would also stop native child tasks. On `agy 1.5.0+`, the plugin sends follow-ups through native `session/prompt` in the same turn, keeping children running even across repeated steers. On older or unidentified versions, or when switching models, follow-ups wait for the current request to finish. Use **Stop** to end the task.
+On `agy 1.5.0+`, the plugin delivers follow-ups through native `session/prompt` on the same live turn without sending `session/cancel` — preserving in-flight thinking, background commands, `/swarm` workers, and native subagents even across repeated steers. When switching models or thinking levels, the follow-up waits for the current prompt to finish before applying the new target. Use **Stop** to cancel an active turn.
 
-For other turns the plugin cancels the current request and continues in the same session when possible. A second distinct `steer` cancels immediately while waiting for tools.
+On older or unidentified `agy` versions (`< 1.5.0`), the plugin falls back to cancelling the current request and continuing on the same session when possible (with a second distinct `steer` cancelling immediately while waiting for tools), while still deferring to turn end once `invoke_subagent` or `send_message` has started native child tasks.
 
 With `steer` disabled, follow-ups received alongside tool results wait for the current request to finish normally. Recognized OpenCode notifications also wait when they arrive on their own.
 
@@ -137,7 +137,7 @@ Set via OpenCode plugin `options` in `opencode.json` or environment variables (*
 | `ANTIGRAVITY_ACP_TURBO` *(alias: `ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS`)* | `turbo` *(alias: `dangerouslySkipPermissions`)* | `false` | `1`/`true` starts in `Turbo` mode (`--dangerously-skip-permissions`, bypasses `Auto` sandbox). |
 | `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | `false` | `1`/`true` passes `--sandbox` to `agy acp`. |
 | `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` | `processPerSession` | `false` | `1`/`true` forces `--process-per-session` even on `agy >= 1.5.26` (legacy `agy < 1.5.26` falls back automatically when HTTP MCP is needed). |
-| `ANTIGRAVITY_ACP_STEER` | `steer` *(alias: `steerEnabled`)* | `true` | `0`/`false`/`off` disables mid-turn `steer` cancellation (queued prompts wait for turn end). |
+| `ANTIGRAVITY_ACP_STEER` | `steer` *(alias: `steerEnabled`)* | `true` | `0`/`false`/`off` disables mid-turn delivery. Follow-ups wait for the current request to finish. |
 | `ANTIGRAVITY_ACP_NATIVE_FORMS` | `nativeForms` | `true` | Set to `0` or `false` to relay questions through the `question` tool instead of the session form API. |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *(alias: `addDirs`)* | `[]` | Extra `--add-dir` paths (`PATH`-delimited env var or array; OpenCode worktrees auto-included). |
 | `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *(alias: `mcpMode`)* | `"manual"` | Direct MCP mode: `off` (`none`), `manual`, `dedup` (`unique`, `auto`), or `all` (`*`). |

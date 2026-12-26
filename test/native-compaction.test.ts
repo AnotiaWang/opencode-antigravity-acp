@@ -608,10 +608,11 @@ describe("host precomputation and checkpoint adoption", () => {
 })
 
 describe("continued ACP work across host checkpoints", () => {
-  test("a real steer after adoption delivers the tool response before cancelling the old prompt", async () => {
+  test.each(["native", "legacy"] as const)("a real steer after adoption delivers the tool response before steering (%s)", async mode => {
     const settled = deferred<AcpPromptResult>()
     const order: string[] = []
     const f = fixture({
+      agentVersion: mode === "legacy" ? "1.4.9" : "1.5.31",
       onPrompt: async (_sid, blocks) => {
         const text = textOf(blocks)
         order.push(text)
@@ -632,7 +633,14 @@ describe("continued ACP work across host checkpoints", () => {
     expect(order).toEqual(["task"])
     f.state.context.push({ type: "user", id: "msg_steer", text: "steer" })
     await f.send(checkpoint(), user("steer", "msg_steer"))
-    expect(order).toEqual(["task", "delivered", "cancel", "/compact", "steer"])
+    if (mode === "native") {
+      expect(order).toEqual(["task", "delivered", "steer"])
+      settled.resolve(ok)
+      await waitFor(() => order.includes("/compact"))
+      expect(order).toEqual(["task", "delivered", "steer", "/compact"])
+    } else {
+      expect(order).toEqual(["task", "delivered", "cancel", "/compact", "steer"])
+    }
     expect(f.proc.newSessionCalls).toHaveLength(1)
   })
 

@@ -78,20 +78,19 @@ export interface CompactionState {
   }
 }
 
-/** The last real assistant takes precedence over an older checkpoint. When
- * compaction hid that assistant, require a switch back from the same provider:
- * the summary alone may have been written by agents.compaction.model. */
-export function latestContextActivity(
+function latestContextActivityEntry(
   context: readonly SessionMessage.Info[],
   accountedID?: string,
-): "acp" | "foreign" | undefined {
+): { readonly kind: "acp" | "foreign"; readonly id: string } | undefined {
   let switchedFrom: string | undefined
   for (let i = context.length - 1; i >= 0; i--) {
     const msg = context[i]
     if (msg.type === "model-switched" && msg.model?.providerID === ACP_PROVIDER_ID &&
       msg.previous?.providerID !== ACP_PROVIDER_ID) switchedFrom ??= msg.previous?.providerID
     if (msg.type === "compaction" && msg.status === "completed") {
-      if (msg.id !== accountedID && switchedFrom && msg.model?.providerID === switchedFrom) return "foreign"
+      if (msg.id !== accountedID && switchedFrom && msg.model?.providerID === switchedFrom) {
+        return { kind: "foreign", id: msg.id }
+      }
       return
     }
     if (msg.type !== "assistant" || !msg.model?.providerID || isLocalStatusMessage(msg as any)) continue
@@ -99,8 +98,27 @@ export function latestContextActivity(
     if (msg.rawFinish === "steered" && !msg.content?.some(part =>
       part.type === "tool" || (part.type === "text" && part.text.trim()))) continue
     if (!msg.content?.length && (msg.error || (!msg.finish && !msg.native && !msg.time?.completed))) continue
-    return msg.model.providerID === ACP_PROVIDER_ID ? "acp" : "foreign"
+    return { kind: msg.model.providerID === ACP_PROVIDER_ID ? "acp" : "foreign", id: msg.id }
   }
+}
+
+/** The last real assistant takes precedence over an older checkpoint. When
+ * compaction hid that assistant, require a switch back from the same provider:
+ * the summary alone may have been written by agents.compaction.model. */
+export function latestContextActivity(
+  context: readonly SessionMessage.Info[],
+  accountedID?: string,
+): "acp" | "foreign" | undefined {
+  return latestContextActivityEntry(context, accountedID)?.kind
+}
+
+export function latestForeignContextId(
+  context: readonly SessionMessage.Info[] | undefined,
+  accountedID?: string,
+): string | undefined {
+  if (!context?.length) return undefined
+  const entry = latestContextActivityEntry(context, accountedID)
+  return entry?.kind === "foreign" ? entry.id : undefined
 }
 
 /**

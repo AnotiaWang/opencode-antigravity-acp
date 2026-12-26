@@ -886,17 +886,12 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
 }
 
 /**
- * T3-Code-style `create_with_handoff` detector.
- * Returns true only when there are UNSEEN non-ACP assistant turns since the
- * last ACP turn (i.e. the user switched to a normal model and back).
- * Normal ACP-to-ACP flow (only ACP assistant turns + latest user) returns false.
- *
- * Local plugin status replies (`localStatus: true`) are skipped entirely:
- * they are neither a completed ACP handoff checkpoint nor a foreign model turn.
+ * Counts UNSEEN non-ACP assistant turns since the last ACP turn (skipping
+ * `localStatus: true` replies).
  */
-export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
+export function countUnseenNonAcpAssistants(prompt: LanguageModelV3Prompt): number {
   const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) return false
+  if (nonSystem.length === 0) return 0
   let lastAcpIdx = -1
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     const msg = nonSystem[i] as any
@@ -907,13 +902,27 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
     }
   }
   const unseen = nonSystem.slice(lastAcpIdx + 1)
+  let count = 0
   for (const msg of unseen) {
     if (isLocalStatusMessage(msg as any)) continue
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
     if (msg.content.length === 0) continue
-    if (!hasAcpMarker(msg)) return true
+    if (!hasAcpMarker(msg)) count++
   }
-  return false
+  return count
+}
+
+/**
+ * T3-Code-style `create_with_handoff` detector.
+ * Returns true only when there are UNSEEN non-ACP assistant turns since the
+ * last ACP turn (i.e. the user switched to a normal model and back).
+ * Normal ACP-to-ACP flow (only ACP assistant turns + latest user) returns false.
+ *
+ * Local plugin status replies (`localStatus: true`) are skipped entirely:
+ * they are neither a completed ACP handoff checkpoint nor a foreign model turn.
+ */
+export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
+  return countUnseenNonAcpAssistants(prompt) > 0
 }
 
 /**

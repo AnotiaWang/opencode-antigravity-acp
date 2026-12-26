@@ -208,6 +208,17 @@ describe("primary prompt origins", () => {
     expect(next.canSteer).toBe(false)
   })
 
+  test("a prepared primary retains the foreign assistant baseline without a second context read", async () => {
+    const owned = session()
+    const foreign = { id: "f1", type: "assistant", model: { providerID: "other" }, content: [{ type: "text", text: "old" }] }
+    await preparePromptInputs(owned, read([foreign, ...promoted]))
+    let reads = 0
+    const result = await resolvePromptInput(request(promoted.map(m => message(m.id, m.text))), sid,
+      async () => { reads++; return [] }, owned)
+    expect(result.context?.[0].id).toBe("f1")
+    expect(reads).toBe(0)
+  })
+
   test("a foreground draft wins over a precomputed candidate, even across repeated empty loads and confirmed IDs", async () => {
     const owned = session()
     const sent = { id: "sent", type: "user", text: "prior" }

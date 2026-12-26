@@ -9,6 +9,7 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import type { Effect } from "effect"
 import {
   needsAcpProcessPerSessionFallback,
+  supportsAcpNativeSteer,
   type AcpDiscoveredModel,
   type AcpProcess,
   type AcpProcessOptions,
@@ -219,6 +220,8 @@ export interface SessionBridgeOptions {
   readonly relayedToolDrainTimeoutMs?: number
   /** Idle delay before closing an open text block while native background tools are still running. */
   readonly backgroundTextIdleFlushMs?: number
+  /** Poll interval (ms) for checking whether a running `bash` command has detached to background. */
+  readonly backgroundCommandPollMs?: number
   /** Injectable cross-process lease manager for tests; defaults to real `AcpSessionLeaseManager`. */
   readonly sessionLease?: AcpSessionLeaseManager
   /** Injectable `agy` SQLite `gen_metadata` baseline reader for tests. */
@@ -278,6 +281,14 @@ export interface StreamedUsage {
   relayed?: boolean
 }
 
+export interface PromptUsage {
+  settled?: boolean
+  result?: AcpPromptResult["usage"]
+  /** SQLite slices emitted after this dispatch and before the next one. */
+  relayed?: NonNullable<AcpPromptResult["usage"]>[]
+  streamSnapshot?: StreamedUsage["snapshot"]
+}
+
 export interface ActiveTurn extends StreamBlockState {
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
@@ -288,10 +299,16 @@ export interface ActiveTurn extends StreamBlockState {
   /** Exact per-call measurements until the matching tool-result closes the card. */
   toolContexts?: Map<string, JSONObject>
   nativeSubagentRoles?: Map<string, string>
-  /** A successful launch or message can leave a child running until the prompt settles. */
-  subagentSteer?: "prompt" | "queue"
-  /** The host step yielded for inbox promotion; the ACP prompt still owns its children. */
+  /** A successful launch or message can leave a child running until the prompt settles (legacy `< 1.5.0` / unknown agy). */
+  preserveNativeSubagents?: boolean
+  /** The host step yielded for inbox promotion; the ACP prompt stays alive across the step boundary. */
   awaitingSteer?: boolean
+  /** Active model target currently applied on the live ACP session for this turn. */
+  activeModelID: string
+  activeVariant?: string
+  /** Foreign-history baselines captured when this turn started, to detect mid-steer provider switches without false positives. */
+  readonly initialUnseenNonAcpAssistants: number
+  readonly initialForeignContextId?: string
   parentTranscriptOffset?: number
   subagentWatcher?: AgySubagentProgressWatcher
   subagentProgressAfter?: number
@@ -317,6 +334,7 @@ export interface ActiveTurn extends StreamBlockState {
   queuedInput?: { input: PromptInput; modelID: string; variant?: string }
   flushTimer?: ReturnType<typeof setTimeout>
   idleTextFlushTimer?: ReturnType<typeof setTimeout>
+  steerBackgroundCheckTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   promptPromise?: Promise<AcpPromptResult>
   finished?: boolean
@@ -346,14 +364,17 @@ export interface ActiveTurn extends StreamBlockState {
   /** Last message/thought step in this ACP prompt, never an OpenCode message ID. */
   forkMessageId?: string
   sentHandoff?: boolean
+  /** OpenCode recorded a follow-up that the native trajectory did not accept. */
+  unsentSteer?: boolean
   /** An update or client-side tool/permission request makes this attempt unsafe to replay. */
   promptActivity?: boolean
   /** `MAX(idx)` in `agy`'s `gen_metadata` table captured right before this turn's first prompt. */
   usageDbBaselineMaxIdx?: number
   /** Advancing `MAX(idx)` cursor updated as intermediate relay `tool-calls` steps emit usage. */
   usageDbCursorMaxIdx?: number
-  /** Raw sum of rows already consumed at relay boundaries, for RPC tail subtraction. */
-  consumedIntermediateUsage?: AcpPromptResult["usage"]
+  /** Dispatch order is stable even when native steer replies arrive out of order. */
+  readonly promptUsages: PromptUsage[]
+  sqliteRelayed?: boolean
   /** Protocol fallback when SQLite is unavailable. A relay commits the turn to one source. */
   streamedUsage?: StreamedUsage
   /** Latest positive `usage_update` observed during this turn. */
@@ -362,8 +383,6 @@ export interface ActiveTurn extends StreamBlockState {
   liveGenerationIndex?: number
   /** Number of native tool calls started in this turn. */
   nativeToolCallCount: number
-  /** False once any `session/prompt` settles without positive usage. */
-  allPromptsHadUsage: boolean
   /**
    * Only after OpenCode applies a checkpoint during this turn. The old ACP
    * window would retrigger compaction until the deferred native reset runs.
@@ -460,9 +479,8 @@ export interface BridgeSession {
   /** Warming can create a session before its first prompt is dispatched. */
   pendingPreambleSessionId?: string
   /**
-   * Settles when the latest `proc.prompt()` so a follow-up turn can wait for a
-   * cancelled prompt to settle server-side before sending a new prompt on
-   * the same live proc. Never rejects; cleared on settle.
+   * Wait for all outstanding prompts and model changes before reusing the
+   * native session after Stop. Never rejects; cleared on settle.
    */
   settlingPrompt?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
@@ -704,9 +722,17 @@ export function hasPendingInteraction(turn: ActiveTurn): boolean {
   return !!(turn.pendingPermissionCancels.size || turn.pendingQuestionCalls?.size || turn.pendingForms?.size)
 }
 
+export type TurnSteerMode = "native" | "queue" | "cancel"
+
+export function resolveTurnSteerMode(turn: ActiveTurn): TurnSteerMode {
+  if (supportsAcpNativeSteer(turn.proc.agentVersion)) return "native"
+  if (turn.preserveNativeSubagents) return "queue"
+  return "cancel"
+}
+
 export function hasBlockingToolsForSteer(turn: ActiveTurn): boolean {
   return Boolean(
-    turn.subagentSteer === "queue" || hasBlockingNativeTools(turn) ||
+    resolveTurnSteerMode(turn) === "queue" || hasBlockingNativeTools(turn) ||
       hasPendingInteraction(turn) ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0 ||

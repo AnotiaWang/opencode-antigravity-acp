@@ -403,6 +403,8 @@ export interface AgyUsageDeltaWithCursor {
    * response if SQLite is unavailable at turn end).
    */
   readonly sumUsage?: NonNullable<AcpPromptResult["usage"]>
+  /** Ordered numeric counters for matching late rows across a missing RPC reply. */
+  readonly generations?: readonly DecodedGenMetadataUsage[]
   readonly maxIdx: number
 }
 
@@ -448,17 +450,17 @@ export function readAgyUsageDeltaWithCursor(
     let sumCachedReadTokens = 0
     let outputTokens = 0
     let thoughtTokens = 0
-    let decodedRows = 0
+    const generations: DecodedGenMetadataUsage[] = []
     let maxIdx = baselineMaxIdx
 
     for (const row of rows) {
       const parsed = decodeAgyGenMetadataUsage(row?.data)
       if (!parsed) continue
-      decodedRows++
+      generations.push(parsed)
       if (typeof row?.idx === "number" && Number.isInteger(row.idx) && row.idx > maxIdx) {
         maxIdx = row.idx
       }
-      if (decodedRows === 1 || parsed.inputTokens + parsed.cachedReadTokens > 0) {
+      if (generations.length === 1 || parsed.inputTokens + parsed.cachedReadTokens > 0) {
         latestInputTokens = parsed.inputTokens
         latestCachedReadTokens = parsed.cachedReadTokens
       }
@@ -468,7 +470,7 @@ export function readAgyUsageDeltaWithCursor(
       thoughtTokens += parsed.thoughtTokens
     }
 
-    if (decodedRows === 0) return undefined
+    if (!generations.length) return undefined
     const totalTokens = latestInputTokens + latestCachedReadTokens + outputTokens
     const sumTotalTokens = sumInputTokens + sumCachedReadTokens + outputTokens
     if (totalTokens === 0 && sumTotalTokens === 0 && thoughtTokens === 0) return undefined
@@ -490,6 +492,7 @@ export function readAgyUsageDeltaWithCursor(
         thoughtTokens,
         totalTokens: sumTotalTokens,
       },
+      generations,
       maxIdx,
     }
   })

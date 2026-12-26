@@ -29,10 +29,16 @@ async function startTurn(options: {
   readonly pure?: boolean
   readonly warm?: boolean
   readonly steer?: boolean
+  readonly agentVersion?: string
+  readonly liveEntries?: () => Promise<[]>
   readonly permissionAssert?: () => Effect.Effect<void, unknown>
   readonly nativeForms?: boolean
   readonly createForm?: (input: any) => Effect.Effect<unknown, unknown>
   readonly backgroundTextIdleFlushMs?: number
+  readonly backgroundCommandPollMs?: number
+  readonly readToolStep?: (acpSessionId: string, toolCallId: string) => any
+  readonly initialPrompt?: LanguageModelV3Prompt
+  readonly initialOrigins?: Parameters<typeof capturePromptOrigins>[0]
 } = {}) {
   const cwd = process.cwd()
   const sessionID = `turn-permission-${crypto.randomUUID()}`
@@ -46,6 +52,8 @@ async function startTurn(options: {
   let callbacks!: AcpProcessOptions
   const proc = createFakeProc({
     sessionId: acpSessionID,
+    agentVersion: options.agentVersion,
+    supportsAppend: options.liveEntries ? true : undefined,
     onPrompt: () => prompt.promise,
     onCancel: () => {
       cancelEntered.resolve()
@@ -54,6 +62,7 @@ async function startTurn(options: {
   })
   const { ctx, storage } = createMockCtx({
     directory: cwd,
+    liveEntries: options.liveEntries,
     sessionForm: options.createForm && {
       create: options.createForm,
       cancel: ({ formID }: { formID: string }) => Effect.sync(() => { cancelledForms.push(formID) }),
@@ -76,8 +85,12 @@ async function startTurn(options: {
     discoverAgyMcps: () => [],
     readPreamble: () => undefined,
     readUsageDbBaseline: () => undefined,
+    ...(options.readToolStep ? { readToolStep: options.readToolStep } : {}),
     ...(options.backgroundTextIdleFlushMs !== undefined
       ? { backgroundTextIdleFlushMs: options.backgroundTextIdleFlushMs }
+      : {}),
+    ...(options.backgroundCommandPollMs !== undefined
+      ? { backgroundCommandPollMs: options.backgroundCommandPollMs }
       : {}),
   })
   async function cleanup() {
@@ -99,8 +112,12 @@ async function startTurn(options: {
     const model = bridge.createLanguageModel("gemini-4-neon")
     const headers = { "x-opencode-session-id": sessionID }
     const user: LanguageModelV3Prompt[number] = { role: "user", content: [{ type: "text", text: "Use a tool" }] }
-    const { stream } = await model.doStream({ headers, prompt: [user], providerOptions: options.userID ? {
-      [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins([{ ...user, id: options.userID }], sessionID) },
+    const initialPrompt = options.initialPrompt ?? [user]
+    const originMessages = options.initialOrigins ?? (options.userID
+      ? initialPrompt.map((m, i) => i === initialPrompt.length - 1 ? { ...m, id: options.userID } : m)
+      : undefined)
+    const { stream } = await model.doStream({ headers, prompt: initialPrompt, providerOptions: originMessages ? {
+      [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(originMessages as any, sessionID) },
     } : undefined })
     const session = bridge["sessions"].get(sessionID)!
     return {
@@ -2167,4 +2184,978 @@ test("generic MCP form returns cancel (not decline) on interrupt during failing 
       await runStop.cleanup()
     }
   }
+})
+
+test.each(["1.6.4", "1.5.0", "1.4.9"] as const)(
+  "mid-turn steer while thinking uses native session/prompt on agy >= 1.5.0 and cancels on %s",
+  async version => {
+    const isNative = version !== "1.4.9"
+    const run = await startTurn({ pure: true, userID: "orig", agentVersion: version })
+    try {
+      run.emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Deep thinking..." } })
+      if (!isNative) run.setOnCancel(() => run.prompt.resolve({ stopReason: "cancelled" }))
+      await run.bridge.handleSteer(run.sessionID, "steer-1")
+      const step1 = await readParts(run.stream)
+      expect(step1.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls", raw: "steered" } })
+      expect(run.proc.cancelCalls).toEqual(isNative ? [] : [run.turn.acpSessionId])
+
+      if (!isNative) return
+
+      // Intervening thought + text arriving during awaitingSteer are buffered and flushed into Step 2.
+      run.emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Still reasoning..." } })
+      run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Part 1 done." } })
+
+      const prompt2 = deferred<AcpPromptResult>()
+      const prompt3 = deferred<AcpPromptResult>()
+      const sent: Array<readonly any[]> = []
+      const spy = spyOn(run.proc, "prompt").mockImplementation((_, blocks) => {
+        sent.push(blocks)
+        return sent.length === 1 ? prompt2.promise : prompt3.promise
+      })
+
+      const steer1 = { role: "user" as const, id: "steer-1", content: [{ type: "text" as const, text: "Follow up 1" }] }
+      run.ctx.session.context = () => Effect.succeed([{ id: "steer-1", type: "user", text: "Follow up 1" }])
+      const m1 = [{ ...run.user, id: "orig" }, steer1]
+      const { stream: s2 } = await run.model.doStream({
+        headers: run.headers,
+        prompt: m1,
+        providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m1, run.sessionID) } },
+      })
+      await waitUntil(() => spy.mock.calls.length === 1)
+      expect(sent[0]).toEqual(steer1.content)
+      // agy settles prompt1 immediately after accepting prompt2; turn stays alive.
+      run.prompt.resolve({ stopReason: "end_turn" })
+      await new Promise<void>(r => setImmediate(r))
+      expect(run.bridge.getState(run.sessionID).busy).toBe(true)
+
+      // Sequential native steer #2 (prompt2 -> prompt3) keeps cancelCalls empty.
+      await run.bridge.handleSteer(run.sessionID, "steer-2")
+      const step2 = await readParts(s2)
+      expect(step2.filter(p => p.type === "reasoning-delta").map(p => p.delta)).toEqual(["Still reasoning..."])
+      expect(step2.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["Part 1 done."])
+      expect(step2.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steered" } })
+      expect(run.proc.cancelCalls).toEqual([])
+
+      const steer2 = { role: "user" as const, id: "steer-2", content: [{ type: "text" as const, text: "Follow up 2" }] }
+      run.ctx.session.context = () => Effect.succeed([
+        { id: "steer-1", type: "user", text: "Follow up 1" },
+        { id: "steer-2", type: "user", text: "Follow up 2" },
+      ])
+      const m2 = [{ ...run.user, id: "orig" }, steer1, steer2]
+      const { stream: s3 } = await run.model.doStream({
+        headers: run.headers,
+        prompt: m2,
+        providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m2, run.sessionID) } },
+      })
+      await waitUntil(() => spy.mock.calls.length === 2)
+      expect(sent[1]).toEqual(steer2.content)
+      prompt2.resolve({ stopReason: "end_turn" })
+      run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Final reply." } })
+      prompt3.resolve({ stopReason: "end_turn" })
+      const step3 = await readParts(s3)
+      expect(step3.filter(p => p.type === "text-delta").map(p => p.delta)).toEqual(["Final reply."])
+      expect(step3.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "end_turn" } })
+      expect(run.proc.cancelCalls).toEqual([])
+      expect(run.bridge.getState(run.sessionID).busy).toBe(false)
+    } finally {
+      await run.cleanup()
+    }
+  },
+)
+
+test("native steer on agy >= 1.5.0 preserves passive waits, background commands, and wakes on late bash detachment", async () => {
+  // 1. Passive wait (swarm_wait) + already-detached bash close as running_in_background with zero cancel.
+  for (const kind of ["swarm_wait", "schedule", "detached_bash"] as const) {
+    const run = await startTurn({
+      pure: true,
+      agentVersion: "1.6.4",
+      readToolStep: (_sid, id) => (id === "cmd-bg" ? { background: true } : undefined),
+    })
+    try {
+      run.emit({
+        sessionUpdate: "tool_call",
+        toolCallId: kind === "detached_bash" ? "cmd-bg" : `passive-${kind}`,
+        name: kind === "detached_bash" ? "run_command" : kind,
+        status: "in_progress",
+        rawInput: kind === "detached_bash" ? { CommandLine: "npm test" } : {},
+      })
+      await run.bridge.handleSteer(run.sessionID, "msg-bg-steer")
+      const parts = await readParts(run.stream)
+      expect(run.proc.cancelCalls).toEqual([])
+      const result = parts.find(p => p.type === "tool-result")
+      expect(result).toMatchObject({ isError: false, result: { status: "running_in_background" } })
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steered" } })
+    } finally {
+      await run.cleanup()
+    }
+  }
+
+  // 2. Late-starting bash after read_file finishes detaches asynchronously and wakes deferred steer via poll timer.
+  let detached = false
+  let lookups = 0
+  const runLate = await startTurn({
+    pure: true,
+    agentVersion: "1.6.4",
+    backgroundCommandPollMs: 15,
+    readToolStep: (_sid, id) => {
+      if (id !== "bash-late") return undefined
+      lookups++
+      return { background: detached }
+    },
+  })
+  try {
+    runLate.emit({ sessionUpdate: "tool_call", toolCallId: "read-1", name: "read_file", status: "in_progress", rawInput: { Path: "a.ts" } })
+    await runLate.bridge.handleSteer(runLate.sessionID, "msg-late-1")
+    // Second steer while blocking tool is open stays deferred (never force-cancels on agy >= 1.5.0).
+    await runLate.bridge.handleSteer(runLate.sessionID, "msg-late-2")
+    expect(runLate.proc.cancelCalls).toEqual([])
+    expect(runLate.turn.controller).toBeDefined()
+
+    // bash starts before read_file completes; still foreground when read_file completes.
+    runLate.emit({ sessionUpdate: "tool_call", toolCallId: "bash-late", name: "run_command", status: "in_progress", rawInput: { CommandLine: "sleep 10" } })
+    runLate.emit({ sessionUpdate: "tool_call_update", toolCallId: "read-1", status: "completed" })
+    await waitUntil(() => lookups >= 2)
+    expect(runLate.turn.controller).toBeDefined()
+    expect(runLate.proc.cancelCalls).toEqual([])
+
+    detached = true
+    const parts = await readParts(runLate.stream)
+    expect(runLate.proc.cancelCalls).toEqual([])
+    expect(parts.find(p => p.type === "tool-result" && p.toolCallId === "bash-late")).toMatchObject({
+      isError: false,
+      result: { status: "running_in_background" },
+    })
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steered" } })
+  } finally {
+    await runLate.cleanup()
+  }
+
+  // 3. Legacy "queue" mode (unknown version + invoke_subagent) never polls readToolStep for bash detachment.
+  let queueLookups = 0
+  const runQueue = await startTurn({
+    pure: true,
+    backgroundCommandPollMs: 10,
+    readToolStep: (_sid, id) => {
+      if (id === "bash-q") queueLookups++
+      return { background: false }
+    },
+  })
+  try {
+    runQueue.emit({ sessionUpdate: "tool_call", toolCallId: "sub-1", name: "invoke_subagent", status: "completed" })
+    runQueue.emit({ sessionUpdate: "tool_call", toolCallId: "bash-q", name: "run_command", status: "in_progress", rawInput: { CommandLine: "sleep 10" } })
+    const before = queueLookups
+    await runQueue.bridge.handleSteer(runQueue.sessionID, "q1")
+    await new Promise(r => setTimeout(r, 35))
+    expect(queueLookups).toBe(before)
+    expect(runQueue.turn.steerBackgroundCheckTimer).toBeUndefined()
+  } finally {
+    await runQueue.cleanup()
+  }
+})
+
+test("native steer respects blocking permissions, sibling MCP calls, waitForRelayDrain races, and wakes queuedInput once unblocked", async () => {
+  // 1. Second steer during standalone permission stays deferred on agy >= 1.5.0; Stop still cancels.
+  const allow1 = deferred()
+  const runPerm = await startTurn({
+    agentVersion: "1.6.4",
+    permissionAssert: () => Effect.promise(() => allow1.promise),
+  })
+  try {
+    const approval = runPerm.permission("run_command")
+    await runPerm.bridge.handleSteer(runPerm.sessionID, "s1")
+    await runPerm.bridge.handleSteer(runPerm.sessionID, "s2")
+    expect(runPerm.proc.cancelCalls).toEqual([])
+    expect(runPerm.turn.controller).toBeDefined()
+    allow1.resolve()
+    expect(await approval).toEqual({ outcome: "selected", optionId: "allow" })
+    const parts = await readParts(runPerm.stream)
+    expect(runPerm.proc.cancelCalls).toEqual([])
+    expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steered" } })
+  } finally {
+    allow1.resolve()
+    await runPerm.cleanup()
+  }
+
+  // 2. Trailing steer at relay boundary with sibling queued MCP call does not cancel or abort sibling.
+  const runSibling = await startTurn({ agentVersion: "1.6.4" })
+  try {
+    runSibling.emit({ sessionUpdate: "tool_call", toolCallId: "r1", name: "mcp_oc_execute", status: "in_progress" })
+    const { replies, resume } = await relayStep(runSibling)
+    const sibling = runSibling.relay()
+    const next = await resume("Also do X")
+    expect((await replies[0]).isError).toBe(false)
+    expect(runSibling.proc.cancelCalls).toEqual([])
+    // Sibling MCP call is still pending (not aborted) and prompt2 has not jumped ahead of it.
+    expect(runSibling.turn.pendingMcpCalls.size).toBe(1)
+    expect(runSibling.proc.promptCalls).toHaveLength(1)
+    runSibling.emit({ sessionUpdate: "tool_call_update", toolCallId: "r1", status: "completed" })
+    // Flush sibling call and return its result -> now native steer fires!
+    const step2Parts = await readParts(next.stream)
+    const sibCall = step2Parts.find(p => p.type === "tool-call" && !p.providerExecuted)!
+    expect(sibCall).toBeDefined()
+    const prompt2 = deferred<AcpPromptResult>()
+    const send = spyOn(runSibling.proc, "prompt").mockImplementationOnce(() => prompt2.promise)
+    const step3 = await runSibling.model.doStream({
+      headers: runSibling.headers,
+      prompt: [
+        runSibling.user,
+        { role: "user", content: [{ type: "text", text: "Also do X" }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: sibCall.toolCallId, toolName: "execute", output: { type: "text", value: "sib-ok" } }] },
+      ],
+    })
+    expect(await sibling).toEqual({ content: [{ type: "text", text: "sib-ok" }], isError: false })
+    await waitUntil(() => send.mock.calls.length === 1)
+    expect(send.mock.calls[0][1]).toEqual([{ type: "text", text: "Also do X" }])
+    expect(runSibling.proc.cancelCalls).toEqual([])
+    prompt2.resolve({ stopReason: "end_turn" })
+    await readParts(step3.stream)
+  } finally {
+    await runSibling.cleanup()
+  }
+
+  // 3. Permission arriving during waitForRelayDrain defers native steer until approval finishes, then wakes queuedInput!
+  const allow2 = deferred()
+  const runDrainRace = await startTurn({
+    agentVersion: "1.6.4",
+    permissionAssert: () => Effect.promise(() => allow2.promise),
+  })
+  try {
+    runDrainRace.emit({ sessionUpdate: "tool_call", toolCallId: "r-race", name: "mcp_oc_execute", status: "in_progress" })
+    const { replies, resume } = await relayStep(runDrainRace)
+    const prompt2 = deferred<AcpPromptResult>()
+    const send = spyOn(runDrainRace.proc, "prompt").mockImplementationOnce(() => prompt2.promise)
+    const resuming = resume("After permission")
+    await replies[0]
+    // Permission arrives while waitForRelayDrain is waiting for r-race to complete!
+    const approval = runDrainRace.permission("run_command")
+    runDrainRace.emit({ sessionUpdate: "tool_call_update", toolCallId: "r-race", status: "completed" })
+    const { stream } = await resuming
+    await new Promise<void>(r => setImmediate(r))
+    // Must NOT dispatch prompt2 while permission is still pending.
+    expect(send).not.toHaveBeenCalled()
+    allow2.resolve()
+    expect(await approval).toEqual({ outcome: "selected", optionId: "allow" })
+    // Once approval finishes, promoted queuedInput wakes and dispatches natively!
+    await waitUntil(() => send.mock.calls.length === 1)
+    expect(send.mock.calls[0][1]).toEqual([{ type: "text", text: "After permission" }])
+    expect(runDrainRace.proc.cancelCalls).toEqual([])
+    prompt2.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+  } finally {
+    allow2.resolve()
+    await runDrainRace.cleanup()
+  }
+
+  // 4. Partial parallel relay batch wakes promoted queuedInput when the late tool result arrives via handleToolResult.
+  const runPartial = await startTurn({ agentVersion: "1.6.4" })
+  try {
+    const { ids, replies, resume } = await relayStep(runPartial, 2)
+    const prompt2 = deferred<AcpPromptResult>()
+    const send = spyOn(runPartial.proc, "prompt").mockImplementationOnce(() => prompt2.promise)
+    const { stream } = await resume("Parallel steer")
+    expect((await replies[0]).isError).toBe(false)
+    expect(send).not.toHaveBeenCalled()
+    runPartial.bridge.handleToolResult(runPartial.sessionID, ids[1], { content: [{ type: "text", text: "second" }] }, false)
+    expect((await replies[1]).isError).toBe(false)
+    await waitUntil(() => send.mock.calls.length === 1)
+    expect(send.mock.calls[0][1]).toEqual([{ type: "text", text: "Parallel steer" }])
+    prompt2.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+  } finally {
+    await runPartial.cleanup()
+  }
+})
+
+test("steers arriving during awaitingSteer handle missing origins, unpromoted 2nd steers, and promptSettled cleanly", async () => {
+  // 1. Missing origins clears pendingSteers so no spurious re-yield cancels prompt2 on idle.
+  const runNoOrigin = await startTurn({ pure: true, agentVersion: "1.6.4" })
+  try {
+    await runNoOrigin.bridge.handleSteer(runNoOrigin.sessionID, "s1")
+    await readParts(runNoOrigin.stream)
+    // 2nd steer arrives while awaitingSteer is true.
+    await runNoOrigin.bridge.handleSteer(runNoOrigin.sessionID, "s2")
+    expect(runNoOrigin.turn.pendingSteers.has("s2")).toBe(true)
+
+    const prompt2 = deferred<AcpPromptResult>()
+    const send = spyOn(runNoOrigin.proc, "prompt").mockImplementationOnce(() => prompt2.promise)
+    // Direct SDK call without antigravityAcpInput origins promotes active user input.
+    const { stream: s2 } = await runNoOrigin.model.doStream({
+      headers: runNoOrigin.headers,
+      prompt: [runNoOrigin.user, { role: "user", content: [{ type: "text", text: "Combined" }] }],
+    })
+    await waitUntil(() => send.mock.calls.length === 1)
+    expect(send.mock.calls[0][1]).toEqual([{ type: "text", text: "Combined" }])
+    await new Promise<void>(r => setImmediate(r))
+    // Must NOT have spuriously closed Step 2!
+    expect(runNoOrigin.turn.controller).toBeDefined()
+    expect(runNoOrigin.turn.pendingSteers.size).toBe(0)
+    prompt2.resolve({ stopReason: "end_turn" })
+    await readParts(s2)
+  } finally {
+    await runNoOrigin.cleanup()
+  }
+
+  // 2. With origins, an unpromoted 2nd steer survives Step 2 and yields cleanly for Step 3.
+  const runWithOrigin = await startTurn({ pure: true, userID: "orig", agentVersion: "1.6.4" })
+  try {
+    await runWithOrigin.bridge.handleSteer(runWithOrigin.sessionID, "s1")
+    await readParts(runWithOrigin.stream)
+    await runWithOrigin.bridge.handleSteer(runWithOrigin.sessionID, "s2")
+    const s1Msg = { role: "user" as const, id: "s1", content: [{ type: "text" as const, text: "First" }] }
+    const s2Msg = { role: "user" as const, id: "s2", content: [{ type: "text" as const, text: "Second" }] }
+    runWithOrigin.ctx.session.context = () => Effect.succeed([{ id: "s1", type: "user", text: "First" }])
+    const p2 = deferred<AcpPromptResult>()
+    const p3 = deferred<AcpPromptResult>()
+    const sent: Array<readonly any[]> = []
+    spyOn(runWithOrigin.proc, "prompt").mockImplementation((_, blocks) => {
+      sent.push(blocks)
+      return sent.length === 1 ? p2.promise : p3.promise
+    })
+    const m2 = [{ ...runWithOrigin.user, id: "orig" }, s1Msg]
+    const { stream: stream2 } = await runWithOrigin.model.doStream({
+      headers: runWithOrigin.headers,
+      prompt: m2,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m2, runWithOrigin.sessionID) } },
+    })
+    // Step 2 MUST yield for surviving s2 without racing a standalone prompt(s1) first!
+    const parts2 = await readParts(stream2)
+    expect(parts2.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "steered" } })
+    expect(sent).toHaveLength(0)
+
+    runWithOrigin.ctx.session.context = () => Effect.succeed([
+      { id: "s1", type: "user", text: "First" },
+      { id: "s2", type: "user", text: "Second" },
+    ])
+    const m3 = [{ ...runWithOrigin.user, id: "orig" }, s1Msg, s2Msg]
+    const { stream: stream3 } = await runWithOrigin.model.doStream({
+      headers: runWithOrigin.headers,
+      prompt: m3,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m3, runWithOrigin.sessionID) } },
+    })
+    await waitUntil(() => sent.length === 1)
+    expect(sent).toHaveLength(1)
+    const combined = sent[0].map((b) => b.text).join("")
+    expect(combined).toContain("First")
+    expect(combined).toContain("Second")
+    p2.resolve({ stopReason: "end_turn" })
+    await readParts(stream3)
+    expect(runWithOrigin.proc.cancelCalls).toEqual([])
+  } finally {
+    await runWithOrigin.cleanup()
+  }
+
+  // 2b. Anonymous steer token ("") in pendingSteers is retired when Step 2 arrives with normal origins.
+  const runAnon = await startTurn({ pure: true, userID: "orig", agentVersion: "1.6.4" })
+  try {
+    runAnon.emit({ sessionUpdate: "tool_call", toolCallId: "t-anon", name: "read_file", status: "in_progress", rawInput: { Path: "a" } })
+    await runAnon.bridge.handleSteer(runAnon.sessionID)
+    expect(runAnon.turn.pendingSteers.has("")).toBe(true)
+    runAnon.emit({ sessionUpdate: "tool_call_update", toolCallId: "t-anon", status: "completed" })
+    await readParts(runAnon.stream)
+    // Re-add an anonymous steer while awaitingSteer (e.g. inbox event without inboxID).
+    await runAnon.bridge.handleSteer(runAnon.sessionID)
+    runAnon.turn.pendingSteers.add("")
+
+    const p2 = deferred<AcpPromptResult>()
+    const send = spyOn(runAnon.proc, "prompt").mockImplementationOnce(() => p2.promise)
+    const u1 = { role: "user" as const, id: "u-anon", content: [{ type: "text" as const, text: "Follow up" }] }
+    runAnon.ctx.session.context = () => Effect.succeed([{ id: "u-anon", type: "user", text: "Follow up" }])
+    const m2 = [{ ...runAnon.user, id: "orig" }, u1]
+    const { stream: stream2 } = await runAnon.model.doStream({
+      headers: runAnon.headers,
+      prompt: m2,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m2, runAnon.sessionID) } },
+    })
+    await waitUntil(() => send.mock.calls.length === 1)
+    expect(runAnon.turn.pendingSteers.size).toBe(0)
+    await new Promise<void>(r => setImmediate(r))
+    // Must stay attached (NOT spuriously re-yield on stale "").
+    expect(runAnon.turn.awaitingSteer).toBe(false)
+    p2.resolve({ stopReason: "end_turn" })
+    const parts2 = await readParts(stream2)
+    expect(parts2.at(-1)).toMatchObject({ type: "finish", finishReason: { raw: "end_turn" } })
+    expect(runAnon.proc.cancelCalls).toEqual([])
+  } finally {
+    await runAnon.cleanup()
+  }
+
+  // 3. 2nd steer arriving after prompt1 settles during awaitingSteer is retained in pendingSteers;
+  //    when Step 2 delivers s1 without sending it to agy, finalizeTurnStop skips forkCheckpoint/forkPoint.
+  const runSettled = await startTurn({ pure: true, userID: "orig", agentVersion: "1.6.4" })
+  try {
+    await runSettled.bridge.handleSteer(runSettled.sessionID, "s1")
+    await readParts(runSettled.stream)
+    runSettled.emit({ sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "Part 1 done" } })
+    runSettled.prompt.resolve({ stopReason: "end_turn" })
+    await waitUntil(() => runSettled.turn.promptSettled)
+    await runSettled.bridge.handleSteer(runSettled.sessionID, "s2")
+    expect(runSettled.turn.pendingSteers.has("s2")).toBe(true)
+
+    const s1Msg = { role: "user" as const, id: "s1", content: [{ type: "text" as const, text: "First unsent" }] }
+    runSettled.ctx.session.context = () => Effect.succeed([{ id: "s1", type: "user", text: "First unsent" }])
+    const m2 = [{ ...runSettled.user, id: "orig" }, s1Msg]
+    const send = spyOn(runSettled.proc, "prompt")
+    const { stream: stream2 } = await runSettled.model.doStream({
+      headers: runSettled.headers,
+      prompt: m2,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m2, runSettled.sessionID) } },
+    })
+    const parts2 = await readParts(stream2)
+    const finish2 = parts2.at(-1)
+    expect(send).not.toHaveBeenCalled()
+    expect(finish2).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "steered" } })
+    expect(finish2?.providerMetadata?.[ACP_PROVIDER_ID]?.forkCheckpoint).toBeUndefined()
+    expect(finish2?.providerMetadata?.[ACP_PROVIDER_ID]?.forkPoint).toBeUndefined()
+    expect(runSettled.session.completedAcpTurn).toBeUndefined()
+    expect(runSettled.session.steeredInput?.input.active.map((m) => m.content)).toEqual([s1Msg.content])
+  } finally {
+    await runSettled.cleanup()
+  }
+})
+
+test("model switch during native steer defers cleanly without chopping open text, then updates activeModelID for subsequent native steers", async () => {
+  const allowMid = deferred()
+  const run = await startTurn({
+    pure: true,
+    userID: "orig",
+    agentVersion: "1.6.4",
+    permissionAssert: () => Effect.promise(() => allowMid.promise),
+  })
+  try {
+    await run.bridge.handleSteer(run.sessionID, "switch-1")
+    await readParts(run.stream)
+
+    const p2 = deferred<AcpPromptResult>()
+    const p3 = deferred<AcpPromptResult>()
+    const sent: Array<readonly any[]> = []
+    spyOn(run.proc, "prompt").mockImplementation((_, blocks) => {
+      sent.push(blocks)
+      return sent.length === 1 ? p2.promise : p3.promise
+    })
+
+    const claude = run.bridge.createLanguageModel("claude-sonnet-5-5")
+    const switchMsg = { role: "user" as const, id: "switch-1", content: [{ type: "text" as const, text: "Use Claude" }] }
+    run.ctx.session.context = () => Effect.succeed([{ id: "switch-1", type: "user", text: "Use Claude" }])
+    const m1 = [{ ...run.user, id: "orig" }, switchMsg]
+    const { stream: s2 } = await claude.doStream({
+      headers: run.headers,
+      prompt: m1,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m1, run.sessionID) } },
+    })
+    // Model changed: prompt1 stays running and no prompt2 yet.
+    await new Promise<void>(r => setImmediate(r))
+    expect(sent).toHaveLength(0)
+
+    // Streaming text across deferred steer wakeups on prompt1 must NOT chop the open text block.
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Still on Gemini" } })
+    const openBefore = run.turn.openTextId
+    expect(openBefore).toBeDefined()
+    run.turn.resumeRelay?.(true)
+    const approval = run.permission("run_command")
+    await waitUntil(() => run.turn.pendingPermissionCancels.size === 1)
+    allowMid.resolve()
+    expect(await approval).toEqual({ outcome: "selected", optionId: "allow" })
+    await new Promise<void>(r => setImmediate(r))
+    expect(run.turn.openTextId).toBe(openBefore)
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: " continuing" } })
+    expect(run.turn.openTextId).toBe(openBefore)
+    expect(sent).toHaveLength(0)
+
+    // Once prompt1 settles, model switches to claude-sonnet-5-5 and dispatches prompt2.
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await waitUntil(() => sent.length === 1)
+    expect(sent[0]).toEqual(switchMsg.content)
+    expect(run.turn.activeModelID).toBe("claude-sonnet-5-5")
+
+    // A subsequent steer staying on claude-sonnet-5-5 now steers NATIVELY right away!
+    await run.bridge.handleSteer(run.sessionID, "stay-claude")
+    await readParts(s2)
+    const stayMsg = { role: "user" as const, id: "stay-claude", content: [{ type: "text" as const, text: "Stay on Claude" }] }
+    run.ctx.session.context = () => Effect.succeed([
+      { id: "switch-1", type: "user", text: "Use Claude" },
+      { id: "stay-claude", type: "user", text: "Stay on Claude" },
+    ])
+    const m2 = [{ ...run.user, id: "orig" }, switchMsg, stayMsg]
+    const { stream: s3 } = await claude.doStream({
+      headers: run.headers,
+      prompt: m2,
+      providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(m2, run.sessionID) } },
+    })
+    await waitUntil(() => sent.length === 2)
+    expect(sent[1]).toEqual(stayMsg.content)
+    expect(run.proc.cancelCalls).toEqual([])
+    p2.resolve({ stopReason: "end_turn" })
+    p3.resolve({ stopReason: "end_turn" })
+    await readParts(s3)
+  } finally {
+    allowMid.resolve()
+    await run.cleanup()
+  }
+})
+
+test("empty steered handoff preserves attachments and sentHandoff; provider switch and idle clean up awaitingSteer safely", async () => {
+  // 1. Empty steered handoff after a prior OpenAI turn does NOT false-positive as a provider switch,
+  //    keeps Turn 1 alive (preserving User1's image), and keeps sentHandoff=true (no leaked forkCheckpoint).
+  const userWithImg: LanguageModelV3Prompt[number] = {
+    role: "user",
+    content: [
+      { type: "text", text: "Inspect image" },
+      { type: "file", mediaType: "image/png", data: new Uint8Array([1, 2, 3]) },
+    ],
+  }
+  const userWithImgOrigin = {
+    role: "user" as const,
+    id: "u1",
+    content: [
+      { type: "text" as const, text: "Inspect image" },
+      { type: "media" as const, media: { mediaType: "image/png", source: { type: "base64" as const, data: "AQID" } } },
+    ],
+  }
+  const initialPrompt: LanguageModelV3Prompt = [
+    { role: "user", content: [{ type: "text", text: "Old ask" }] },
+    { role: "assistant", content: [{ type: "text", text: "OpenAI answer" }] },
+    userWithImg,
+  ]
+  const initialOrigins = [
+    { role: "user", content: [{ type: "text", text: "Old ask" }] },
+    { role: "assistant", content: [{ type: "text", text: "OpenAI answer" }] },
+    userWithImgOrigin,
+  ] as any
+  const runHandoff = await startTurn({ pure: true, agentVersion: "1.6.4", initialPrompt, initialOrigins })
+  try {
+    expect(runHandoff.turn.sentHandoff).toBe(true)
+    runHandoff.emit({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Looking at image..." } })
+    await runHandoff.bridge.handleSteer(runHandoff.sessionID, "u2")
+    await readParts(runHandoff.stream)
+    expect(runHandoff.proc.cancelCalls).toEqual([])
+
+    const p2 = deferred<AcpPromptResult>()
+    const send = spyOn(runHandoff.proc, "prompt").mockImplementationOnce(() => p2.promise)
+    const u2 = { role: "user" as const, id: "u2", content: [{ type: "text" as const, text: "Check top left" }] }
+    runHandoff.ctx.session.context = () => Effect.succeed([
+      { id: "asst0", type: "assistant", model: { providerID: "openai", id: "gpt-5" }, content: [{ type: "text", text: "OpenAI answer" }], finish: "stop" },
+      { id: "u1", type: "user", text: "Inspect image" },
+      { id: "asst1", type: "assistant", model: { providerID: ACP_PROVIDER_ID, id: "gemini-4-neon" }, content: [{ type: "reasoning", text: "Looking at image..." }], rawFinish: "steered", finish: "tool-calls" },
+      { id: "u2", type: "user", text: "Check top left" },
+    ])
+    const step2Prompt = [...initialPrompt, u2]
+    const { stream: s2 } = await runHandoff.model.doStream({
+      headers: runHandoff.headers,
+      prompt: step2Prompt,
+      providerOptions: {
+        [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins([...initialOrigins, u2], runHandoff.sessionID) },
+      },
+    })
+    await waitUntil(() => send.mock.calls.length === 1)
+    // Must reuse live Turn 1 without cancelling or re-running handoff!
+    expect(runHandoff.proc.cancelCalls).toEqual([])
+    expect(runHandoff.proc.newSessionCalls).toHaveLength(1)
+    expect(send.mock.calls[0][1]).toEqual(u2.content)
+    // sentHandoff remains true -> finalizeTurnStop must NOT emit forkCheckpoint!
+    runHandoff.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } })
+    p2.resolve({ stopReason: "end_turn" })
+    const parts2 = await readParts(s2)
+    expect(parts2.at(-1)?.providerMetadata?.[ACP_PROVIDER_ID]?.forkCheckpoint).toBeUndefined()
+  } finally {
+    await runHandoff.cleanup()
+  }
+
+  // 2. clearCompletedAcpTurn immediately interrupts an awaitingSteer turn when a non-ACP provider takes over.
+  const runSwitch = await startTurn({ pure: true, agentVersion: "1.6.4" })
+  try {
+    await runSwitch.bridge.handleSteer(runSwitch.sessionID, "s1")
+    await readParts(runSwitch.stream)
+    expect(runSwitch.proc.cancelCalls).toEqual([])
+    runSwitch.bridge.clearCompletedAcpTurn(runSwitch.sessionID)
+    await waitUntil(() => runSwitch.proc.cancelCalls.length === 1)
+    expect(runSwitch.session.activeTurn).toBeUndefined()
+    expect(runSwitch.session.compaction?.foreign).toBe(true)
+  } finally {
+    await runSwitch.cleanup()
+  }
+
+  // 3. handleSessionIdle cleans up orphaned awaitingSteer (and disposes subagentWatcher) without racing foregroundTurnCount > 0.
+  const runIdle = await startTurn({ pure: true, agentVersion: "1.6.4" })
+  try {
+    let watcherDisposed = false
+    runIdle.turn.subagentWatcher = { pause: () => {}, resume: () => {}, dispose: () => { watcherDisposed = true } } as any
+    await runIdle.bridge.handleSteer(runIdle.sessionID, "s1")
+    await readParts(runIdle.stream)
+
+    // Simulated in-flight Step 2 doStream() -> must NOT interrupt!
+    runIdle.session.foregroundTurnCount = 1
+    await runIdle.bridge.handleSessionIdle(runIdle.sessionID, [])
+    expect(runIdle.proc.cancelCalls).toEqual([])
+    expect(runIdle.session.activeTurn).toBe(runIdle.turn)
+    expect(watcherDisposed).toBe(false)
+
+    // Once foregroundTurnCount drops to 0 and session goes idle -> interrupts & disposes watcher.
+    runIdle.session.foregroundTurnCount = 0
+    await runIdle.bridge.handleSessionIdle(runIdle.sessionID, [])
+    expect(runIdle.proc.cancelCalls).toEqual([runIdle.turn.acpSessionId])
+    expect(runIdle.session.activeTurn).toBeUndefined()
+    expect(watcherDisposed).toBe(true)
+  } finally {
+    await runIdle.cleanup()
+  }
+
+  // 4. handleSessionIdle on an already-settled orphaned awaitingSteer cleans up without cancelling and flushes deferred /compact.
+  const runIdleSettled = await startTurn({ pure: true, agentVersion: "1.6.4" })
+  try {
+    let watcherDisposed = false
+    runIdleSettled.turn.subagentWatcher = { pause: () => {}, resume: () => {}, dispose: () => { watcherDisposed = true } } as any
+    await runIdleSettled.bridge.handleSteer(runIdleSettled.sessionID, "s1")
+    await readParts(runIdleSettled.stream)
+    runIdleSettled.prompt.resolve({ stopReason: "end_turn" })
+    await waitUntil(() => runIdleSettled.turn.promptSettled)
+    runIdleSettled.session.pendingNativeCompact = runIdleSettled.turn.acpSessionId
+    const compactPrompt = spyOn(runIdleSettled.proc, "prompt").mockResolvedValueOnce({ stopReason: "end_turn" })
+
+    await runIdleSettled.bridge.handleSessionIdle(runIdleSettled.sessionID, [])
+    await waitUntil(() => compactPrompt.mock.calls.length === 1)
+    expect(runIdleSettled.proc.cancelCalls).toEqual([])
+    expect(runIdleSettled.session.activeTurn).toBeUndefined()
+    expect(watcherDisposed).toBe(true)
+    expect(compactPrompt.mock.calls[0][1]).toEqual([{ type: "text", text: "/compact" }])
+  } finally {
+    await runIdleSettled.cleanup()
+  }
+})
+
+test("prependQueuedInput preserves per-message steerability so deleting the user message never lets a synthetic notice steer", async () => {
+  const run = await startTurn({ agentVersion: "1.6.4" })
+  try {
+    const syn = { role: "user" as const, id: "syn-1", content: [{ type: "text" as const, text: "Background note" }] }
+    const usr = { role: "user" as const, id: "usr-1", content: [{ type: "text" as const, text: "Human steer" }] }
+    run.ctx.session.context = () => Effect.succeed([
+      { id: "syn-1", type: "synthetic", text: "Background note" },
+      { id: "usr-1", type: "user", text: "Human steer" },
+    ])
+    const prior = await run.bridge["prependQueuedInput"](
+      {
+        prompt: [
+          syn,
+          { role: "assistant", content: [{ type: "text", text: "step" }] },
+        ],
+        active: [],
+        activeUserCount: 0,
+        hasHistory: true,
+        canSteer: false,
+        steerable: new Set(),
+        syntheticRestart: false,
+        inputsById: new Map(),
+      },
+      {
+        prompt: [syn, usr],
+        active: [syn, usr],
+        activeUserCount: 2,
+        hasHistory: false,
+        canSteer: true,
+        steerable: new Set([usr]),
+        syntheticRestart: false,
+        inputsById: new Map([["syn-1", syn], ["usr-1", usr]]),
+      },
+    )
+    // Only syn survived in history (usr was deleted by a host hook) -> canSteer MUST be false!
+    expect(prior.active).toEqual([syn])
+    expect(prior.canSteer).toBe(false)
+  } finally {
+    await run.cleanup()
+  }
+})
+
+const followUp = (id: string, text = id) => ({ role: "user" as const, id, content: [{ type: "text" as const, text }] })
+
+async function nativeStep(run: Awaited<ReturnType<typeof startTurn>>, ids: string[], model = run.model) {
+  const messages = [{ ...run.user, id: "orig" }, ...ids.map(id => followUp(id))]
+  run.ctx.session.context = () => Effect.succeed(ids.map(id => ({ type: "user", id, text: id })))
+  return model.doStream({ headers: run.headers, prompt: messages, providerOptions: {
+    [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(messages, run.sessionID) },
+  } })
+}
+
+async function steerWhileThinking(extra: Parameters<typeof startTurn>[0] = {}) {
+  const run = await startTurn({ userID: "orig", agentVersion: "1.6.4", ...extra })
+  await run.bridge.handleSteer(run.sessionID, "s1")
+  await readParts(run.stream)
+  return run
+}
+
+test("a delayed inbox lookup cannot re-yield a promoted native steer before inbox.delivered", async () => {
+  const run = await steerWhileThinking()
+  const read = deferred<never[]>()
+  try {
+    run.ctx.session.context = () => Effect.promise(() => read.promise)
+    const check = run.bridge.handleSteer(run.sessionID, "s2")
+    const { stream } = await nativeStep(run, ["s1", "s2"])
+    await waitUntil(() => run.proc.promptCalls.length === 2)
+    read.resolve([])
+    await check
+    run.bridge.clearStartupSteer(run.sessionID, "s2")
+    await run.bridge.handleSessionIdle(run.sessionID)
+    expect(run.proc.cancelCalls).toBeEmpty()
+    expect(run.turn.controller).toBeDefined()
+    expect(run.proc.promptCalls[1].blocks.map(b => b.text.trim())).toEqual(["s1", "s2"])
+    run.prompt.resolve({ stopReason: "end_turn" })
+    expect((await readParts(stream)).at(-1)?.finishReason.raw).toBe("end_turn")
+  } finally { read.resolve([]); await run.cleanup() }
+})
+
+test.each(["stop", "finish"])("a rejected native steer keeps the original RPC controllable through %s", async action => {
+  const run = await steerWhileThinking()
+  try {
+    const send = spyOn(run.proc, "prompt").mockRejectedValueOnce(Object.assign(new Error("Invalid prompt"), { acpCode: -32602 }))
+    const { stream } = await nativeStep(run, ["s1"])
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(run.session.activeTurn === run.turn).toBe(true)
+    expect(run.session.settlingPrompt).toBeDefined()
+    expect(run.proc.cancelCalls).toBeEmpty()
+    if (action === "stop") await run.bridge.handleInterrupt(run.sessionID)
+    else run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "original answer" } })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    const parts = await readParts(stream)
+    const text = parts.filter(p => p.type === "text-delta").map(p => p.delta).join("")
+    expect(text).toMatch(/resend/i)
+    if (action === "finish") expect(text).toContain("original answer")
+    expect(parts.at(-1)?.type).toBe(action === "finish" ? "finish" : "error")
+    expect(parts.at(-1)?.providerMetadata?.[ACP_PROVIDER_ID]?.forkCheckpoint).toBeUndefined()
+    expect(run.proc.cancelCalls).toHaveLength(action === "stop" ? 1 : 0)
+    expect(send).toHaveBeenCalledTimes(1)
+  } finally { await run.cleanup() }
+})
+
+test.each([429, 403])("a superseded native prompt reporting %i trips the owning breaker", async code => {
+  const run = await steerWhileThinking()
+  const next = deferred<AcpPromptResult>()
+  try {
+    const send = spyOn(run.proc, "prompt").mockImplementationOnce(() => next.promise)
+    const { stream } = await nativeStep(run, ["s1"])
+    await waitUntil(() => send.mock.calls.length === 1)
+    run.prompt.reject(new Error(`upstream (code ${code})`))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(run.bridge.isCircuitOpenForModel(run.model.modelId)).toBe(true)
+    expect(run.bridge.isCircuitOpenForModel("claude-sonnet-5-5")).toBe(code === 403)
+    expect((await readParts(stream)).at(-1)?.finishReason.raw).toBe(code === 403 ? "api_error_halted" : "quota_cooldown")
+  } finally { next.resolve({ stopReason: "cancelled" }); await run.cleanup() }
+})
+
+test("a structured ACP step survives missing SDK provider metadata during steer", async () => {
+  const run = await startTurn({ userID: "orig", agentVersion: "1.6.4" })
+  try {
+    const text = "progress"
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+    await run.bridge.handleSteer(run.sessionID, "s1")
+    await readParts(run.stream)
+    run.setOnCancel(() => run.prompt.resolve({ stopReason: "cancelled" }))
+    const content = [{ type: "text" as const, text }]
+    run.ctx.session.context = () => Effect.succeed([
+      { type: "assistant", id: "a1", model: { providerID: ACP_PROVIDER_ID }, rawFinish: "steered", content },
+      { type: "user", id: "s1", text: "s1" },
+    ])
+    await run.bridge.preparePromptInputs(run.sessionID)
+    const messages = [{ ...run.user, id: "orig" }, { role: "assistant" as const, id: "a1", content }, followUp("s1")]
+    const { stream } = await run.model.doStream({ headers: run.headers, prompt: messages, providerOptions: {
+      [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(messages, run.sessionID) },
+    } })
+    await waitUntil(() => run.proc.promptCalls.length === 2)
+    expect(run.proc.cancelCalls).toBeEmpty()
+    expect(run.proc.newSessionCalls).toHaveLength(1)
+    expect(run.proc.promptCalls[1].blocks).toEqual(followUp("s1").content)
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+  } finally { await run.cleanup() }
+})
+
+test.each(["removed", "kept", "removed without origins", "kept without origins"])("a queued user with identical historical text follows the final relay step: %s", async scenario => {
+  const removed = scenario.startsWith("removed")
+  const sdkOnly = scenario.endsWith("without origins")
+  const run = await startTurn({ userID: "orig", agentVersion: "1.6.4" })
+  try {
+    const { ids, replies, resume } = await relayStep(run)
+    const sibling = run.relay()
+    const follow = followUp("new", "Use a tool")
+    run.ctx.session.context = () => Effect.succeed([{ type: "user", id: "new", text: "Use a tool" }])
+    const next = await resume("Use a tool", { hook: sdkOnly ? undefined : [follow] })
+    await replies[0]
+    const call = (await readParts(next.stream)).find(p => p.type === "tool-call")!
+    const result = (id: string) => ({ role: "tool" as const, content: [{ type: "tool-result" as const,
+      toolCallId: id, toolName: "execute", output: { type: "text" as const, value: "ok" } }] })
+    const hook = [{ ...run.user, id: "orig" }, ...ids.map(id => ({ role: "tool", content: [{ type: "tool-result", id,
+      name: "execute", result: { type: "text", value: "ok" } }] })), follow,
+      { role: "tool", content: [{ type: "tool-result", id: call.toolCallId, name: "execute", result: { type: "text", value: "ok" } }] }]
+    const { stream } = await run.model.doStream({ headers: run.headers,
+      prompt: [run.user, result(ids[0]), ...(removed ? [] : [run.user]), result(call.toolCallId)],
+      providerOptions: sdkOnly ? undefined : { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(hook as any, run.sessionID) } },
+    })
+    await sibling
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+    expect(run.proc.promptCalls).toHaveLength(removed ? 1 : 2)
+    if (!removed) expect(run.proc.promptCalls[1].blocks).toEqual(follow.content)
+  } finally { await run.cleanup() }
+})
+
+test("Stop during setModel cannot overwrite the next turn on the same ACP session", async () => {
+  const run = await steerWhileThinking()
+  const setting = deferred<void>()
+  const next = deferred<AcpPromptResult>()
+  try {
+    const set = spyOn(run.proc, "setModel").mockImplementationOnce(() => setting.promise)
+    const { stream } = await nativeStep(run, ["s1"], run.bridge.createLanguageModel("claude-sonnet-5-5"))
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await waitUntil(() => set.mock.calls.length === 1)
+    await run.bridge.handleInterrupt(run.sessionID)
+    await readParts(stream)
+    const send = spyOn(run.proc, "prompt").mockImplementation(() => next.promise)
+    const replacement = nativeStep(run, ["new"])
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(send).not.toHaveBeenCalled()
+    setting.resolve()
+    const current = await replacement
+    expect(run.session.activeTurn?.activeModelID).toBe(run.model.modelId)
+    expect(set.mock.calls.at(-1)?.[1]).toBe(run.model.modelId)
+    await run.bridge.handleSteer(run.sessionID, "more")
+    await readParts(current.stream)
+    const last = await nativeStep(run, ["new", "more"])
+    await waitUntil(() => send.mock.calls.length === 2)
+    expect(send.mock.calls[1][1]).toEqual(followUp("more").content)
+    next.resolve({ stopReason: "end_turn" })
+    await readParts(last.stream)
+  } finally { setting.resolve(); next.resolve({ stopReason: "end_turn" }); await run.cleanup() }
+})
+
+test("a command starting during native prompt preparation still wakes steer on detachment", async () => {
+  let hold = false, background = false
+  const read = deferred<[]>()
+  const started = deferred()
+  const run = await steerWhileThinking({ backgroundCommandPollMs: 10, readToolStep: () => ({ background }),
+    liveEntries: async () => { if (!hold) return []; started.resolve(); return read.promise },
+  })
+  try {
+    hold = true
+    run.bridge.markApiInstructionsDirty(run.sessionID)
+    const { stream } = await nativeStep(run, ["s1"])
+    await started.promise
+    run.emit({ sessionUpdate: "tool_call", toolCallId: "late", name: "run_command", status: "in_progress", rawInput: { CommandLine: "dev" } })
+    read.resolve([])
+    await waitUntil(() => !!run.turn.steerBackgroundCheckTimer)
+    expect(run.proc.promptCalls).toHaveLength(1)
+    background = true
+    await waitUntil(() => run.proc.promptCalls.length === 2)
+    expect(run.proc.promptCalls[1].blocks).toEqual(followUp("s1").content)
+    expect(run.turn.steerBackgroundCheckTimer).toBeUndefined()
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+  } finally { read.resolve([]); await run.cleanup() }
+})
+
+test("an ambiguous SDK-only steer asks for a resend without repeating the original action", async () => {
+  const run = await steerWhileThinking({ userID: undefined })
+  try {
+    const { stream } = await run.model.doStream({ headers: run.headers, prompt: [run.user] })
+    run.prompt.resolve({ stopReason: "end_turn" })
+    const parts = await readParts(stream)
+    expect(parts.filter(p => p.type === "text-delta").map(p => p.delta).join("")).toMatch(/resend/i)
+    expect(run.proc.promptCalls).toHaveLength(1)
+    expect(run.proc.cancelCalls).toBeEmpty()
+  } finally { await run.cleanup() }
+})
+
+test("a visible assistant separates an identical SDK-only follow-up from the earlier request", async () => {
+  const run = await steerWhileThinking({ userID: undefined })
+  try {
+    const { stream } = await run.model.doStream({ headers: run.headers, prompt: [run.user,
+      { role: "assistant", content: [{ type: "text", text: "progress", providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] }, run.user] })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(run.proc.promptCalls).toHaveLength(2)
+    expect(run.proc.promptCalls[1].blocks).toEqual(run.user.content)
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+  } finally { await run.cleanup() }
+})
+
+test("Stop waits for both native RPCs before replacement and ignores a late quota error", async () => {
+  const run = await steerWhileThinking()
+  const next = deferred<AcpPromptResult>()
+  const replacement = deferred<AcpPromptResult>()
+  try {
+    const send = spyOn(run.proc, "prompt").mockImplementationOnce(() => next.promise).mockImplementationOnce(() => replacement.promise)
+    const { stream } = await nativeStep(run, ["s1"])
+    await waitUntil(() => send.mock.calls.length === 1)
+    await run.bridge.handleInterrupt(run.sessionID)
+    next.resolve({ stopReason: "cancelled" })
+    await readParts(stream)
+    const starting = nativeStep(run, ["new"])
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(send).toHaveBeenCalledTimes(1)
+    run.prompt.reject(new Error("RESOURCE_EXHAUSTED (code 429)"))
+    const current = await starting
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(run.bridge.isCircuitOpen()).toBe(false)
+    expect(run.proc.cancelCalls).toHaveLength(1)
+    replacement.resolve({ stopReason: "end_turn" })
+    expect((await readParts(current.stream)).at(-1)?.finishReason.raw).toBe("end_turn")
+  } finally { next.resolve({ stopReason: "cancelled" }); replacement.resolve({ stopReason: "end_turn" }); await run.cleanup() }
+})
+
+test.each([true, false])("a rejected steer preserves completed output and earlier live requests (oldest still live: %s)", async live => {
+  const run = await steerWhileThinking()
+  const middle = deferred<AcpPromptResult>()
+  const last = deferred<AcpPromptResult>()
+  try {
+    const send = spyOn(run.proc, "prompt")
+    if (live) {
+      send.mockImplementationOnce(() => middle.promise)
+      const step = await nativeStep(run, ["s1"])
+      await waitUntil(() => send.mock.calls.length === 1)
+      await run.bridge.handleSteer(run.sessionID, "s2")
+      await readParts(step.stream)
+    }
+    send.mockImplementationOnce(() => last.promise)
+    const { stream } = await nativeStep(run, live ? ["s1", "s2"] : ["s1"])
+    await waitUntil(() => send.mock.calls.length === (live ? 2 : 1))
+    run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "previous result" } })
+    ;(live ? middle : run.prompt).resolve({ stopReason: "end_turn" })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    last.reject(Object.assign(new Error("steer rejected"), { acpCode: -32602 }))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    if (live) {
+      expect(run.session.activeTurn === run.turn).toBe(true)
+      run.prompt.resolve({ stopReason: "end_turn" })
+    }
+    const parts = await readParts(stream)
+    const text = parts.filter(p => p.type === "text-delta").map(p => p.delta).join("")
+    expect(text).toContain("previous result")
+    expect(text).toMatch(/resend/i)
+    expect(parts.at(-1)?.finishReason.raw).toBe("end_turn")
+    expect(run.session.completedAcpTurn).toBeUndefined()
+    expect(run.proc.cancelCalls).toBeEmpty()
+  } finally { await run.cleanup() }
+})
+
+test.each(["full", "trimmed", "filtered"])("model switch retains every queued user still in the %s SDK history", async scenario => {
+  const run = await startTurn({ agentVersion: "1.6.4", userID: "orig" })
+  const model = run.bridge.createLanguageModel("claude-sonnet-5-5")
+  const messages: any[] = [{ ...run.user, id: "orig" }]
+  try {
+    let stream = run.stream
+    for (const id of ["s1", "s2", "s3"]) {
+      const text = `progress ${id}`
+      run.emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+      await run.bridge.handleSteer(run.sessionID, id)
+      await readParts(stream)
+      messages.push({ role: "assistant", id: `a-${id}`, content: [{ type: "text", text }] }, followUp(id))
+      run.ctx.session.context = () => Effect.succeed(messages.map(m => ({ type: m.role, id: m.id, content: m.content,
+        text: m.content[0].text, model: { providerID: ACP_PROVIDER_ID } })))
+      const prompt = id !== "s3" ? messages : scenario === "trimmed" ? messages.slice(2)
+        : scenario === "filtered" ? messages.filter(m => m.id !== "s1") : messages
+      ;({ stream } = await model.doStream({ headers: run.headers, prompt,
+        providerOptions: { [ACP_PROVIDER_ID]: { antigravityAcpInput: capturePromptOrigins(messages, run.sessionID) } } }))
+    }
+    expect(run.proc.promptCalls).toHaveLength(1)
+    run.prompt.resolve({ stopReason: "end_turn" })
+    await readParts(stream)
+    expect(run.proc.promptCalls[1].blocks.map(b => b.text.trim())).toEqual(scenario === "filtered" ? ["s2", "s3"] : ["s1", "s2", "s3"])
+    expect(run.proc.cancelCalls).toBeEmpty()
+  } finally { await run.cleanup() }
 })

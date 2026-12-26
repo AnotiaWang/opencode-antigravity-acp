@@ -20,6 +20,7 @@ import {
   steeredFinishReason,
   type ActiveTurn,
   type BridgeSession,
+  type PromptUsage,
   type StreamedUsage,
 } from "./bridge-types.js"
 import {
@@ -209,20 +210,81 @@ export function hasPromptUsageMetrics(raw?: AcpPromptResult["usage"]): boolean {
 }
 
 /** Each session/prompt starts its own cumulative counters, even within one host turn. */
-export function beginPromptUsage(turn: ActiveTurn): void {
+export function beginPromptUsage(turn: ActiveTurn, previous?: PromptUsage): PromptUsage {
+  if (previous) previous.streamSnapshot = turn.streamedUsage?.snapshot
   if (turn.streamedUsage) turn.streamedUsage.snapshot = undefined
   turn.lastUsageUpdate = undefined
-  const { promptResult, consumedIntermediateUsage } = turn
-  if (!consumedIntermediateUsage || !promptResult?.usage) return
-  // Settle the previous RPC before mergePromptUsage replaces its input with the
-  // next window. Keep unreported output and SQLite's ownership of the cursor.
-  turn.promptResult = { ...promptResult, usage: subtractPromptUsage(promptResult.usage, consumedIntermediateUsage) }
-  turn.consumedIntermediateUsage = {}
+  const current: PromptUsage = {}
+  turn.promptUsages.push(current)
+  return current
+}
+
+export function recordPromptResultUsage(
+  turn: ActiveTurn,
+  prompt: PromptUsage,
+  usage: NonNullable<AcpPromptResult["usage"]>,
+  older: boolean,
+): void {
+  prompt.result = usage
+  turn.promptResult = {
+    stopReason: turn.promptResult?.stopReason,
+    usage: older ? mergePromptUsage(usage, turn.promptResult?.usage) : mergePromptUsage(turn.promptResult?.usage, usage),
+  }
+}
+
+/** An earlier response may omit its counters. A large SQLite total alone
+ * cannot prove overlap: require matching generation counters at the end. */
+function matchesGenerationSuffix(rows: NonNullable<PromptUsage["relayed"]>, usage: NonNullable<PromptUsage["result"]>): boolean {
+  const expected = buildUsage(usage)
+  let sum: AcpPromptResult["usage"]
+  for (let i = rows.length - 1; i >= 0; i--) {
+    sum = sumPromptUsage(sum, rows[i])
+    const actual = buildUsage(sum)
+    if (actual.inputTokens.noCache === expected.inputTokens.noCache &&
+        (actual.inputTokens.cacheRead ?? 0) === (expected.inputTokens.cacheRead ?? 0) &&
+        actual.outputTokens.total === expected.outputTokens.total &&
+        (actual.outputTokens.reasoning ?? 0) === (expected.outputTokens.reasoning ?? 0)) return true
+  }
+  return false
+}
+
+function unreportedUsage(
+  turn: ActiveTurn,
+  latest: NonNullable<AcpPromptResult["usage"]>,
+): NonNullable<AcpPromptResult["usage"]> {
+  // SQLite can lag several RPCs. Deduct each slice from all preceding replies
+  // in dispatch order, never from a prompt that had not started at that step.
+  let tail: NonNullable<AcpPromptResult["usage"]> = {}
+  let missingReply = false
+  for (const prompt of turn.promptUsages) {
+    const earlier = tail
+    if (prompt.result) tail = sumPromptUsage(tail, prompt.result)!
+    else missingReply = true
+    if (!prompt.relayed) continue
+    const reported = prompt.relayed.reduce((sum, row) => sumPromptUsage(sum, row)!)
+    // A missing predecessor may have committed only after this RPC started.
+    // Keep the new reply intact unless the rows actually account for it.
+    tail = missingReply && prompt.result && !matchesGenerationSuffix(prompt.relayed, prompt.result)
+      ? sumPromptUsage(subtractPromptUsage(earlier, reported), prompt.result)!
+      : subtractPromptUsage(tail, reported)
+    missingReply = false
+  }
+  // A delayed row may belong to any earlier prompt. Only the latest unreported
+  // window contributes input occupancy; output and reasoning remain additive.
+  const window = buildUsage(latest).inputTokens
+  const inputTokens = Math.min(tail.inputTokens ?? 0, window.noCache ?? 0)
+  const cachedReadTokens = Math.min(tail.cachedReadTokens ?? 0, window.cacheRead ?? 0)
+  const cachedWriteTokens = Math.min(tail.cachedWriteTokens ?? 0, window.cacheWrite ?? 0)
+  return { ...tail, inputTokens, cachedReadTokens, cachedWriteTokens,
+    totalTokens: inputTokens + cachedReadTokens + cachedWriteTokens + (tail.outputTokens ?? 0) }
 }
 
 export function recordStreamedUsage(turn: ActiveTurn, update: AcpSessionUpdate): void {
   // Once SQLite billed a relay, its cursor owns the remaining rows.
-  if (turn.consumedIntermediateUsage) return
+  if (turn.sqliteRelayed) return
+  // session/update carries no prompt ID. During native overlap only the RPC
+  // replies can safely attribute cumulative counters to the right snapshot.
+  if (turn.promptUsages.filter(p => !p.settled).length > 1) return
   const next = extractAcpTurnUsage(update)
   if (!next) return
   const stream = turn.streamedUsage ??= { pending: turn.promptResult?.usage }
@@ -238,11 +300,16 @@ export function recordStreamedUsage(turn: ActiveTurn, update: AcpSessionUpdate):
   stream.snapshot = next
 }
 
-export function finishStreamedPrompt(stream: StreamedUsage, usage: NonNullable<AcpPromptResult["usage"]>): void {
+export function finishStreamedPrompt(
+  stream: StreamedUsage,
+  usage: NonNullable<AcpPromptResult["usage"]>,
+  snapshot: StreamedUsage["snapshot"],
+  older: boolean,
+): void {
   // The reply normally repeats the last snapshot. If an update was lost, only
   // add the unreported tail. The previous call's window cannot bound this one.
-  const tail = stream.snapshot ? subtractPromptUsage(usage, stream.snapshot) : usage
-  if (hasPromptUsageMetrics(tail)) stream.pending = mergePromptUsage(stream.pending, tail)
+  const tail = snapshot ? subtractPromptUsage(usage, snapshot) : usage
+  if (hasPromptUsageMetrics(tail)) stream.pending = older ? mergePromptUsage(tail, stream.pending) : mergePromptUsage(stream.pending, tail)
 }
 
 export function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
@@ -510,10 +577,12 @@ export function consumeIntermediateStepUsage(
     turn.liveGenerationIndex = delta.maxIdx
     updateSessionContextFromGenMetadata(host, s, delta.usage, true, delta.maxIdx)
   }
-  turn.consumedIntermediateUsage = sumPromptUsage(
-    turn.consumedIntermediateUsage,
-    delta.sumUsage ?? delta.usage,
-  )
+  turn.sqliteRelayed = true
+  const prompt = turn.promptUsages.at(-1)!
+  const rows = prompt.relayed ??= []
+  if (delta.generations?.length) {
+    for (const row of delta.generations) rows.push(row)
+  } else rows.push(delta.sumUsage ?? delta.usage)
   // The host owns the window, buffer and background lead. Even a large
   // measurement is useful until the host actually replaces its history.
   const built = buildUsage(delta.usage)
@@ -554,11 +623,8 @@ export function resolveTurnUsage(
 
   if (turn.streamedUsage?.pending) return finishUsage(turn.streamedUsage.pending)
   const rpcUsage = turn.promptResult?.usage
-  const consumed = turn.consumedIntermediateUsage
-  if (rpcUsage && hasPromptUsageMetrics(rpcUsage) && (!consumed || (turn.promptSettled && turn.allPromptsHadUsage))) {
-    let raw = consumed
-      ? subtractPromptUsage(rpcUsage, consumed)
-      : rpcUsage
+  if (rpcUsage && hasPromptUsageMetrics(rpcUsage) && (!turn.sqliteRelayed || turn.promptSettled)) {
+    let raw = turn.sqliteRelayed ? unreportedUsage(turn, rpcUsage) : rpcUsage
     if (turn.nativeToolCallCount > 0 && turn.lastUsageUpdate && turn.lastUsageUpdate.used > 0) {
       raw = capInputUsageToContextOccupancy(raw, turn.lastUsageUpdate.used)
     }
@@ -573,6 +639,7 @@ export function finalizeTurnStop(
   turn: ActiveTurn,
 ): void {
   const pendingSteer = Boolean(turn.pendingSteers?.size)
+  const hasUnsentQueuedInput = Boolean(turn.queuedInput)
   turn.finished = true
   turn.pendingSteers?.clear()
   host.drainTurnPendingResources(turn, "Turn ended before OpenCode tool dispatch.")
@@ -583,10 +650,14 @@ export function finalizeTurnStop(
   // If a deferred steer was armed and the prompt settled before this step
   // emitted any visible text or tool calls, close with `tool-calls/steered`
   // so OpenCode does not misclassify the step as `EmptyResponse` and stall inbox promotion.
+  // If queuedInput was preserved for the next turn without being sent to agy,
+  // also close as steered and skip forkCheckpoint/forkPoint so native fork or
+  // revert never points past an unsent user message.
   const steeredEmpty = pendingSteer && !turn.stepHasVisibleOutput
+  const steeredUnsent = pendingSteer && hasUnsentQueuedInput
   const stopReason = turn.promptResult?.stopReason
   let checkpoint: string | undefined
-  if (!steeredEmpty && stopReason === "end_turn" && !turn.sentHandoff && !turn.sawTrajectoryDesyncError &&
+  if (!steeredEmpty && !hasUnsentQueuedInput && !turn.unsentSteer && stopReason === "end_turn" && !turn.sentHandoff && !turn.sawTrajectoryDesyncError &&
     !s.pendingDesyncReset && !s.lostAcpSessionId && s.proc &&
     turn.acpSessionId && s.acpSessionId === turn.acpSessionId &&
     turn.acpGeneration === s.startGeneration && s.activeTurn === turn) {
@@ -598,7 +669,9 @@ export function finalizeTurnStop(
 
   host.emitPart(turn, {
     type: "finish",
-    finishReason: steeredEmpty ? steeredFinishReason(false) : acpFinishReason(stopReason),
+    finishReason: steeredEmpty || steeredUnsent
+      ? steeredFinishReason(Boolean(turn.stepHasVisibleOutput))
+      : acpFinishReason(stopReason),
     usage: resolveTurnUsage(host, s, turn),
     // OpenCode stores finish provider metadata in the assistant's native data.
     providerMetadata: {

@@ -76,11 +76,11 @@ opencode service restart
 
 默认启用（可通过 `ANTIGRAVITY_ACP_STEER=0` 或 `options.steer: false` 关闭）。如果在 ACP 启动、认证或设置模型时补发 `steer`，插件会等 OpenCode 把原问题和补充说明合在一起再发给模型。启动期间撤回补充或改回排队（`queue`）后，原问题会照常发送。
 
-回合中首次发送 `steer` 时，插件会等待审批、提问、前台工具和中转调用完成，先交还 Code Mode 的工具结果或 `ask_question` 的回答。审批先于工具通知到达时，后续提问也会受到保护。等待期间可以撤回补充消息或改回排队（`queue`）。
+回合中发送 `steer` 时，插件会等待前台工具、中转调用、审批与提问完成，先交还 Code Mode 的工具结果或 `ask_question` 的回答（审批先于工具通知到达时，后续提问也会受到保护）。等待期间可以撤回补充消息或改回排队（`queue`）。
 
-如果本轮已调用 `invoke_subagent` 或 `send_message`，取消父请求也会停止原生子任务。此时插件通过 `agy 1.5.0+` 的原生 `session/prompt` 在同一回合补发消息，连续补发也会保留子任务。旧版、版本未知或同时切换模型时，补充消息等当前请求结束后再发送。需要终止任务时请使用「停止」。
+在 `agy 1.5.0+` 上，插件默认通过原生 `session/prompt` 在同一活跃回合补发消息，不再发送 `session/cancel`——正在进行的思考、后台命令、`/swarm` 协作与原生子任务都会完整保留，连续补发同样如此。如果同时切换模型或思考档位，补充消息会等当前请求结束后再切换并发送。需要中断任务时请使用「停止」。
 
-其他回合沿用取消当前请求、尽量在原会话继续的方式。等待工具完成时再发一条新的 `steer` 可立即取消当前请求。
+在旧版或版本未知的 `agy`（`< 1.5.0`）上，插件回退为取消当前请求并在原会话继续（等待工具完成时再发一条新的 `steer` 可立即取消）；若已调用 `invoke_subagent` 或 `send_message`，仍会等到当前请求结束以避免误杀原生子任务。
 
 关闭 `steer` 后，随工具结果一起收到的补充消息会等当前请求正常结束后再发送。若只有 OpenCode 的自动通知，插件识别后也会等到请求正常结束再转发。
 
@@ -137,7 +137,7 @@ opencode service restart
 | `ANTIGRAVITY_ACP_TURBO` *（别名：`ANTIGRAVITY_ACP_DANGEROUSLY_SKIP_PERMISSIONS`）* | `turbo` *（别名：`dangerouslySkipPermissions`）* | `false` | 设为 `1`/`true` 时以 `Turbo` 模式启动（`--dangerously-skip-permissions`，绕过 `Auto` 沙箱）。 |
 | `ANTIGRAVITY_ACP_SANDBOX` | `sandbox` | `false` | 设为 `1`/`true` 时向 `agy acp` 传入 `--sandbox`。 |
 | `ANTIGRAVITY_ACP_PROCESS_PER_SESSION` | `processPerSession` | `false` | 设为 `1`/`true` 时即使在 `agy >= 1.5.26` 也强制传入 `--process-per-session`（旧版 `agy < 1.5.26` 需要 HTTP MCP 时会自动回退）。 |
-| `ANTIGRAVITY_ACP_STEER` | `steer` *（别名：`steerEnabled`）* | `true` | 设为 `0`/`false`/`off` 时关闭回合中段 `steer` 取消（新消息会等待本轮结束）。 |
+| `ANTIGRAVITY_ACP_STEER` | `steer` *（别名：`steerEnabled`）* | `true` | 设为 `0`/`false`/`off` 时关闭回合中段补发，新消息会等当前请求结束后再发送。 |
 | `ANTIGRAVITY_ACP_NATIVE_FORMS` | `nativeForms` | `true` | 设为 `0` 或 `false` 时，通过 `question` 工具转发提问。 |
 | `ANTIGRAVITY_ACP_ADD_DIRS` | `extraDirs` *（别名：`addDirs`）* | `[]` | 额外 `--add-dir` 路径（环境变量按 `PATH` 分隔，或传数组；OpenCode worktree 已自动包含）。 |
 | `ANTIGRAVITY_ACP_MCP_MODE` | `mcpPassthroughMode` *（别名：`mcpMode`）* | `"manual"` | 直连 MCP 模式：`off`（`none`）、`manual`、`dedup`（`unique`、`auto`）或 `all`（`*`）。 |
