@@ -35,7 +35,8 @@ opencode service restart
 
 - **零凭据抓取或伪造：** 从不读取 OAuth 存储、不篡改 `agy` 请求头、不重放私有 HTTP 接口。
 - **轻量化 ACP 提示词隔离：** 清空 OpenCode 的系统提示词，避免把外层 agent 指令、`AGENTS.md`、技能目录或工具 schema 注入 `agy`。在 **+ Code Mode** 下，仅通过 `agy acp` 官方的 `_meta.antigravity.systemPrompt.append` 通道传递去重后的 OpenCode 动态 `core/codemode` 工具目录与客户端附加的 `api/*` 会话指令（如 OpenChamber Lead 模式、brief、UI guidance、checkout、memory），并在会话中途增量同步变更（在 **Pure ACP** 或不支持 `systemPrompt.append` 的旧版 `agy` 中保持严格零注入）。
-- **会话历史：** `agy` 已保留对话历史时，插件只发送新增输入，跳过已识别的 OpenCode 摘要。恢复失败、切换模式或从非 ACP 模型切回时，若需新建 ACP 会话，插件最多带入 16,000 个字符的纯文本历史（含摘要），不重放工具调用和思考过程。新消息和受支持的附件不计入这个上限。
+- **会话历史：** `agy` 已保留对话历史时，插件只发送新增输入，跳过已识别的 OpenCode 摘要。若需新建 ACP 会话，插件先为新消息、前置说明和指令更新预留空间，再用 180,000 字节 UTF-8 文本预算中的剩余空间带入历史（含摘要）。插件只裁剪历史，保留新消息和受支持的附件，不重放工具调用和思考过程。
+  实测 `agy 1.6.4` 能通过 ACP 接收更大的输入，但模型请求只保留 `<USER_REQUEST>` 起始标签后的前 191,985 字节正文。插件会检查含分隔符和指令更新在内的最终文本。若去掉历史仍超过这个实测值，插件会提示缩短后补发，不会自动拆成多次模型请求。二进制附件不计入文本大小。不同版本的限制可能变化。
 - **官方 `authenticate()` 流程：** 默认使用 `oauth-personal`（会自动清除子进程环境中的 `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS`）；当显式设置 `GEMINI_API_KEY` 时自动选择 `gemini-api-key`；并支持通过 `ANTIGRAVITY_ACP_AUTH_METHOD=oauth-personal|oauth-business|gemini-api-key|agent-platform` 强制指定认证方式（`agent-platform` 使用 `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` + ADC）。
 
 > 请求会消耗你真实的 Antigravity 账号与额度。请自行确认遵守 [Antigravity 服务条款](https://antigravity.google/terms)（[FAQ](https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login)、[ACP 认证文档](https://antigravity.google/docs/ide/extensions/acp#authentication)、[社区澄清](https://discuss.ai.google.dev/t/tos-clarification-is-opencode-antigravity-acp-official-agy-acp-in-opencode-permitted-under-the-antigravity-terms-of-service/202970/2)）。
@@ -89,6 +90,7 @@ opencode service restart
 以 **0 轮次、0 token** 消耗查询实时用量与订阅额度：在 `agy >= 1.5.31` 上，当前会话存在空闲的活跃 ACP 连接时，`/agy-usage` 会直接调用 ACP 原生 `/usage` 命令（同步返回实时会话上下文占用、累计 token 与刷新后配额，无需额外冷启动子进程）；会话忙碌、尚未启动或 Desktop 弹窗拉取结构化数据时自动走 `agy usage --json`（需 `agy` 1.5.22+，更旧版回退 `agy -p "/usage" --output-format json --print-timeout 15s`）。并发请求自动合并，结果缓存 90 秒（`/agy-reset` 与 `/agy-reload` 时自动清空缓存），无后台轮询。
 
 - 在 OpenCode Desktop、TUI 或 OpenChamber 中运行 `/agy-usage`（或 `/agy-usage refresh`）。
+- `/agy-usage context` 显示已观察到的摘要来源、原生压缩记录、待执行的压缩、延迟摘要关联、交接前后大小和最近一次输入大小。它只读本地会话状态，不启动 `agy`、不查额度，也不显示消息正文。重载后部分字段可能显示为未知。
 - 在 Desktop 打开 **`ACP`** 弹窗，按需懒加载 5 小时与每周剩余额度条、重置倒计时、低额度高亮（`<= 20%` 警告、`<= 10%` 严重）及订阅等级（来自 ACP 元数据）。
 - 仅百分比额度显示进度条及低额度告警。按次数计的额度显示为 `8 remaining` 或 `0 remaining`，缺失和停用的额度分别显示为 `Unavailable` 和 `Disabled`。
 - 共享额度池未提供个人限额时，命令和 Desktop 弹窗会显示分组名称和 `agy` 返回的说明。
@@ -111,8 +113,11 @@ opencode service restart
 - **长任务的上下文占用：** 插件只读本地 `agy` 会话库，按调用 ID 将工具关联到模型轮次。能确认归属时，工具的 `native.contextUsage` 记录 `generationIndex` 和 `used`（未缓存输入 + 缓存读取）。并行工具共享一次占用，不能相加；工具返回内容在下一次模型请求中计入。纯 `agy` 内部调用会实时更新 ACP 状态，OpenCode 在工具中转或回合结束时判断压缩。
 - **流式用量回退（`agy 1.5.30+`）：** 本地用量记录不可用时，插件用相邻 `turnUsage` 快照的差值还原最近一次模型输入，累计新增的输出，工具中转和 `steer` 时也能上报。整轮累计消耗不会被当作当前上下文占用。
 - **原生压缩：** `agy` 自行管理上下文。ACP 会话空闲且与 OpenCode 的历史一致时，前台压缩（包括手动压缩）可以使用 `agy` 内置 `/compact`（`agy >= 1.3.5`）生成的摘要。其他插件已提供的摘要会优先保留。若不支持 `/compact`，OpenCode 采纳摘要后，插件可新建会话并用纯文本衔接历史。
+- **本地兜底：** 若 OpenCode 在 `agy` 可以压缩前就需要前台摘要，插件可在本地摘录最多 24,000 个字符，无需额外调用模型。这份摘录和新会话交接都会为上一份摘要、用户消息及相关引用、助手回复和其他上下文分别预留空间。长消息可能省略中间部分，保留的消息仍按原顺序排列。
 - **后台预压缩：** OpenCode 可以提前缓存历史摘要，采纳时再补上这期间的消息。`agy /compact` 会立即替换原生上下文，因此插件保留其他插件已提供的后台摘要；没有现成结果时，跳过已确认的 ACP 后台预计算，等到前台压缩时再生成摘要。原生会话已有的增量不会重复投递。
 - **回合中压缩：** 若 OpenCode 在回合中采纳摘要，当前请求会继续执行，工具结果按调用 ID 交还，原生压缩推迟到会话空闲时或下次请求前。为避免旧窗口反复触发压缩，插件会暂时将该窗口的输入量报为 0，实时占用、输出和推理量仍正常记录。
+- **延迟摘要复用：** 若本地摘要之后紧跟同一原生回合的最终回复，后续交接或前台压缩可用原生摘要覆盖这两条记录，后来的消息仍按顺序保留。插件先核对草稿、消息 ID、回复和原生压缩记录，只在内存中保留临时关联，使用时从原轨迹读取摘要。遇到内容改写、证据不足、重置或重载时，沿用当前可见历史。OpenCode 已保存的摘要保持不变。
+- **压缩确认：** 若能读取原生压缩记录序号，`/compact` 后须确认序号推进，插件才会清除旧用量并恢复指令基线。已完成的原生自动压缩也可以满足待执行的请求。若初始序号不可读，插件保留依据命令完成状态恢复指令的兼容路径，跳过摘要复用。
 - **后台命令：** 确认 `run_command` 已转后台后，中转工具可继续执行；`running_in_background` 只表示已转后台，不代表命令执行成功。
 - **按额度池熔断器：** 遇到 `429`/`RESOURCE_EXHAUSTED`/配额耗尽（`Individual` / `Third-party quota reached`、5 小时限额）/`403`/`PERMISSION_DENIED` 时首次即停并抑制 OpenCode 重试循环，按额度池（`claude-gpt`、`gemini`、`other`；`403`/`PERMISSION_DENIED` 为 `global`）触发持久化 60 秒冷却，未受影响的模型池可立即继续使用。
 - **可选前置说明与工具诊断：** 可在 `~/.config/opencode/antigravity-acp-preamble.md` 编写首轮前置说明（支持 `{{SESSION_ID}}` 与 `{{DIRECTORY}}` 占位符，每个会话跨重载仅注入一次；详见 [示例](./examples/antigravity-acp-preamble.example.md)）。设置 `ANTIGRAVITY_ACP_DEBUG_TOOLS=1` 可输出脱敏后的 JSONL 工具结构日志。
@@ -125,6 +130,7 @@ opencode service restart
 | `/agy-codemode [on\|off]` | Desktop, TUI, OpenChamber | 查看或切换 `+ Code Mode` / `Pure ACP`。 |
 | `/agy-mcp [list \| mode <off\|manual\|dedup\|all> \| off \| manual \| dedup \| all \| on <name> \| off <name> \| toggle <name> \| clear]` | Desktop, TUI, OpenChamber | 查看或配置 MCP 直连透传与去重模式。 |
 | `/agy-usage [refresh\|force]` | Desktop, TUI, OpenChamber | `agy 1.5.31+` 空闲会话直调 ACP `/usage` 展示会话上下文、累计 token 与刷新配额，其余场景展示 5 小时与每周额度（0 token）；加 `refresh`/`force` 跳过 90 秒缓存。 |
+| `/agy-usage context` | Desktop, TUI, OpenChamber | 在本地查看压缩、会话交接和输入大小。 |
 | `/agy-reload` | Desktop | 强制重新发现实时模型与思考档位并重载 provider。 |
 | `/agy-reset` | Desktop | 销毁并重置当前对话对应的活跃 Antigravity ACP 会话。 |
 

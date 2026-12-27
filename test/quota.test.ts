@@ -746,6 +746,11 @@ describe("/agy-usage slash command & getUsage RPC integration", () => {
       const usageCmd = mock.commands.get("agy-usage")
       expect(usageCmd).toBeDefined()
 
+      await Effect.runPromise(usageCmd!.execute({ sessionID: "ses-usage-1", prompt: { text: "/agy-usage context" }, delivery: "now" }))
+      expect(mock.notices.at(-1)?.text).toContain("Native checkpoint")
+      expect(mock.notices.at(-1)?.resume).toBe(false)
+      expect(runnerCalls).toBe(0)
+
       // First /agy-usage call runs live fetch
       await Effect.runPromise(
         usageCmd!.execute({
@@ -804,8 +809,8 @@ describe("/agy-usage slash command & getUsage RPC integration", () => {
       )
       expect(runnerCalls).toBe(3)
       const invalidNotice = mock.notices.at(-1)
-      expect(invalidNotice?.text).toContain("Usage: /agy-usage [refresh | force]")
-      expect(invalidNotice?.description).toContain("Usage: /agy-usage [refresh | force]")
+      expect(invalidNotice?.text).toContain("Usage: /agy-usage [refresh | force | context]")
+      expect(invalidNotice?.description).toContain("Usage: /agy-usage [refresh | force | context]")
       expect(invalidNotice?.metadata).toEqual({ source: ACP_NOTICE_METADATA_SOURCE })
 
       // Runner failure surfaces clean error in both /agy-usage and getUsage RPC

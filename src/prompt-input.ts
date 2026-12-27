@@ -8,6 +8,8 @@ import {
   ACP_PROVIDER_ID,
   checkpointHandoffText,
   COMPACTED_INPUT_ERROR,
+  historySources,
+  type HistorySource,
   isSyntheticRestartAfterError,
   isSyntheticSystemUpdateMessage,
   isSyntheticToolResultMediaMessage,
@@ -18,9 +20,9 @@ import {
 
 type User = Extract<LanguageModelV3Prompt[number], { role: "user" }>
 type Context = readonly SessionMessage.Info[]
-type Checkpoint = { id?: string; completed?: SessionMessage.CompactionCompleted }
+type Checkpoint = { id?: string; completed?: SessionMessage.CompactionCompleted; message?: User; replyID?: string }
 type Origin = { id: string; hash: string; beforeTools?: true }
-type Origins = { sessionID: string; users: Origin[]; media: Origin[]; toolResultIds: string[]; assistantHint?: Origin }
+type Origins = { sessionID: string; users: Origin[]; media: Origin[]; toolResultIds: string[]; assistantHint?: Origin; checkpointReplyID?: string }
 const OPEN = "<conversation-checkpoint>"
 const CLOSE = "</conversation-checkpoint>"
 const PRIOR_SUMMARY = "[Prior conversation summary]"
@@ -69,7 +71,7 @@ function toUser(message: SessionRequestMessage): User {
 }
 
 /** Request-local JSON only. The AI SDK discards user IDs and moves tool files into a new user message. */
-export function capturePromptOrigins(messages: readonly SessionRequestMessage[], sessionID: string, includeQueuedHistory = true): Origins {
+export function capturePromptOrigins(messages: readonly SessionRequestMessage[], sessionID: string, includeHistory = true): Origins {
   const users: Origin[] = []
   const media: Origin[] = []
   const toolResultIds = new Set<string>()
@@ -84,8 +86,7 @@ export function capturePromptOrigins(messages: readonly SessionRequestMessage[],
   const tail = messages.findLastIndex(m => m.role === "assistant" || m.role === "tool")
   const lastAssistant = messages.findLastIndex(m => m.role === "assistant")
   // A later hook can remove the entire relay step, exposing its already-sent
-  // user prefix. Queued users can span multiple assistant/tool groups; only
-  // fingerprint older groups while the bridge actually has a queue to match.
+  // user prefix. Older groups only matter for a queue or possible handoff.
   let start = tail + 1
   while (start && (messages[start - 1].role === "tool" || messages[start - 1].role === "assistant")) start--
   if (start <= tail) {
@@ -94,7 +95,7 @@ export function capturePromptOrigins(messages: readonly SessionRequestMessage[],
   for (const [i, msg] of messages.entries()) {
     if (msg.role === "user") {
       const wrapper = msg.content[0]?.type === "text" && msg.content[0].text.trimStart().startsWith(OPEN)
-      if (includeQueuedHistory || i >= start || wrapper) users.push({
+      if (includeHistory || i >= start || wrapper) users.push({
         id: msg.id ?? "", hash: userHash(toUser(msg)), ...(i < tail && !wrapper && { beforeTools: true as const }),
       })
     }
@@ -110,7 +111,10 @@ export function capturePromptOrigins(messages: readonly SessionRequestMessage[],
       }
     }
   }
-  return { sessionID, users, media, toolResultIds: [...toolResultIds], ...(assistantHint && { assistantHint }) }
+  const checkpointReplyID = messages[0]?.role === "user" && messages[0].content[0]?.type === "text" &&
+    messages[0].content[0].text.trimStart().startsWith(OPEN) && messages[1]?.role === "assistant" && messages[1].id
+  return { sessionID, users, media, toolResultIds: [...toolResultIds], ...(assistantHint && { assistantHint }),
+    ...(checkpointReplyID && { checkpointReplyID }) }
 }
 
 // A later plugin may replace the whole draft array, not just edit an element.
@@ -118,6 +122,26 @@ const drafts = new WeakMap<readonly unknown[], { messages: SessionRequestMessage
 export function compactionDraft(draft: { messages: SessionRequestMessage[] }) {
   drafts.set(draft.messages, draft)
   return draft.messages
+}
+
+/** A later hook can replace the draft array. Losing the weak reference simply
+ * disables summary reuse; never retain a transcript to support this check. */
+export function watchCompactionDraft(messages: readonly unknown[]) {
+  const holder = drafts.get(messages)
+  const ref = new WeakRef(holder ?? messages)
+  const hash = draftHash(messages)
+  return () => {
+    const current = ref.deref()
+    return !!hash && !!current && hash === draftHash("messages" in current ? current.messages : current)
+  }
+}
+
+function draftHash(messages: readonly unknown[]) {
+  try {
+    const hash = createHash("sha256")
+    for (const message of messages) hash.update(JSON.stringify(message)).update("\n")
+    return hash.digest("hex")
+  } catch { return undefined }
 }
 
 type Promoted = Extract<SessionMessage.Info, { type: "user" | "synthetic" | "skill" }>
@@ -268,9 +292,42 @@ export interface PromptInput {
   batch?: symbol
 }
 
+/** Only run on a text handoff. SDK user IDs were stripped; the same body can
+ * occur as both a real request and a notification. Ambiguous copies stay plain
+ * history. No stored content can replace a removed or rewritten SDK message. */
+export function handoffSources(input: PromptInput, context = input.context) {
+  const result = new Map<LanguageModelV3Prompt[number], HistorySource>()
+  const checkpoint = input.checkpoint?.message
+  if (checkpoint) result.set(checkpoint, "summary")
+  if (!context || !input.historyOrigins?.length) return result
+  const sources = historySources(context)
+  const byHash = new Map<string, { source: HistorySource; count: number; messages: User[] }>()
+  for (const { id, hash } of input.historyOrigins) {
+    const source = sources.get(id) ?? "context"
+    const group = byHash.get(hash)
+    if (!group) byHash.set(hash, { source, count: 1, messages: [] })
+    else {
+      group.count++
+      if (group.source !== source) group.source = "context"
+    }
+  }
+  for (let i = 0; i < input.prompt.length - input.activeUserCount; i++) {
+    const msg = input.prompt[i]
+    if (msg.role !== "user" || msg === checkpoint) continue
+    const group = byHash.get(userHash(msg))
+    if (group) group.messages.push(msg)
+    else result.set(msg, "context")
+  }
+  for (const { source, count, messages } of byHash.values()) {
+    const label = count === messages.length && source !== "summary" ? source : "context"
+    for (const msg of messages) result.set(msg, label)
+  }
+  return result
+}
+
 /** Only acknowledge at dispatch, so quota/startup yields and same-request retries keep the same input. */
 export function acknowledgePromptInput(session: BridgeSession, input: PromptInput) {
-  if (input.batch && pending.get(session)?.token === input.batch) discardPending(session)
+  releasePromptBatch(session, input)
   if (input.inputsById.size) dispatched.set(session, new Set(input.inputsById.keys()))
   if (session.activeTurn && input.active.length) {
     const offset = input.historyUserCount ?? 0
@@ -279,6 +336,11 @@ export function acknowledgePromptInput(session: BridgeSession, input: PromptInpu
     if (previous && previous.offset + previous.hashes.length === offset) previous.hashes.push(...hashes)
     else sentPrefix.set(session.activeTurn, { offset, hashes })
   }
+}
+
+/** A rejected oversized batch must not be prepended to the user's shorter resend. */
+export function releasePromptBatch(session: BridgeSession, input: PromptInput) {
+  if (input.batch && pending.get(session)?.token === input.batch) discardPending(session)
 }
 
 /** Match only queued IDs, in final SDK order. Earlier groups may have been
@@ -558,6 +620,11 @@ export async function resolvePromptInput(
         const cutoff = end < 0 ? text.length : end + CLOSE.length
         const historyText = wrapper ? checkpointHandoffText(text, known?.summary) : text.slice(0, cutoff)
         const entry: User = { role: "user", content: [{ type: "text", text: historyText }] }
+        checkpoint.message = entry
+        if (known && i === 0 && msg.content.length === 1 && cutoff === text.length &&
+          origins?.users[0]?.id === known.id && origins.users[0].hash === userHash(msg)) {
+          checkpoint.replyID = origins.checkpointReplyID
+        }
         if (i < boundary) history[i] = entry
         else {
           history.push(entry)

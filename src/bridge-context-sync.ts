@@ -500,7 +500,7 @@ function installForkedContextBaseline(
  * - Only when a legacy session has no recorded `S0` baseline do we fall back
  *   to a one-time conservative refresh (`pendingLegacyContextRebaseline`).
  */
-export function revertDeliveredContextToBaseline(
+function revertDeliveredContextToBaseline(
   s: BridgeSession,
   checkpointStepIdx?: number,
 ): void {
@@ -538,6 +538,25 @@ export function revertDeliveredContextToBaseline(
   }
 }
 
+/** An automatically installed window and an explicit /compact satisfy the
+ * same pending reset. A live prompt can keep producing new work afterwards. */
+export function applyNativeCheckpoint(s: BridgeSession, step: number | undefined, outcome: "automatic" | "verified" | "unavailable") {
+  const state = s.compaction ??= {}
+  state.outcome = outcome
+  if (step === undefined || state.link?.native?.step !== step) state.link = undefined
+  s.lastNativeCompactFailedAt = undefined
+  s.pendingNativeCompact = false
+  if (s.activeTurn) {
+    if (s.activeTurn.suppressContextOverflowUsage && !state.foreign) s.pendingCompactHandoff = false
+    s.activeTurn.suppressContextOverflowUsage = false
+  } else {
+    s.hasPromptSinceLastCompact = false
+    s.completedAcpTurn = undefined
+    if (outcome !== "unavailable") s.contextUsage = undefined
+  }
+  revertDeliveredContextToBaseline(s, step)
+}
+
 /**
  * Reconciles `s.lastCheckpointStepIdx` against `agy`'s live `step_type = 23`
  * checkpoint watermark. Returns `true` when context-sync state changed and
@@ -551,11 +570,7 @@ export function syncCheckpointAdvancement(
   const liveCheckpointIdx = safeReadCheckpointStepBaseline(host.readCheckpointStepBaseline, acpSessionId)
   if (liveCheckpointIdx === undefined) return false
   if (s.lastCheckpointStepIdx !== undefined && liveCheckpointIdx > s.lastCheckpointStepIdx) {
-    revertDeliveredContextToBaseline(s, liveCheckpointIdx)
-    // This also runs on resume, before a parked session would consume its
-    // deferred /compact. A real checkpoint already freed the old window.
-    s.pendingNativeCompact = false
-    if (!s.activeTurn) s.hasPromptSinceLastCompact = false
+    applyNativeCheckpoint(s, liveCheckpointIdx, "automatic")
     return true
   }
   if (s.lastCheckpointStepIdx === undefined) {

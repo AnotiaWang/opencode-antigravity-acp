@@ -5,6 +5,24 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.9.1 - 2026-12-27
+
+### 更新内容
+
+- **修复新会话交接时丢失长摘要的问题**：原先的 16,000 字符历史上限改为动态预算。插件先为新消息和前置说明预留空间，再用 180,000 字节 UTF-8 文本预算中的剩余空间传递历史。空间不足时，分别保留摘要、用户要求及引用、助手回复和其他上下文，维持原有顺序。
+- **复用延迟生成的原生摘要**：若 OpenCode 在回合中采用本地摘要，插件会在后续交接或压缩时核对原生记录与回合边界。确认匹配后可直接使用 `agy` 摘要，保留后续消息，避免重复压缩。内容被改写或无法确认归属时，沿用当前可见历史。
+- **防止超长输入静默截断**：实测 `agy 1.6.4` 在组装模型请求时会截断超过 191,985 字节的正文。若移除历史后仍超出该值，插件会在发送前提示缩短后补发。二进制附件不计入文本大小。
+- **改进压缩确认和诊断**：原生压缩记录可读时，插件会确认新窗口已生效，再清除旧用量。运行 `/agy-usage context` 可在本地查看压缩状态、摘要来源、交接裁剪量及最近的输入大小，不显示消息正文，也不调用模型。
+
+### What's Changed
+
+- **Keep long summaries when starting a fresh session.** The previous 16,000-character history limit is now dynamic. The plugin reserves space for new messages and instructions, then uses the rest of a 180,000-byte UTF-8 text budget for history. When space is tight, it shares the budget across summaries, user requests and quotes, replies, and other context while preserving message order.
+- **Reuse deferred native summaries.** After OpenCode adopts a local summary mid-turn, a later handoff or compaction can use the `agy` summary once the native checkpoint and turn boundaries match. This preserves newer messages and avoids redundant compaction. Edited or unverifiable history stays as supplied.
+- **Prevent silent truncation of oversized input.** In tests, `agy 1.6.4` cut the text after 191,985 bytes while preparing the model request. If removing history still leaves too much text, the plugin asks you to shorten and resend the input before dispatch. Binary attachments are excluded from the text size.
+- **Improve compaction checks and diagnostics.** When native checkpoint records are readable, the plugin verifies that the window advanced before clearing prior usage. Run `/agy-usage context` to inspect compaction state, summary source, history trimming and last input size locally, without displaying message text or calling a model.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.9.0...v0.9.1
+
 ## v0.9.0 - 2026-12-26
 
 ### 更新内容

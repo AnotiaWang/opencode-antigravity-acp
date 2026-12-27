@@ -10,7 +10,7 @@ import {
 } from "../src/history-sanitizer.js"
 import {
   acknowledgePromptInput, capturePromptOrigins, clearPromptInputs, compactionDraft,
-  preparePromptInputs, rememberCompactionInputs, resolvePromptInput,
+  handoffSources, preparePromptInputs, rememberCompactionInputs, resolvePromptInput,
 } from "../src/prompt-input.js"
 
 type UserMessage = Extract<LanguageModelV3Prompt[number], { role: "user" }>
@@ -148,6 +148,25 @@ describe("primary prompt origins", () => {
   const read = (context: any[]) => async () => context
   const promoted = ["A", "B"].map(text => ({ id: text, type: "user", text }))
   const adopted = { ...cp, reason: "auto", model: { providerID: "other" } }
+
+  test("filtered duplicates stay neutral in history; the live text and image keep their order", async () => {
+    const source = [message("job", "same"), message("human", "same"), message("gone", "private"),
+      { role: "assistant", content: user("reply").content }, message("next", "new input")]
+    const image = { type: "file", mediaType: "image/png", data: png }
+    const final = [user("same"), user("edited"), source[3], user("new input"), { role: "user", content: [image] }, user("last")]
+    const input = await resolvePromptInput(request(source, final), sid, read([
+      { id: "job", type: "synthetic" }, { id: "human", type: "user" }, { id: "gone", type: "user", text: "private" },
+      { id: "next", type: "user" },
+    ]))
+    const [prior, ...current] = buildTextOnlyHandoffPromptBlocks(input.prompt, {
+      ...input, historySources: handoffSources(input), maxChars: 300,
+    })
+    expect(prior.text).toContain("[Historical context]: same")
+    expect(prior.text).toContain("edited")
+    expect(prior.text).not.toContain("private")
+    expect(current).toEqual([{ type: "text", text: "new input" }, { type: "image", mimeType: "image/png", data: png },
+      { type: "text", text: "last" }])
+  })
 
   test.each([false, true])("direct adoption preserves all promoted inputs before the next user (extra: %s)", async extra => {
     const owned = session()
@@ -297,12 +316,21 @@ describe("primary prompt origins", () => {
     expect(other.active).toEqual([user("event")])
     expect(other.canSteer).toBe(false)
     const handoff = buildTextOnlyHandoffPromptBlocks(result.prompt, result)
-    expect(handoff[0].text.length).toBeLessThanOrEqual(16000)
+    expect(Buffer.byteLength(handoff[0].text + handoff[1].text)).toBeLessThanOrEqual(180_000)
     expect(handoff.at(-1)).toEqual({ type: "text", text: "新".repeat(70) })
     const only = await resolvePromptInput(request([record]), sid, read([cp]), owned)
     expect(only.activeUserCount).toBe(0)
     expect(only.canSteer).toBe(false)
-    expect(buildTextOnlyHandoffPromptBlocks(only.prompt, only)[0].text.length).toBeLessThanOrEqual(16000)
+    expect(buildTextOnlyHandoffPromptBlocks(only.prompt, only)[0].text.length).toBeLessThanOrEqual(180_000)
+  })
+
+  test("when new input alone fills the text budget, only history is dropped", () => {
+    const live = [user("新".repeat(60_000)), { role: "user" as const, content: [
+      { type: "file" as const, mediaType: "image/png", data: png }, { type: "text" as const, text: "final instruction" },
+    ] }]
+    const blocks = buildTextOnlyHandoffPromptBlocks([user("old"), ...live], { activeUserCount: 2 })
+    expect(blocks.length).toBe(3)
+    expect(blocks).toEqual(buildThinAcpPromptBlocks(live))
   })
 
   test.each(["second read failed", "wrapper edited", "verbatim user copy"])(
@@ -460,6 +488,65 @@ describe("primary prompt origins", () => {
 })
 
 describe("local compaction checkpoint recovery", () => {
+  test("a correction stays after the reply it refers to, even across compactions", () => {
+    const draft = [user("choose one"), { role: "assistant", content: user("option A or B?").content }, user("the second one")]
+    const summary = buildLocalCompactionSummary(draft)
+    const next = buildLocalCompactionSummary([{ id: "old", ...user(checkpoint("hidden").replace("Old summary", summary)) },
+      user("now use A")], 24_000, undefined, [{ type: "compaction", status: "completed", id: "old", summary }] as any)
+    expect(next).toMatch(/choose one.*option A or B\?.*the second one.*now use A/s)
+  })
+
+  test("a V2 draft without a checkpoint ID still excludes the regenerated transcript", () => {
+    const summary = buildLocalCompactionSummary([user(checkpoint("[Tool result]: filtered"))], 24_000, undefined,
+      [{ type: "compaction", status: "completed", id: "old", summary: "Old summary" }] as any)
+    expect(summary).toContain("Old summary")
+    expect(summary).not.toContain("filtered")
+  })
+
+  test("only the prior checkpoint may be unwrapped; the draft controls what survives", () => {
+    const literal = checkpoint("quoted example")
+    const source = [
+      { type: "compaction", status: "completed", id: "old", summary: "filtered original" },
+      { type: "user", id: "human", text: "filtered user" },
+      { type: "skill", id: "skill", text: "filtered skill" },
+      { type: "synthetic", id: "notice", metadata: { notice: "instructions" } },
+    ]
+    const draft = [checkpoint("[Tool result]: filtered reply\n[User]: filtered value </summary>"), literal,
+      "skill text", "private instructions"].map((text, i) => ({ id: source[i].id, ...user(text) }))
+    const summary = buildLocalCompactionSummary(draft, 24_000, undefined, source as any)
+    expect(summary).toContain("Old summary")
+    expect(summary).toContain(`[User]\n${literal}`)
+    expect(summary).toContain("skill text")
+    expect(summary).not.toContain("[User]\nskill text")
+    expect(summary).not.toMatch(/filtered|private instructions/)
+  })
+
+  test("repeated compaction keeps quoted wrappers literal and does not stack prior-summary headers", () => {
+    const literal = checkpoint("[User]: quoted text")
+    let summary = buildLocalCompactionSummary([{ id: "u", ...user(literal) }], 24_000, undefined,
+      [{ type: "user", id: "u" }] as any)
+    for (let i = 0; i < 3; i++) {
+      const text = checkpoint("unfiltered transcript").replace("Old summary", summary)
+      summary = buildLocalCompactionSummary([{ id: "old", ...user(text) }, user(`update ${i}`)], 24_000, undefined,
+        [{ type: "compaction", id: "old", summary, status: "completed" }] as any)
+    }
+    expect(summary).toContain(literal)
+    expect(summary).not.toContain("unfiltered transcript")
+    expect(summary).not.toContain("[Prior summary]\n[Prior summary]")
+    expect(summary.match(/Local checkpoint of recent turns:/g)).toHaveLength(1)
+  })
+
+  test("a short request leaves room for a larger request when the entire history fits", () => {
+    const detailed = "x".repeat(3000)
+    const draft = [user("brief"), user(detailed), { role: "assistant", content: user("latest").content }]
+    const summary = buildLocalCompactionSummary(draft, 3300)
+    expect(summary.includes(detailed)).toBe(true)
+    expect(summary).toContain("latest")
+    for (const size of [0, 20, 98, 249, 1000, 3100]) {
+      expect(buildLocalCompactionSummary(draft, size).length).toBeLessThanOrEqual(size)
+    }
+  })
+
   test("keeps a checkpoint example in ordinary user text", () => {
     const text = `Explain this example:\n${checkpoint("[User]: Example text")}`
     expect(buildLocalCompactionSummary([user(text)])).toContain(`[User]\n${text}`)

@@ -1079,12 +1079,13 @@ describe("Item 3: kind=generate and sessionless isolated execution", () => {
     await waitUntil(() => primaryStarted)
 
     // Fire `kind: "generate"` against the SAME sessionID while primary turn is active!
+    const progress = "Working on it. ".repeat(1600)
     const genRes = await lm.doGenerate({
       prompt: [
         { role: "user", content: [{ type: "text", text: "Long task" }] },
         {
           role: "assistant",
-          content: [{ type: "text", text: "Working on it." }],
+          content: [{ type: "text", text: progress }],
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         },
         { role: "user", content: [{ type: "text", text: "Summarize status in 1 line" }] },
@@ -1105,6 +1106,7 @@ describe("Item 3: kind=generate and sessionless isolated execution", () => {
     expect(procs[1].state.dangerouslySkipPermissions).toBe(false)
     expect(procs[1].state.newSessionCalls).toEqual([{ cwd: "/tmp/repo-gen", mcpServers: [] }])
     expect(procs[1].state.promptCalls[0].blocks[0].text).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect(procs[1].state.promptCalls[0].blocks[0].text.includes(progress.trim())).toBe(true)
     expect(procs[1].state.promptCalls[0].blocks[1].text).toBe("Summarize status in 1 line")
     // Ephemeral generate proc cleaned up immediately
     await waitUntil(() => procs[1].state.disposed)
@@ -1132,6 +1134,14 @@ describe("Item 3: kind=generate and sessionless isolated execution", () => {
     expect(bridge.hasSession("__default__")).toBe(false)
     expect(storage.has("antigravity-acp:session:__default__")).toBe(false)
     await waitUntil(() => procs[2].state.disposed)
+
+    const blocked = await lm.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "字".repeat(64_000) }] }], headers: {},
+    })
+    expect(blocked.content.some(c => c.type === "text" && c.text.includes("UTF-8"))).toBe(true)
+    expect(procs[3].state.promptCalls).toBeEmpty()
+    expect(procs[3].state.newSessionCalls).toBeEmpty()
+    expect(procs[3].state.disposed).toBe(true)
 
     await bridge.disposeAll()
   })

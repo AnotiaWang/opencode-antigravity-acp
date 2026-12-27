@@ -644,8 +644,18 @@ export function decodeAgyCheckpointSummary(raw: unknown): string | undefined {
   return findSummaryInProtobuf(bytes, 0)
 }
 
+// In agy 1.6.4 the completed checkpoints with a replacement window have
+// status 3. Other rows of the same step type can lack the window altogether.
+function checkpointFilter(db: ReadonlySqliteDatabase): string {
+  const columns = db.prepare("SELECT name FROM pragma_table_info('steps')").all() as { name: string }[]
+  const has = (name: string) => columns.some(c => c.name === name)
+  return "step_type = ? AND length(step_payload) > 0" +
+    (has("status") ? " AND status = 3" : "") +
+    (has("error_details") ? " AND coalesce(length(error_details), 0) = 0" : "")
+}
+
 /**
- * Returns the current `MAX(idx)` of native checkpoint steps (`step_type = 23`)
+ * Returns the current `MAX(idx)` of completed native checkpoints (`step_type = 23`)
  * in `agy`'s conversation SQLite DB (`-1` when none exist yet, `undefined` when
  * the DB cannot be read).
  */
@@ -655,7 +665,7 @@ export function readAgyCheckpointStepBaseline(
 ): number | undefined {
   return withReadonlyAgyDb(acpSessionId, options, (db) => {
     const row = db
-      .prepare("SELECT MAX(idx) AS maxIdx FROM steps WHERE step_type = ?")
+      .prepare(`SELECT MAX(idx) AS maxIdx FROM steps WHERE ${checkpointFilter(db)}`)
       .get(AGY_CHECKPOINT_STEP_TYPE) as { maxIdx?: unknown } | undefined
     if (!row || row.maxIdx === null || row.maxIdx === undefined) return -1
     return typeof row.maxIdx === "number" && Number.isInteger(row.maxIdx) && row.maxIdx >= 0
@@ -679,7 +689,7 @@ export function readAgyLatestCheckpointSummary(
   return withReadonlyAgyDb(acpSessionId, options, (db) => {
     const row = db
       .prepare(
-        "SELECT step_payload FROM steps WHERE step_type = ? AND idx > ? ORDER BY idx DESC LIMIT 1",
+        `SELECT step_payload FROM steps WHERE ${checkpointFilter(db)} AND idx > ? ORDER BY idx DESC LIMIT 1`,
       )
       .get(AGY_CHECKPOINT_STEP_TYPE, baselineStepIdx) as { step_payload?: unknown } | undefined
     return row ? decodeAgyCheckpointSummary(row.step_payload) : undefined

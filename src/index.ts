@@ -348,7 +348,7 @@ export default Plugin.define({
             stripDisallowedAcpInstructionMessages(input.messages)
             sanitizeForAcpModel(input.messages as any[])
             if (input.options) {
-              input.options.antigravityAcpInput = capturePromptOrigins(input.messages, input.sessionID, bridge.hasQueuedInput(input.sessionID))
+              input.options.antigravityAcpInput = capturePromptOrigins(input.messages, input.sessionID, bridge.needsHistoryOrigins(input.sessionID))
             }
             const apiInstructions = codeModeEnabled
               ? extractApiInstructionsFromSystem(input.system as readonly unknown[])
@@ -682,13 +682,17 @@ export default Plugin.define({
           editor.add({
             name: "agy-usage",
             description:
-              "Show live Antigravity session usage and account quota; pass 'refresh' or 'force' to bypass cache",
+              "Show usage and quota, 'refresh' to bypass cache, or 'context' for local compaction and handoff diagnostics",
             execute: (input) =>
               Effect.gen(function* () {
                 const args = parseCommandArgs("agy-usage", input.prompt?.text)
                 const arg0 = args[0]?.toLowerCase()
+                if (arg0 === "context") {
+                  yield* postNotice(input.sessionID, bridge.contextDiagnostics(input.sessionID), "Antigravity ACP context diagnostics")
+                  return
+                }
                 if (arg0 && arg0 !== "refresh" && arg0 !== "force") {
-                  const msg = `Unknown argument "${args[0]}". Usage: /agy-usage [refresh | force]`
+                  const msg = `Unknown argument "${args[0]}". Usage: /agy-usage [refresh | force | context]`
                   yield* postNotice(input.sessionID, msg, msg)
                   return
                 }

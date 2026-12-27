@@ -21,8 +21,9 @@ import {
   readAgyLatestCheckpointSummary,
 } from "../src/agy-usage-db.js"
 import { resolvePluginConfig } from "../src/config.js"
+import { coversCompactionDraft } from "../src/checkpoint-reuse.js"
 import { ACP_PROVIDER_ID } from "../src/history-sanitizer.js"
-import { capturePromptOrigins } from "../src/prompt-input.js"
+import { capturePromptOrigins, compactionDraft } from "../src/prompt-input.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 const sid = "ses-compaction"
@@ -63,6 +64,7 @@ function fixture(overrides: FakeProcOverrides = {}, mock = createMockCtx()) {
   const state = {
     context: [] as any[],
     checkpoint: -1 as number | undefined,
+    writeCheckpoint: true,
     readAfter: [] as number[],
     native: "native summary",
   }
@@ -101,7 +103,7 @@ function fixture(overrides: FakeProcOverrides = {}, mock = createMockCtx()) {
           }
           const response = await (overrides.onPrompt?.(id, blocks, options) ?? ok)
           if (compact && response.stopReason === "end_turn" && proc.cancelCalls.length === cancellations &&
-            state.checkpoint !== undefined) {
+            state.writeCheckpoint && state.checkpoint !== undefined) {
             state.checkpoint++
           }
           return response
@@ -113,7 +115,7 @@ function fixture(overrides: FakeProcOverrides = {}, mock = createMockCtx()) {
   sessions.push(bridge)
   const lm = bridge.createLanguageModel(model.id)
   const send = async (...messages: any[]) => {
-    const origins = capturePromptOrigins(messages, sid)
+    const origins = capturePromptOrigins(messages, sid, bridge.needsHistoryOrigins(sid))
     // The SDK drops user IDs and translates tool results after the context hook.
     const prompt = messages.map(({ role, content }) => role === "tool" ? {
       role, content: content.map((p: any) => ({ type: p.type, toolCallId: p.id, toolName: p.name, output: p.result })),
@@ -189,6 +191,15 @@ describe("native command and checkpoint compatibility", () => {
       db.run("INSERT INTO steps VALUES (7,23,?)", [shifted])
       expect(decodeAgyCheckpointSummary(shifted)).toBe("Shifted summary")
       expect(read(3)).toBe("Shifted summary")
+      db.run("ALTER TABLE steps ADD COLUMN status INTEGER DEFAULT 3")
+      db.run("ALTER TABLE steps ADD COLUMN error_details BLOB")
+      db.run("INSERT INTO steps VALUES (8,23,?,5,NULL),(9,23,?,1,NULL),(10,23,?,3,?), (11,23,NULL,3,NULL)",
+        [shifted, shifted, shifted, new Uint8Array([1])])
+      expect(readAgyCheckpointStepBaseline(id, { conversationsDir })).toBe(7)
+      expect(read(7)).toBeUndefined()
+      db.run("UPDATE steps SET status=3 WHERE idx=9")
+      expect(readAgyCheckpointStepBaseline(id, { conversationsDir })).toBe(9)
+      expect(read(7)).toBe("Shifted summary")
     } finally {
       db.close()
       rmSync(conversationsDir, { recursive: true, force: true })
@@ -388,6 +399,85 @@ describe("host precomputation and checkpoint adoption", () => {
     await f.send(checkpoint("prior"), user("again"))
     expect(f.proc.resumeSessionCalls).toHaveLength(1)
     expect(f.prompts()).toEqual(["next", "again"])
+  })
+
+  test("an unreadable window cannot restore the serialized transcript or erase a partial example", async () => {
+    const f = fixture()
+    f.ctx.session.context = () => Effect.fail(new Error("context unavailable"))
+    const wrapper = checkpoint("visible summary", "")
+    wrapper.content[0].text = wrapper.content[0].text.replace("</conversation-checkpoint>",
+      "<recent-context>[Tool result]: hidden</recent-context></conversation-checkpoint>")
+    const example = "<conversation-checkpoint> is the opening tag"
+    const { summary } = await f.compact([wrapper, user(example), reply], { fallbackSummary: "" })
+    expect(summary).toContain("visible summary")
+    expect(summary).not.toContain("hidden")
+    expect(summary).toContain(example)
+  })
+
+  test("a failed resume carries the complete summary and reply before a long new report", async () => {
+    const f = fixture({ failResume: true })
+    f.store.set(storageKey, "parked")
+    const summary = `Original objective\n\n\n${"long history ".repeat(1900)}\nNext action`
+    const report = user("new report " + "a".repeat(17_000), "job")
+    const acpReply = { ...reply, content: [{ ...reply.content[0], providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] }
+    f.state.context = [completed(summary), history[1], { type: "synthetic", id: "job" }]
+    await f.send(checkpoint(summary), acpReply, report)
+    expect(f.proc.resumeSessionCalls).toHaveLength(1)
+    const [prior, current] = f.proc.promptCalls[0].blocks.map(b => b.type === "text" ? b.text : "")
+    expect(prior.includes(summary)).toBe(true)
+    expect(prior).toContain("[Historical assistant]: done")
+    expect(prior).not.toContain("new report")
+    expect(current.trim()).toBe(report.content[0].text)
+    await f.send(checkpoint(summary), acpReply, report, acpReply, user("continue"))
+    expect(f.prompts().slice(1)).toEqual(["continue"])
+  })
+
+  test("fallback and cold handoff retain user constraints and quotes through a burst of background reports", async () => {
+    const f = fixture()
+    const prior = "Previous objective " + "p".repeat(21_000) + " previous progress"
+    const quote = user("quoted decision", "quote")
+    const reports = Array.from({ length: 12 }, (_, i) => user(`result ${i}: ${"r".repeat(3600)} end ${i}`, `job${i}`))
+    f.state.context = [completed(prior, "old"), history[0], { type: "synthetic", id: quote.id },
+      { type: "user", id: "empty", text: "" }, ...reports.map(({ id }) => ({ id, type: "synthetic" })),
+      history[1], { type: "user", id: "pending", text: "not delivered" }, running()]
+    const draft = [checkpoint(prior, "old"), user("visible constraint"), quote, ...reports, reply, user("not delivered", "pending")]
+    const { summary } = await f.compact(draft, { fallbackSummary: "" })
+    expect(summary.includes("[User]\nvisible constraint")).toBe(true)
+    expect(summary.length).toBeLessThanOrEqual(24_000)
+    expect(summary.includes("[User]\nresult")).toBe(false)
+    expect(summary.includes("[User]\nquoted decision")).toBe(false)
+    expect(summary.includes("not delivered")).toBe(false)
+    f.state.context = [completed(summary), history[1], { type: "user", id: "next", text: "follow up" }]
+    await f.send(checkpoint(summary), reply, user("follow up", "next"))
+    const text = f.prompts()[0]
+    expect(text.includes(summary)).toBe(true)
+    for (const marker of ["Previous objective", "previous progress", "visible constraint", "quoted decision", "result 11:", "end 11", "done"]) {
+      expect({ marker, present: text.includes(marker) }).toEqual({ marker, present: true })
+    }
+    expect(text.includes("not delivered")).toBe(false)
+    expect(text.match(/follow up/g)).toHaveLength(1)
+  })
+
+  test("cold history budgets reports separately from a checkpoint, a real user and a recent reply", async () => {
+    const f = fixture()
+    const summary = `Scope ${"s".repeat(20_000)} pending checks`
+    const reports = Array.from({ length: 20 }, (_, i) => user(`report-${i} ${"🟢".repeat(3000)}`, `notice-${i}`))
+    f.state.context = [completed(summary), history[0], history[1],
+      ...reports.map(({ id }) => ({ id, type: "synthetic" })), { ...history[1], id: "latest" }]
+    await f.send(checkpoint(summary), user("human decision"), reply, ...reports,
+      { ...reply, id: "latest", content: [{ type: "text", text: "latest reply" }] }, user("now", "new"))
+    const [prior, current] = f.proc.promptCalls[0].blocks.map(b => b.type === "text" ? b.text : "")
+    expect(Buffer.byteLength(prior + current)).toBeLessThanOrEqual(180_000)
+    expect(Buffer.byteLength(prior)).toBeGreaterThan(170_000)
+    expect(prior.includes("Scope")).toBe(true)
+    expect(prior.includes("pending checks")).toBe(true)
+    expect(prior.includes("[Historical user]: human decision")).toBe(true)
+    expect(prior.includes("[Historical user]: report-")).toBe(false)
+    expect(prior.includes("report-19")).toBe(true)
+    expect(prior.includes("latest reply")).toBe(true)
+    expect(prior.isWellFormed()).toBe(true)
+    expect(prior.includes("�")).toBe(false)
+    expect(current).toBe("now")
   })
 
   test.each(["cold", "warm", "ended first", "steered", "answered", "override"])("foreign checkpoint and a switch back to ACP: %s", async mode => {
@@ -608,6 +698,102 @@ describe("host precomputation and checkpoint adoption", () => {
 })
 
 describe("continued ACP work across host checkpoints", () => {
+  test("deferred reuse requires all original text and tool results in the draft", () => {
+    const tool = { id: "call", name: "execute", input: { code: "run" } }
+    const context = [history[0], { ...history[1], content: [...reply.content, { ...tool, type: "tool",
+      state: { status: "completed", input: tool.input, content: user("output").content } }] }, running()] as any
+    const assistant = { ...reply, content: [...reply.content, { ...tool, type: "tool-call" }] }
+    const draft = [transcript[0], assistant, result(tool.id, "output")]
+    expect(coversCompactionDraft(context, draft)).toBe(true)
+    expect(coversCompactionDraft(context, draft.slice(1))).toBe(false)
+    expect(coversCompactionDraft(context, draft.slice(0, 2))).toBe(false)
+    expect(coversCompactionDraft(context, [user("redacted"), ...draft.slice(1)])).toBe(false)
+    expect(coversCompactionDraft(context, [draft[0], assistant, result(tool.id, "redacted")])).toBe(false)
+  })
+
+  test.each(["handoff", "compact", "local", "edited", "filtered", "edited reply", "intervening user", "different turn", "changed step", "changed body", "external", "reset"])(
+    "deferred native summary covers only the verified local checkpoint and finishing reply: %s", async mode => {
+      const release = deferred<AcpPromptResult>()
+      const f = fixture({ onPrompt: (_id, blocks) => textOf(blocks) === "task" ? release.promise : ok })
+      const work = f.send(user("task"))
+      await waitFor(() => !!f.proc?.promptCalls.length)
+      f.state.context = [...history, running()]
+      const draft = { messages: [...transcript] as any[] }
+      const { summary } = await f.compact(compactionDraft(draft), { fallbackSummary: "" })
+      expect(summary).toContain("[User]\ntask")
+      if (mode === "filtered") draft.messages = [reply]
+      const installed = mode === "external" ? "plugin replacement" : summary
+      await f.adopt(completed(installed))
+      expect(f.bridge.contextDiagnostics(sid)).toContain("Native compaction: pending")
+      release.resolve(ok)
+      const { finish } = await work
+      await waitFor(() => f.state.checkpoint === 0 && !f.session.compactingPromise)
+      if (mode === "handoff") {
+        const diagnostics = f.bridge.contextDiagnostics(sid)
+        expect(diagnostics).toContain("OpenCode summary: local")
+        expect(diagnostics).toContain("Native checkpoint: #0 · verified")
+        expect(diagnostics).toContain("linked to #0")
+        expect(diagnostics).not.toMatch(/native summary|task|\[User\]/)
+      }
+      const native = finish.providerMetadata[ACP_PROVIDER_ID]
+      expect(typeof native.forkCheckpoint).toBe("string")
+      const tail = { ...reply, id: "final", content: [{ type: "text", text: "finishing reply",
+        providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] }
+      const stored = { ...history[1], id: tail.id, content: tail.content,
+        native: mode === "different turn" ? { forkCheckpoint: "unrelated" } : native }
+      f.state.context = [completed(installed), stored]
+      if (mode === "compact" || mode === "local") {
+        const extra = mode === "local" ? [user("newer request", "later"), { ...reply, id: "later-reply" }] : []
+        if (extra.length) {
+          f.state.context.push({ type: "user", id: "later", text: "newer request" }, { ...history[1], id: "later-reply", model: otherModel })
+        }
+        f.state.context.push(running("second", "manual"))
+        const next = await f.compact([checkpoint(installed), tail, ...extra], { fallbackSummary: "" })
+        expect(next.summary).toContain("native summary")
+        expect(next.summary).not.toContain("finishing reply")
+        if (extra.length) expect(next.summary).toContain("newer request")
+        else expect(next.summary).toBe("native summary")
+        expect(f.prompts()).toEqual(["task", "/compact"])
+        return
+      }
+      if (mode === "reset") await f.bridge.resetSession(sid)
+      else spyOn(f.proc, "prompt").mockRejectedValueOnce(Object.assign(new Error("Session not found"), { acpCode: -32002 }))
+      if (mode === "changed step") f.state.checkpoint = 1
+      if (mode === "changed body") f.state.native = "stale native body"
+      if (mode === "intervening user") f.state.context.splice(1, 0, { type: "user", id: "other", text: "different input" })
+      f.state.context.push({ type: "user", id: "follow", text: "follow up" })
+      const visible = mode === "edited" ? "redacted" : installed
+      const final = mode === "edited reply" ? { ...tail, content: [{ ...tail.content[0], text: "edited reply" }] } : tail
+      await f.send(checkpoint(visible), final, user("follow up", "follow"))
+      const sent = f.prompts().at(-1)!
+      if (mode === "handoff") expect(f.prompts().slice(0, -1)).toEqual(["task", "/compact"])
+      expect(sent.includes("native summary")).toBe(mode === "handoff")
+      expect(sent).not.toContain("stale native body")
+      expect(sent.includes("finishing reply")).toBe(mode !== "handoff" && mode !== "edited reply")
+      if (mode === "edited reply") expect(sent).toContain("edited reply")
+      if (mode !== "handoff") expect(sent).toContain(visible)
+      expect(sent.match(/follow up/g)).toHaveLength(1)
+      expect(f.bridge.contextDiagnostics(sid)).not.toMatch(/finishing reply|native summary|follow up|redacted/)
+      expect(f.bridge.contextDiagnostics(sid)).toContain("0 trimmed")
+    },
+  )
+
+  test("an oversized continuation still completes the tool batch without steering or cancelling", async () => {
+    let resultText: string | undefined
+    const f = fixture({ onPrompt: async () => {
+      resultText = (await f.relay()).content[0].text
+      return ok
+    } })
+    f.enableRelay()
+    const call = (await f.send(user("task"))).calls[0]
+    const end = await f.send(result(call.toolCallId, "returned"), user("大".repeat(64_000), "large"))
+    expect(resultText).toBe("returned")
+    expect(f.prompts()).toEqual(["task"])
+    expect(f.proc.cancelCalls).toBeEmpty()
+    expect(end.parts.some(p => p.type === "text-delta" && p.delta.includes("UTF-8"))).toBe(true)
+    expect(f.bridge.contextDiagnostics(sid)).toContain("192000 bytes · blocked")
+  })
+
   test.each(["native", "legacy"] as const)("a real steer after adoption delivers the tool response before steering (%s)", async mode => {
     const settled = deferred<AcpPromptResult>()
     const order: string[] = []
@@ -848,6 +1034,22 @@ describe("continued ACP work across host checkpoints", () => {
 })
 
 describe("native compaction cancellation and failure boundaries", () => {
+  test("end_turn without checkpoint advancement preserves usage and does not repeat the command", async () => {
+    const f = fixture({ onPrompt: (_id, blocks) => {
+      if (textOf(blocks) === "task") f.measure(474_000)
+      return ok
+    } })
+    f.state.writeCheckpoint = false
+    await f.send(user("task"))
+    f.state.context = [...history, running()]
+    expect(await f.compact()).toEqual({ summary: "portable", compactedNative: false })
+    await f.compact()
+    expect(f.prompts()).toEqual(["task", "/compact"])
+    expect(f.bridge.getState(sid).contextUsage?.used).toBe(474_000)
+    expect(f.state.readAfter).toBeEmpty()
+    expect(f.session.hasPromptSinceLastCompact).toBe(true)
+  })
+
   test("concurrent requests share a single native result, and a later quota block prevents another command", async () => {
     const release = deferred<AcpPromptResult>()
     const f = fixture({ onPrompt: (_id, blocks) => textOf(blocks) === "/compact" ? release.promise : ok })

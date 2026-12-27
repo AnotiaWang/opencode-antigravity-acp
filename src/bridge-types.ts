@@ -605,6 +605,9 @@ export interface BridgeSession {
    */
   hasPromptSinceLastCompact?: boolean
   compaction?: import("./bridge-compaction.js").CompactionState
+  /** Last dispatch measurements only. No prompt text or attachment data. */
+  lastHandoffSize?: import("./history-sanitizer.js").HandoffSize
+  lastPromptBytes?: number
   /** Monotonic counter bumped by `handleInterrupt` so in-flight compaction bails out cleanly. */
   interruptGeneration?: number
   /** Timestamp of the last failed native `/compact` attempt (for backoff). */

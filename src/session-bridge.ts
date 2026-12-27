@@ -62,6 +62,7 @@ import {
   compactSession as runCompactSession,
   extractAvailableCommandNames,
   flushDeferredNativeCompact,
+  formatContextDiagnostics,
   handleCompactionEnded as runHandleCompactionEnded,
   latestContextActivity,
   latestForeignContextId,
@@ -72,6 +73,7 @@ import {
   waitForCompactingBarrier,
   type BridgeCompactionHost,
 } from "./bridge-compaction.js"
+import { readDeferredSummary } from "./checkpoint-reuse.js"
 import {
   applyInstalledContextSyncState,
   captureContextSyncSnapshot,
@@ -84,7 +86,6 @@ import {
   persistContextSyncState,
   readPersistedContextSyncState,
   resolveCurrentApiInstructions,
-  revertDeliveredContextToBaseline,
   safeReadCheckpointStepBaseline,
   snapshotRevertForkBaseline,
   syncCheckpointAdvancement,
@@ -222,9 +223,14 @@ import {
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
   isTransientNotFound404Chunk,
+  oversizedPromptNotice,
+  promptTextBytes,
   separateAdjacentTextBlocks,
 } from "./history-sanitizer.js"
-import { acknowledgePromptInput, clearPromptInputs, preparePromptInputs, queuedPrefix, resolvePromptInput, retainHandoffInputs, type PromptInput } from "./prompt-input.js"
+import {
+  acknowledgePromptInput, clearPromptInputs, handoffSources, preparePromptInputs, queuedPrefix,
+  releasePromptBatch, resolvePromptInput, retainHandoffInputs, type PromptInput,
+} from "./prompt-input.js"
 import {
   apiInstructionHashesEqual,
   buildApiInstructionsBaseline,
@@ -422,15 +428,10 @@ export class SessionBridgeManager {
       readUsageDbDeltaWithCursor: this.readUsageDbDeltaWithCursorFn,
       readLatestContextUsage: this.readLatestContextUsageFn,
       readToolStep: this.readToolStepFn,
-      didNativeCheckpointAdvance: (s, acpSessionId) => {
-        const prevIdx = s.lastCheckpointStepIdx
-        if (!syncCheckpointAdvancement(this.contextSyncHost, s, acpSessionId)) return false
-        void persistContextSyncState(this.ctx, s, acpSessionId)
-        return (
-          prevIdx !== undefined &&
-          s.lastCheckpointStepIdx !== undefined &&
-          s.lastCheckpointStepIdx > prevIdx
-        )
+      syncNativeCheckpoint: (s, acpSessionId) => {
+        if (syncCheckpointAdvancement(this.contextSyncHost, s, acpSessionId)) {
+          void persistContextSyncState(this.ctx, s, acpSessionId)
+        }
       },
       notifyChanged: (sessionID) => this.notifyChanged(sessionID),
     }
@@ -501,8 +502,6 @@ export class SessionBridgeManager {
       readLatestCheckpointSummary: this.readLatestCheckpointSummaryFn,
       safeReadCheckpointStepBaseline: (acpSessionId) =>
         safeReadCheckpointStepBaseline(this.readCheckpointStepBaselineFn, acpSessionId),
-      revertDeliveredContextToBaseline: (s, checkpointStepIdx) =>
-        revertDeliveredContextToBaseline(s, checkpointStepIdx),
       persistContextSyncState: (s, acpSessionId) =>
         persistContextSyncState(this.ctx, s, acpSessionId),
       notifyChanged: (sessionID) => this.notifyChanged(sessionID),
@@ -840,9 +839,10 @@ export class SessionBridgeManager {
     }
   }
 
-  hasQueuedInput(sessionID: string): boolean {
+  needsHistoryOrigins(sessionID: string): boolean {
     const s = this.sessions.get(sessionID)
-    return !!(s?.activeTurn?.queuedInput || s?.steeredInput)
+    return !s?.acpSessionHasDispatchedPrompt || !!(s.activeTurn?.queuedInput || s.steeredInput ||
+      s.compaction?.foreign || s.pendingFreshHandoff || s.pendingCompactHandoff || s.pendingDesyncReset || s.lostAcpSessionId)
   }
 
   async preparePromptInputs(sessionID: string): Promise<void> {
@@ -1967,6 +1967,10 @@ export class SessionBridgeManager {
     options?: { readonly timeoutMs?: number },
   ): Promise<{ readonly markdown: string; readonly summary: string } | null> {
     return runQueryNativeUsage(this.compactionHost, sessionID, options)
+  }
+
+  contextDiagnostics(sessionID: string): string {
+    return formatContextDiagnostics(this.sessions.get(sessionID))
   }
 
   /** Background preparation does not publish this event; adoption does. */
@@ -4035,7 +4039,7 @@ export class SessionBridgeManager {
         }
         controller.enqueue({ type: "stream-start", warnings: [] })
         onStart(controller)
-        this.watchSubagents(s, turn)
+        if (!turn.finished) this.watchSubagents(s, turn)
       },
       cancel: () => {
         if (s.activeTurn === turn && turn.controller === stepController) {
@@ -4103,11 +4107,11 @@ export class SessionBridgeManager {
     this.closeOpenTextBlock(turn)
   }
 
-  private reportUnsentSteer(turn: ActiveTurn, reason: string): void {
+  private reportUnsentSteer(turn: ActiveTurn, reason: string, includeReminder = true): void {
     turn.unsentSteer = true
     this.closeOpenBlocks(turn)
     emitStreamTextDelta(turn, part => this.emitPart(turn, part),
-      `${reason} Please resend the follow-up with any attachments.`, ACP_STREAM_META)
+      includeReminder ? `${reason} Please resend the follow-up with any attachments.` : reason, ACP_STREAM_META)
     this.closeOpenTextBlock(turn)
   }
 
@@ -4823,6 +4827,9 @@ export class SessionBridgeManager {
         s.lastOpenCodeModelId = modelID
         const prevObservedID = s.compaction?.observedID
         if (input.checkpoint) observeCompaction(bridge.compactionHost, s, input.checkpoint, input.context)
+        // A failed resume or a deliberate handoff retires the old owner. Keep
+        // only its verified reference for this request, never the summary body.
+        const link = s.compaction?.link?.owner === s.acpSessionId ? s.compaction?.link : undefined
         const carried = !existingTurn && s.steeredInput?.generation === s.startGeneration ? s.steeredInput : undefined
         const prior = existingTurn?.queuedInput?.input ?? carried?.input
         if (prior) input = bridge.prependQueuedInput(input, prior)
@@ -4890,7 +4897,12 @@ export class SessionBridgeManager {
             for (const id of batch) bridge.deliverToolResult(existingTurn, id, matched.get(id))
             const interacting = hasPendingInteraction(existingTurn)
             const steerMode = resolveTurnSteerMode(existingTurn)
-            const steer = input.canSteer && bridge.isSteerEnabled() && !batch.size &&
+            // Reject an oversized correction before a legacy steer can cancel the live RPC.
+            const bytes = input.active.length ? promptTextBytes(separateAdjacentTextBlocks(
+              buildThinAcpPromptBlocks(input.active, { mediaCapabilities: procPromptMediaCapabilities(existingTurn.proc) }),
+            )) : 0
+            const rejected = oversizedPromptNotice(bytes)
+            const steer = !rejected && input.canSteer && bridge.isSteerEnabled() && !batch.size &&
               !interacting && !existingTurn.promptSettled && !bridge.reloadDraining
             if (!steer || steerMode !== "cancel") {
               let nativeSteer = steer && steerMode === "native" &&
@@ -4903,17 +4915,21 @@ export class SessionBridgeManager {
                     batch !== existingTurn.dispatchedCallIds) throw new DOMException("Steer superseded", "AbortError")
                 nativeSteer = !existingTurn.promptSettled && !bridge.reloadDraining && !hasBlockingToolsForSteer(existingTurn)
               }
-              if (steerMode !== "cancel" || interacting) {
+              if (steerMode !== "cancel" || interacting || rejected) {
                 bridge.retirePromotedSteers(s, existingTurn, input)
               }
               existingTurn.awaitingSteer = false
-              existingTurn.queuedInput = input.active.length ? { modelID, variant, input: {
+              existingTurn.queuedInput = !rejected && input.active.length ? { modelID, variant, input: {
                 ...input, prompt: input.active, context: undefined, checkpoint: undefined, media: undefined, historyOrigins: undefined,
               } } : undefined
               const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
                 for (const part of existingTurn.bufferedParts) bridge.enqueueToController(existingTurn, controller, part)
                 existingTurn.bufferedParts.length = 0
-                if (input.ambiguousPrefix) {
+                if (rejected) {
+                  s.lastPromptBytes = bytes
+                  releasePromptBatch(s, input)
+                  bridge.reportUnsentSteer(existingTurn, rejected, false)
+                } else if (input.ambiguousPrefix) {
                   bridge.reportUnsentSteer(existingTurn, "The follow-up could not be distinguished from earlier input.")
                 }
                 if (batch.size && !input.checkpoint && !existingTurn.promptSettled) {
@@ -5198,14 +5214,16 @@ export class SessionBridgeManager {
           const hasPriorTurns = input.hasHistory || (!!firstForkTurn && input.prompt.length > 1)
           const useHandoff = !queued && (needsHandoff || (hadFreshStart && hasPriorTurns))
           const forkCount = useHandoff && firstForkTurn ? await bridge.forkHandoffUserCount(s) : undefined
+          const context = useHandoff && input.historyOrigins?.length && !input.context
+            ? await bridge.readSessionContext(sessionID) : input.context
           const mediaCapabilities = procPromptMediaCapabilities(proc)
-          const blocks = useHandoff
-            ? buildTextOnlyHandoffPromptBlocks(input.prompt, {
-                maxChars: 16_000,
-                activeUserCount: forkCount ?? input.activeUserCount,
-                mediaCapabilities,
-              })
-            : buildThinAcpPromptBlocks((queued?.input ?? input).active, { mediaCapabilities })
+          // Finalize the handoff after the preamble and instruction deltas are known.
+          const handoff = useHandoff ? {
+            historySources: handoffSources(input, context),
+            activeUserCount: forkCount ?? input.activeUserCount,
+            mediaCapabilities,
+          } : undefined
+          const blocks = handoff ? [] : buildThinAcpPromptBlocks((queued?.input ?? input).active, { mediaCapabilities })
           signal?.throwIfAborted()
           if (isStaleInstall() || s.resetLock) throw new StaleAcpStartError()
           // Detect any internal `agy` auto-compaction (`step_type = 23`
@@ -5279,7 +5297,7 @@ export class SessionBridgeManager {
             legacyRebaseline,
             legacyRebaselineCovered,
             postCompactionApiReminder,
-            useHandoff,
+            handoff,
             liveCodeModeCatalogFp,
             codeModeCatalogDelta,
           }
@@ -5357,20 +5375,15 @@ export class SessionBridgeManager {
             turn.resumeRelay?.()
           }
           const dispatchPrompt = (blocks: AcpContentBlock[], request?: Awaited<ReturnType<typeof preparePrompt>>) => {
-            turn.forkMessageId = undefined
             const attemptId = acpSessionId
             const persistsHandoff = !!request && s.deferHandoffStorage === true
             if (request) {
               turn.proc = proc
               turn.acpSessionId = attemptId
               turn.acpGeneration = ensuredGeneration
-              if (!request.queued) turn.sentHandoff = request.useHandoff
-              turn.promptActivity = false
-              if (!persistsHandoff) s.pendingFreshHandoff = undefined
               let contextSyncChanged = false
               let clearedLegacyRebaseline = false
               if (request.liveApi !== undefined) {
-                const nextApiHashes = hashApiInstructionEntries(request.liveApi)
                 const adoptUnrecordedApi =
                   !request.legacyRebaseline &&
                   s.adoptUnrecordedApiBaseline === true &&
@@ -5388,6 +5401,44 @@ export class SessionBridgeManager {
                     : undefined
                 const combinedApiUpdate = [apiDelta, apiReminder].filter(Boolean).join("\n\n")
                 if (combinedApiUpdate) blocks.unshift({ type: "text", text: combinedApiUpdate })
+              }
+              if (request.codeModeCatalogDelta) blocks.unshift({ type: "text", text: request.codeModeCatalogDelta })
+              if (s.pendingPreambleSessionId === attemptId) {
+                const preamble = bridge.readPreamble(s.sessionID, s.cwd)
+                if (preamble !== undefined) blocks.unshift({ type: "text", text: preamble })
+              }
+              if (request.handoff) {
+                const nativeSummary = !firstForkTurn && input.checkpoint && s.interruptGeneration === interrupt &&
+                  s.compaction?.observedID === link?.id
+                  ? readDeferredSummary(bridge.compactionHost, link, input.context, input.prompt, input.checkpoint) : undefined
+                blocks = buildTextOnlyHandoffPromptBlocks(input.prompt, {
+                  ...request.handoff, prefix: blocks, nativeSummary,
+                  onHistorySize: size => { s.lastHandoffSize = size },
+                })
+              }
+              blocks = separateAdjacentTextBlocks(blocks)
+              s.lastPromptBytes = promptTextBytes(blocks)
+              const notice = oversizedPromptNotice(s.lastPromptBytes)
+              if (notice) {
+                releasePromptBatch(s, request.queued?.input ?? input)
+                if (request.queued && !turn.promptSettled) {
+                  turn.queuedInput = undefined
+                  bridge.reportUnsentSteer(turn, notice, false)
+                } else {
+                  bridge.finishTurnCleanStop(s, turn, notice, "input_too_large", true)
+                }
+                return
+              }
+              // Only a dispatch can consume the preamble and instruction versions.
+              if (!request.queued) turn.sentHandoff = !!request.handoff
+              turn.promptActivity = false
+              if (!persistsHandoff) s.pendingFreshHandoff = undefined
+              if (s.pendingPreambleSessionId === attemptId) {
+                preambleSentTo = attemptId
+                s.pendingPreambleSessionId = undefined
+              }
+              if (request.liveApi !== undefined) {
+                const nextApiHashes = hashApiInstructionEntries(request.liveApi)
                 if (!apiInstructionHashesEqual(s.deliveredApiHashes, nextApiHashes)) {
                   contextSyncChanged = true
                 }
@@ -5409,9 +5460,6 @@ export class SessionBridgeManager {
                   s.deliveredApiHashes = {}
                   contextSyncChanged = true
                 }
-              }
-              if (request.codeModeCatalogDelta) {
-                blocks.unshift({ type: "text", text: request.codeModeCatalogDelta })
               }
               if (request.liveCodeModeCatalogFp !== undefined) {
                 if (
@@ -5437,14 +5485,11 @@ export class SessionBridgeManager {
                   allowClear: clearedLegacyRebaseline,
                 })
               }
-              if (s.pendingPreambleSessionId === attemptId) {
-                preambleSentTo = attemptId
-                s.pendingPreambleSessionId = undefined
-                const preamble = bridge.readPreamble(s.sessionID, s.cwd)
-                if (preamble !== undefined) blocks.unshift({ type: "text", text: preamble })
-              }
               s.acpSessionHasDispatchedPrompt = true
-              if (s.compaction) s.compaction.foreign = false
+              if (s.compaction) {
+                s.compaction.foreign = false
+                if (!s.compaction.link?.native) s.compaction.link = undefined
+              }
               s.hasPromptSinceLastCompact = true
             }
             if (request && !request.queued) {
@@ -5461,12 +5506,13 @@ export class SessionBridgeManager {
                 turn.parentTranscriptOffset = 0
               }
             }
+            turn.forkMessageId = undefined
             turn.promptSettled = false
             const previous = turn.promptPromise && live.get(turn.promptPromise)
             if (!previous) completedPredecessor = false
             const usage = beginPromptUsage(turn, previous?.usage)
             const attemptProc = proc
-            const pending = proc.prompt(acpSessionId, separateAdjacentTextBlocks(blocks))
+            const pending = proc.prompt(acpSessionId, blocks)
             if (request && (!turn.promptPromise || request.queued)) {
               acknowledgePromptInput(s, request.queued?.input ?? input)
               turn.queuedInput = undefined

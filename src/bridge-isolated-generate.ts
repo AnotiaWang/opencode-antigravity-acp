@@ -37,6 +37,8 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractUpstreamApiErrorChunk,
+  oversizedPromptNotice,
+  promptTextBytes,
   separateAdjacentTextBlocks,
 } from "./history-sanitizer.js"
 
@@ -265,11 +267,14 @@ export async function runIsolatedGenerateStream(
     const mediaCapabilities = procPromptMediaCapabilities(proc)
     promptBlocks =
       nonSystemTurnCount > 1
-        ? buildTextOnlyHandoffPromptBlocks(options.prompt, {
-            maxChars: 16_000,
-            mediaCapabilities,
-          })
+        ? buildTextOnlyHandoffPromptBlocks(options.prompt, { mediaCapabilities })
         : buildThinAcpPromptBlocks(options.prompt, { mediaCapabilities })
+    promptBlocks = separateAdjacentTextBlocks(promptBlocks)
+    const notice = oversizedPromptNotice(promptTextBytes(promptBlocks))
+    if (notice) {
+      await runCleanup()
+      return { stream: createImmediateTextStream(notice, "input_too_large") }
+    }
     await host.authenticateProc(proc)
     if (host.isDisposed()) throw new PluginDisposedError()
     options.abortSignal?.throwIfAborted()
@@ -342,7 +347,7 @@ export async function runIsolatedGenerateStream(
       }
       let promptSucceeded = false
       proc
-        .prompt(activeSid, separateAdjacentTextBlocks(promptBlocks))
+        .prompt(activeSid, promptBlocks)
         .then((promptRes) => {
           if (finished) return
           finished = true

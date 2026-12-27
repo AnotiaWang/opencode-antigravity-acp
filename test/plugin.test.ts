@@ -939,7 +939,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     await bridge.disposeAll()
   })
 
-  test("buildTextOnlyHandoffPromptBlocks caps at 16k and drops tool/reasoning parts", () => {
+  test("buildTextOnlyHandoffPromptBlocks honors a smaller character cap and drops tool/reasoning parts", () => {
     const blocks = buildTextOnlyHandoffPromptBlocks(
       [
         { role: "user", content: [{ type: "text", text: "first question" }] },
@@ -976,7 +976,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     // Latest raw prompt is appended last.
     expect((blocks[blocks.length - 1] as any).text).toBe("continue in ACP now")
 
-    // 16k cap: oversized history keeps the newest turns and stays bounded.
+    // An explicit history cap still leaves the current input untouched.
     const bigText = "x".repeat(20_000)
     const capped = buildTextOnlyHandoffPromptBlocks(
       [

@@ -16,9 +16,11 @@ import {
   type CompactSessionOptions,
   type CompactSessionResult,
 } from "./bridge-types.js"
-import { ACP_PROVIDER_ID, buildLocalCompactionSummary, isLocalStatusMessage } from "./history-sanitizer.js"
+import { ACP_PROVIDER_ID, buildLocalCompactionSummary, isLocalStatusMessage, oversizedPromptNotice } from "./history-sanitizer.js"
 import { formatNativeUsageMarkdown, formatNativeUsageSummary } from "./native-usage-format.js"
-import { rememberCompactionInputs } from "./prompt-input.js"
+import { rememberCompactionInputs, watchCompactionDraft } from "./prompt-input.js"
+import { coversCompactionDraft, fingerprint, readDeferredSummary, type DeferredSummary } from "./checkpoint-reuse.js"
+import { applyNativeCheckpoint } from "./bridge-context-sync.js"
 
 export interface BridgeCompactionHost {
   readonly isDisposed: () => boolean
@@ -31,7 +33,6 @@ export interface BridgeCompactionHost {
   readonly getCatalog: () => readonly AcpDiscoveredModel[]
   readonly readLatestCheckpointSummary?: (acpSessionId: string, baselineStepIdx: number) => string | undefined
   readonly safeReadCheckpointStepBaseline: (acpSessionId: string | undefined) => number | undefined
-  readonly revertDeliveredContextToBaseline: (s: BridgeSession, checkpointStepIdx?: number) => void
   readonly persistContextSyncState: (s: BridgeSession, acpSessionId?: string) => Promise<void>
   readonly notifyChanged: (sessionID: string) => void
   readonly markAcpSessionLost: (s: BridgeSession, owner: AcpSessionOwner) => boolean
@@ -65,9 +66,14 @@ export interface BridgeCompactionHost {
   readonly runStorageRemove: (sessionID: string, expectedOwner: string) => Promise<void>
 }
 
+type SummarySource = "local" | "native" | "external"
+
 /** The host installs a checkpoint independently of the native trajectory. */
 export interface CompactionState {
   observedID?: string
+  source?: SummarySource
+  link?: DeferredSummary
+  outcome?: "verified" | "unconfirmed" | "unavailable" | "automatic" | "cancelled" | "failed"
   /** True after foreign work, false once a handoff or primary has accounted for it.
    * An ended event alone leaves the checkpoint's relationship to agy unknown. */
   foreign?: boolean
@@ -75,7 +81,26 @@ export interface CompactionState {
     readonly id: string
     readonly owner: string
     readonly action: "compact" | "handoff" | "none"
+    readonly source?: SummarySource
+    readonly hash?: string
+    readonly draft?: { turn: WeakRef<ActiveTurn>; unchanged: () => boolean }
   }
+}
+
+/** Local-only diagnostics, including when no ACP process is running. */
+export function formatContextDiagnostics(s?: BridgeSession): string {
+  const state = s?.compaction
+  const history = s?.lastHandoffSize
+  const bytes = s?.lastPromptBytes
+  const idx = s?.lastCheckpointStepIdx
+  return [
+    `OpenCode summary: ${state?.source ?? "unknown"}`,
+    `Native checkpoint: ${idx === undefined ? "unknown" : idx < 0 ? "none" : `#${idx}`} · ${state?.outcome ?? "no recent result"}`,
+    `Native compaction: ${s?.compactingPromise ? "running" : s?.pendingNativeCompact ? "pending" : "idle"}`,
+    `Deferred summary: ${state?.link?.native ? `linked to #${state.link.native.step}` : "none"}`,
+    `Last handoff (UTF-8): ${history ? `${history.original} → ${history.sent} bytes (${history.original - history.sent} trimmed)` : "none"}`,
+    `Last input (UTF-8): ${bytes === undefined ? "none" : `${bytes} bytes${oversizedPromptNotice(bytes) ? " · blocked" : ""}`}`,
+  ].join("\n\n")
 }
 
 function latestContextActivityEntry(
@@ -204,6 +229,8 @@ export function clearNativeCompactState(s: BridgeSession): void {
   s.pendingNativeCompact = undefined
   s.pendingCompactHandoff = undefined
   s.hasPromptSinceLastCompact = undefined
+  s.lastHandoffSize = undefined
+  s.lastPromptBytes = undefined
   // A missing-session retry can reuse the ActiveTurn on a new trajectory.
   if (s.activeTurn) s.activeTurn.suppressContextOverflowUsage = false
   // Reset can fall between the hook and the completion event. Retire that
@@ -211,6 +238,7 @@ export function clearNativeCompactState(s: BridgeSession): void {
   const previous = s.compaction
   s.compaction = previous && {
     observedID: previous.observedID,
+    source: previous.source,
     prepared: previous.prepared && { ...previous.prepared, action: "none" },
   }
   s.lastNativeCompactFailedAt = undefined
@@ -380,6 +408,9 @@ async function executeNativeCompact(
   if (!current() || proc.isClosed || !s.acpSessionHasDispatchedPrompt || s.pendingFreshHandoff ||
     s.hasPromptSinceLastCompact === false) return skipped
   const before = host.safeReadCheckpointStepBaseline(acpSessionId)
+  const state = s.compaction ??= {}
+  const link = state.link
+  const finished = s.completedAcpTurn
   const advanced = before !== undefined && s.lastCheckpointStepIdx !== undefined && before > s.lastCheckpointStepIdx
   let summary: string | undefined
   let checkpoint = before
@@ -402,11 +433,13 @@ async function executeNativeCompact(
       })
       if (!current() || proc.isClosed) return skipped
       if (response?.stopReason !== "end_turn") {
+        state.outcome = response?.stopReason === "cancelled" ? "cancelled" : "failed"
         if (response?.stopReason !== "cancelled") s.lastNativeCompactFailedAt = Date.now()
         return skipped
       }
     } catch (err) {
       if (!current()) return skipped
+      state.outcome = "failed"
       if ((err as { readonly acpTimeout?: unknown })?.acpTimeout && s.compactingNative && !proc.isClosed) {
         try { proc.cancel(acpSessionId) } catch {}
       }
@@ -417,15 +450,23 @@ async function executeNativeCompact(
       s.compactingNative = false
     }
     checkpoint = host.safeReadCheckpointStepBaseline(acpSessionId)
-    if (before !== undefined && checkpoint !== undefined && checkpoint > before) {
+    if (before !== undefined) {
+      // A completed RPC can leave the same window. Keep its usage, instruction
+      // baseline and fork point until we see a completed checkpoint.
+      if (checkpoint === undefined || checkpoint <= before) {
+        state.outcome = "unconfirmed"
+        s.lastNativeCompactFailedAt = Date.now()
+        return skipped
+      }
       try { summary = host.readLatestCheckpointSummary?.(acpSessionId, before) } catch {}
     }
   }
-  s.hasPromptSinceLastCompact = false
-  s.lastNativeCompactFailedAt = undefined
-  s.completedAcpTurn = undefined
-  s.contextUsage = undefined
-  host.revertDeliveredContextToBaseline(s, checkpoint)
+  if (summary && checkpoint !== undefined && link && !link.native && state.link === link &&
+    link.id === state.observedID && link.owner === acpSessionId && finished?.acpSessionId === acpSessionId &&
+    finished.proc === proc && finished.generation === generation) {
+    link.native = { step: checkpoint, hash: fingerprint(summary), reply: finished.checkpoint }
+  }
+  applyNativeCheckpoint(s, checkpoint, advanced ? "automatic" : before === undefined ? "unavailable" : "verified")
   await host.persistContextSyncState(s, acpSessionId)
   if (!current()) return skipped
   host.notifyChanged(s.sessionID)
@@ -496,8 +537,9 @@ export function observeCompaction(
   context?: readonly SessionMessage.Info[],
 ): void {
   if (host.isDisposed() || s.resetLock || host.getSession(s.sessionID) !== s) return
-  const id = checkpoint.completed?.id
-  if (!id) return
+  const completed = checkpoint.completed
+  if (!completed?.id) return
+  const id = completed.id
   const state = s.compaction ??= {}
   if (id === state.observedID) {
     // The switch back can be published after the ended event. Reconsider
@@ -508,6 +550,8 @@ export function observeCompaction(
   const prepared = state.prepared?.id === id ? state.prepared : undefined
   const activity = context && latestContextActivity(context)
   state.observedID = id
+  state.link = undefined
+  state.source = prepared?.hash && prepared.hash === fingerprint(completed.summary) ? prepared.source : undefined
   if (prepared) state.prepared = undefined
   if (prepared && s.acpSessionId && prepared.owner !== s.acpSessionId) return
   if (!prepared && !activity && !state.foreign) state.foreign = undefined
@@ -526,6 +570,9 @@ export function observeCompaction(
   const turn = s.activeTurn
   if (turn) {
     if (turn.acpSessionId !== owner || turn.acpGeneration !== s.startGeneration) return
+    if (state.source === "local" && prepared?.hash && prepared.draft?.turn.deref() === turn && prepared.draft.unchanged()) {
+      state.link = { owner, id, localHash: prepared.hash }
+    }
     turn.suppressContextOverflowUsage = true
   }
   s.pendingNativeCompact = owner
@@ -561,10 +608,12 @@ export async function compactSession(
   sessionID: string,
   options: CompactSessionOptions,
 ): Promise<CompactSessionResult> {
-  const fallbackFor = (unsent?: ReadonlyMap<string, unknown>) => ({
+  // An unavailable V2 window still uses V2 filtering: its serialized recent
+  // transcript can contain tool results removed from the compaction draft.
+  const fallbackFor = (context: readonly SessionMessage.Info[] = [], unsent?: ReadonlyMap<string, unknown>, native?: string) => ({
     ...skipped,
     summary: !options.fallbackSummary && !options.hasExistingResult && options.inputMessages
-      ? buildLocalCompactionSummary(options.inputMessages, undefined, unsent)
+      ? buildLocalCompactionSummary(native ? options.inputMessages.slice(2) : options.inputMessages, undefined, unsent, context, native)
       : options.fallbackSummary,
   })
   if (!sessionID || host.isDisposed()) return fallbackFor()
@@ -586,7 +635,7 @@ export async function compactSession(
     return options.hasExistingResult || options.adoptedSummary !== undefined
       ? fallbackFor() : { ...skipped, summary: "", abortedBackground: true }
   }
-  if (host.isDisposed() || (!stored && !request)) return fallbackFor()
+  if (host.isDisposed() || (!stored && !request)) return fallbackFor(context)
   const s = existing ?? host.getOrCreateSession(sessionID)
   const stale = () => {
     if (host.isDisposed() || host.getSession(sessionID) !== s) return true
@@ -600,30 +649,50 @@ export async function compactSession(
     return true
   }
   if (stale()) return fallbackFor()
-  const fallback = fallbackFor(request && rememberCompactionInputs(s, context, options.inputMessages))
+  const unsent = request && rememberCompactionInputs(s, context, options.inputMessages)
+  const provided = options.hasExistingResult || options.adoptedSummary !== undefined || !!options.fallbackSummary
+  const link = s.compaction?.link
+  const reuse = !provided && request?.canCompact && link && link.owner === stored && options.inputMessages
+    ? readDeferredSummary(host, link, context, options.inputMessages) : undefined
+  const fallback = fallbackFor(context, unsent, reuse)
   const active = s.activeTurn
   if (active) {
     await snapshotRelays(host, s, active, context, options.inputMessages)
-    if (stale()) return fallback
+    if (stale()) return reuse ? fallbackFor(context, unsent) : fallback
   }
   if (!stored || (s.acpSessionId && !s.acpSessionHasDispatchedPrompt) || s.pendingFreshHandoff) return fallback
   const state = s.compaction ??= {}
   const accountedID = state.foreign === false ? state.observedID : undefined
   const foreign = state.foreign || (context?.length
     ? latestContextActivity(context, accountedID) === "foreign" : options.hasUnseenNonAcpHistory)
-  const prepared = request && { id: request.id, owner: stored }
+  const prepared = request && {
+    id: request.id, owner: stored, hash: fingerprint(options.adoptedSummary ?? fallback.summary),
+    source: (provided ? "external" : "local") as SummarySource,
+  }
   if (foreign) {
     if (prepared) state.prepared = { ...prepared, action: "handoff" }
     return fallback
   }
   if (busy || active || s.startLock || s.foregroundTurnCount ||
     (options.inputMessages !== undefined && !request?.canCompact)) {
-    if (prepared && request.canCompact) state.prepared = { ...prepared, action: "compact" }
+    if (prepared && request.canCompact) {
+      const draft = active && !provided && !unsent?.size && context && options.inputMessages &&
+        coversCompactionDraft(context, options.inputMessages)
+        ? { turn: new WeakRef(active), unchanged: watchCompactionDraft(options.inputMessages) } : undefined
+      state.prepared = { ...prepared, action: "compact", draft }
+    }
     return { ...fallback, deferred: true }
   }
   if (prepared) state.prepared = { ...prepared, action: "none" }
+  if (reuse && prepared && s.hasPromptSinceLastCompact === false && options.inputMessages?.length === 2) {
+    state.prepared = { ...prepared, action: "none", source: "native", hash: fingerprint(reuse) }
+    return { summary: reuse, compactedNative: false }
+  }
   const outcome = await runNativeCompact(host, s, { modelID: options.modelID, variant: options.variant, owner: stored })
   const summary = outcome.summary ?? fallback.summary
+  if (outcome.summary && !options.hasExistingResult && prepared && state.prepared?.id === prepared.id) {
+    state.prepared = { ...state.prepared, source: "native", hash: fingerprint(outcome.summary) }
+  }
   if (outcome.unsupported && prepared && state.prepared?.id === prepared.id && s.acpSessionId === stored) {
     state.prepared = { ...prepared, action: "handoff" }
   }

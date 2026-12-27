@@ -195,6 +195,46 @@ test("prepends only once per session/new, including warmed sessions and handoffs
   }
 })
 
+test("the handoff reserves wire bytes for the preamble and all new text blocks", async () => {
+  const preamble = "前".repeat(4000)
+  writeFileSync(preamblePath, preamble)
+  const { bridge, prompts, send } = mockBridge()
+  const quote = "引用".repeat(9000)
+  const final = "request".repeat(4000)
+  try {
+    await send([assistant("start" + "🌙".repeat(70_000) + "end"), user(quote), user(final)])
+    const wire = prompts[0].blocks.map(b => b.type === "text" ? b.text : "")
+    expect(Buffer.byteLength(wire.join(""))).toBeLessThanOrEqual(180_000)
+    expect(Buffer.byteLength(wire[1])).toBeGreaterThan(85_000)
+    expect(wire[0]).toBe(preamble + "\n\n")
+    expect(wire[1].includes("start")).toBe(true)
+    expect(wire[1].endsWith("end\n\n")).toBe(true)
+    expect(wire[1].isWellFormed() && !wire[1].includes("�")).toBe(true)
+    expect(wire.slice(2)).toEqual([quote + "\n\n", final])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
+test("oversized text after adding the preamble is rejected locally without consuming it", async () => {
+  writeFileSync(preamblePath, "opening")
+  const { bridge, prompts, send } = mockBridge()
+  try {
+    const out = await send([user("新".repeat(63_993)), user("last")])
+    expect(prompts.length).toBe(0)
+    expect(out.content.some(p => p.type === "text" && p.text.includes("UTF-8") && p.text.includes("resend"))).toBe(true)
+    expect(bridge.contextDiagnostics(sessionID)).toContain("191994 bytes · blocked")
+    await send([user("smaller")])
+    expect(prompts.map(p => p.blocks)).toEqual([[text("opening\n\n"), text("smaller")]])
+    await send([user("x".repeat(191_985))])
+    expect(prompts[1].blocks[0].text.length).toBe(191_985)
+    await send([user("x".repeat(191_986))])
+    expect(prompts).toHaveLength(2)
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
 test("an abort during setup does not read or consume the pending preamble", async () => {
   writeFileSync(preamblePath, "opening")
   const controller = new AbortController()

@@ -41,7 +41,7 @@ export interface BridgeUsageHost {
     acpSessionId: string,
   ) => { readonly idx: number; readonly usage: DecodedGenMetadataUsage } | undefined
   readonly readToolStep: typeof readAgyToolStep
-  readonly didNativeCheckpointAdvance?: (s: BridgeSession, acpSessionId: string) => boolean
+  readonly syncNativeCheckpoint?: (s: BridgeSession, acpSessionId: string) => void
   readonly notifyChanged: (sessionID: string) => void
 }
 
@@ -541,11 +541,7 @@ function maybeClearOverflowSuppressionOnCheckpoint(
 ): void {
   if (!turn.suppressContextOverflowUsage || !acpSid || s.acpSessionId !== acpSid ||
     (turn.acpGeneration !== undefined && s.startGeneration !== turn.acpGeneration)) return
-  if (host.didNativeCheckpointAdvance?.(s, acpSid)) {
-    turn.suppressContextOverflowUsage = false
-    s.pendingNativeCompact = false
-    if (!s.compaction?.foreign) s.pendingCompactHandoff = false
-  }
+  host.syncNativeCheckpoint?.(s, acpSid)
 }
 
 export function consumeIntermediateStepUsage(

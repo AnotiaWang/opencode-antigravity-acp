@@ -412,8 +412,8 @@ test.each(["live", "foreign compaction", "failed resume", "lost session"] as con
     } else {
       expect(sid).toBe(scenario === "failed resume" ? "acp-0-1" : "acp-0-2")
       const prior = blocks.slice(0, -1).map((b) => b.type === "text" ? b.text : "").join("")
-      // Adjacent ACP text blocks are separated by an additional newline on the wire.
-      expect(prior.trimEnd().length).toBeLessThanOrEqual(16_000)
+      expect(Buffer.byteLength(prior + text)).toBeLessThanOrEqual(180_000)
+      expect(prior.length).toBeGreaterThan(170_000)
       expect(prior).toContain("Earlier work")
       expect(prior).not.toContain(text)
     }

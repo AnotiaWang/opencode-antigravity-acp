@@ -1,4 +1,5 @@
 import { pathToFileURL } from "node:url"
+import type { SessionMessage } from "@opencode/schema/session-message"
 import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
@@ -971,8 +972,127 @@ export function separateAdjacentTextBlocks(
 export const TEXT_ONLY_HANDOFF_HEADER =
   "Historical conversation context (new session; plain text only; not a new request; prior tool calls, reasoning, and context reads were not carried over):"
 
-/** Appended when a single over-budget history line must be cut to fit. */
-const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
+// agy 1.6.4 accepted larger ACP prompts but cut the combined USER_REQUEST at
+// 192,000 UTF-8 bytes. Leave room for native framing and metadata. This only
+// limits how much history we add, never the active input or its attachments.
+const HANDOFF_TEXT_BYTES = 180_000
+// Above this point even the user text itself loses its tail on agy 1.6.4.
+const MAX_PROMPT_TEXT_BYTES = 192_000 - Buffer.byteLength("<USER_REQUEST>\n")
+
+export function promptTextBytes(blocks: readonly AcpContentBlock[]): number {
+  return blocks.reduce((bytes, b) => b.type === "text" ? bytes + Buffer.byteLength(b.text) : bytes, 0)
+}
+
+export function oversizedPromptNotice(bytes: number): string | undefined {
+  if (bytes > MAX_PROMPT_TEXT_BYTES) {
+    return `Antigravity ACP did not send this input (${bytes} UTF-8 bytes; maximum ${MAX_PROMPT_TEXT_BYTES}). ` +
+      "Shorten the text or references and resend the message with its attachments."
+  }
+}
+
+export interface HandoffSize {
+  readonly original: number
+  readonly sent: number
+}
+
+const HISTORY_MARKER = "\n... [truncated]\n"
+
+// Session requests lower synthetic, skill and compaction records to role:user.
+// Only use stored IDs for attribution. All text comes from the outgoing draft.
+export type HistorySource = "user" | "attached" | "context" | "summary" | "skip"
+
+export function historySources(context?: readonly SessionMessage.Info[]): Map<string, HistorySource> {
+  const sources = new Map<string, HistorySource>()
+  if (!context) return sources
+  for (const [i, msg] of context.entries()) {
+    if (!msg.id) continue
+    if (msg.metadata?.source === ACP_NOTICE_METADATA_SOURCE || msg.metadata?.notice === "instructions") {
+      sources.set(msg.id, "skip")
+    } else if (msg.type === "compaction" && msg.status === "completed") sources.set(msg.id, "summary")
+    else if (msg.type === "user") sources.set(msg.id, "user")
+    else if (msg.type === "skill" || msg.type === "shell") sources.set(msg.id, "context")
+    else if (msg.type === "synthetic") {
+      // A quoted selection may carry the entire question beside an empty user
+      // record. Reserve space for it without promoting it to a user instruction.
+      sources.set(msg.id, context[i + 1]?.type === "user" ? "attached" : "context")
+    }
+  }
+  return sources
+}
+
+type HistoryGroup = "summary" | "user" | "assistant" | "context"
+type HistoryEntry = { group: HistoryGroup; text: string; legacyTail?: boolean }
+
+function historyGroup(role: "user" | "assistant", source?: HistorySource): HistoryGroup {
+  if (role === "assistant") return "assistant"
+  return source === "summary" || source === "context" ? source : "user"
+}
+
+/** Keep both ends, counting the marker and stopping at code point boundaries. */
+function excerpt(entry: HistoryEntry, limit: number, utf8: boolean): string {
+  const { text } = entry
+  if (limit < HISTORY_MARKER.length + 32) return ""
+  if (entry.legacyTail) return truncateTextKeepTail(text, limit)
+  // A local summary starts with the previous checkpoint, followed by newer
+  // requests and results. Leave extra room for that chronological tail.
+  const available = limit - HISTORY_MARKER.length
+  const split = Math.floor(available / (entry.group === "summary" ? 3 : 2))
+  if (utf8) {
+    const bytes = Buffer.from(text)
+    let end = split
+    let start = bytes.length - (available - split)
+    while ((bytes[end] & 0xc0) === 0x80) end--
+    while ((bytes[start] & 0xc0) === 0x80) start++
+    return bytes.toString("utf8", 0, end) + HISTORY_MARKER + bytes.toString("utf8", start)
+  }
+  const head = text.slice(0, split).replace(/[\uD800-\uDBFF]$/, "")
+  const tail = text.slice(split - available).replace(/^[\uDC00-\uDFFF]/, "")
+  return head + HISTORY_MARKER + tail
+}
+
+/** Both formats spend two separator characters per entry. Fully fund short
+ * groups first, then divide the remainder among the groups still competing. */
+function fitHistory(entries: HistoryEntry[], budget: number, unit: "chars" | "utf8" = "chars"): string[] {
+  if (budget <= 0) return []
+  const group = (weight: number) => ({ weight, size: 0, count: 0, remaining: 0 })
+  const groups = { summary: group(5), user: group(2), assistant: group(2), context: group(1) }
+  const cost = (text: string) => (unit === "utf8" ? Buffer.byteLength(text) : text.length) + 2
+  const sizes = entries.map(entry => {
+    const size = cost(entry.text)
+    groups[entry.group].size += size
+    groups[entry.group].count++
+    return size
+  })
+  const ordered = Object.values(groups).sort((a, b) => a.size / a.weight - b.size / b.weight)
+  let weight = ordered.reduce((sum, group) => sum + group.weight, 0)
+  for (const group of ordered) {
+    group.remaining = Math.min(group.size, Math.floor(budget * group.weight / weight))
+    budget -= group.remaining
+    weight -= group.weight
+  }
+  const kept: string[] = []
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]
+    const group = groups[entry.group]
+    // Share scarce space across recent reports instead of spending the entire
+    // allocation on a single large tool notification.
+    group.size -= sizes[i]
+    const share = Math.floor(group.remaining / Math.min(group.count, 6))
+    group.count--
+    // Give this entry any space that older entries couldn't use anyway.
+    const limit = Math.min(group.remaining, Math.max(128, share, group.remaining - group.size))
+    const text = sizes[i] <= limit ? entry.text : excerpt(entry, limit - 2, unit === "utf8")
+    if (!text) continue
+    kept.push(text)
+    group.remaining -= sizes[i] <= limit ? sizes[i] : cost(text)
+  }
+  return kept.reverse()
+}
+
+/** Preserve whitespace in visible history unless an internal line needs removal. */
+function sanitizeHistoryText(text: string): string {
+  return UNSAFE_INTERNAL_SIGNATURE.test(text) ? stripUnsafeInternalLines(text) : text
+}
 
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
@@ -988,31 +1108,46 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
 }
 
 /**
- * T3-Code-style `create_with_handoff` prompt builder (v0.2.0).
- * Plain-text-only handoff: ONLY `[Historical user]` / `[Historical assistant]`
- * text turns (capped at `maxChars`, default 16,000), dropping all reasoning,
- * tool calls, tool results, schemas, todos, and approvals — followed by the
- * latest raw user prompt + attachments. Zero `<workspace_tools_bridge>`,
- * zero OpenCode system prompt, zero tool schema injection.
+ * Transfer only bounded, visible history. The active messages and supported
+ * attachments follow in SDK order, outside the history budget.
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
   options?: {
+    /** Optional tighter limit on history alone. */
     readonly maxChars?: number
+    /** Preamble and live instruction updates already selected for this dispatch. */
+    readonly prefix?: readonly AcpContentBlock[]
+    readonly onHistorySize?: (size: HandoffSize) => void
+    /** Verified replacement of the checkpoint and the reply finishing its turn. */
+    readonly nativeSummary?: string
     readonly activeUserCount?: number
+    readonly historySources?: ReadonlyMap<LanguageModelV3Prompt[number], HistorySource>
     readonly mediaCapabilities?: AcpPromptMediaCapabilities
   },
 ): AcpContentBlock[] {
-  const maxChars = options?.maxChars ?? 16_000
+  const prefix = options?.prefix ?? []
   const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
-  }
   const activeStart = trailingInputStart(nonSystem, options?.activeUserCount)
-  const priorMsgs = nonSystem.slice(0, activeStart)
+  const blocks = [...prefix]
+  for (let i = activeStart; i < nonSystem.length; i++) {
+    appendUserMessageBlocks(nonSystem[i], blocks, options)
+  }
 
-  const lines: string[] = []
-  for (const msg of priorMsgs) {
+  // Adjacent ACP text blocks can acquire up to two separator bytes each.
+  // Binary media is sent separately; textual attachment fallbacks count here.
+  let remaining = HANDOFF_TEXT_BYTES
+  for (const block of blocks) {
+    if (block.type === "text") remaining -= Buffer.byteLength(block.text) + 2
+  }
+  const framing = TEXT_ONLY_HANDOFF_HEADER.length + 1
+  const budget = Math.min(remaining, options?.maxChars ?? Infinity)
+  if (budget <= framing && blocks.length > prefix.length && !options?.onHistorySize) return blocks
+
+  const entries: HistoryEntry[] = []
+  const native = activeStart >= 2 && options?.nativeSummary && sanitizeHistoryText(options.nativeSummary)
+  if (native) entries.push({ group: "summary", text: `[Historical summary]: ${native}` })
+  for (const msg of nonSystem.slice(native ? 2 : 0, activeStart)) {
     if (msg.role !== "user" && msg.role !== "assistant") continue
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
@@ -1020,46 +1155,25 @@ export function buildTextOnlyHandoffPromptBlocks(
     // OpenCode's synthetic tool-result media carrier only holds attachments
     // for a dropped tool-result; don't replay its bare prefix as a user turn.
     if (options?.activeUserCount === undefined && isSyntheticToolResultMediaMessage(msg)) continue
-    const text = stripUnsafeInternalLines(extractHistoryText(msg))
+    const source = options?.historySources?.get(msg)
+    if (source === "skip") continue
+    const text = sanitizeHistoryText(extractHistoryText(msg))
     if (!text) continue
-    lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
+    const group = historyGroup(msg.role, source)
+    const label = source === "attached" || group === "context" ? "context" : msg.role
+    entries.push({ group, text: `[Historical ${label}]: ${text}` })
   }
 
-  // Newest-first budget: drop oldest lines first so the most recent context survives.
-  // The header line is framing overhead reserved up front (the "\n\n"
-  // separators and trailing newline are already counted by the +2 per line
-  // below), so the entire historical block (excluding the latest user prompt)
-  // never exceeds maxChars. The truncation marker length is reserved too.
-  const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
-  const budget = Math.max(0, maxChars - framingOverhead)
-  let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
-  while (lines.length > 1 && total > budget) {
-    const dropped = lines.shift()!
-    total -= dropped.length + 2
-  }
-  if (lines.length === 1 && lines[0].length + 2 > budget) {
-    if (budget <= HANDOFF_TRUNCATION_MARKER.length + 2) {
-      lines.length = 0
-    } else {
-      lines[0] = `${lines[0].slice(0, budget - HANDOFF_TRUNCATION_MARKER.length - 2)}${HANDOFF_TRUNCATION_MARKER}`
-    }
-  }
-
-  const blocks: AcpContentBlock[] = []
-  if (lines.length > 0) {
-    blocks.push({
-      type: "text",
-      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`,
-    })
-  }
-
-  for (let i = activeStart; i < nonSystem.length; i++) {
-    appendUserMessageBlocks(nonSystem[i], blocks, options)
-  }
-
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
-  }
+  // Three bytes per UTF-16 code unit also covers surrogate pairs. A caller's
+  // smaller character cap can be used directly when it is guaranteed to fit.
+  const lines = fitHistory(entries, budget - framing, budget * 3 <= remaining ? "chars" : "utf8")
+  const history = lines.length ? `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n\n` : ""
+  options?.onHistorySize?.({
+    original: entries.length ? entries.reduce((n, e) => n + Buffer.byteLength(e.text) + 2, framing) : 0,
+    sent: Buffer.byteLength(history),
+  })
+  if (history) blocks.splice(prefix.length, 0, { type: "text", text: history })
+  if (blocks.length === prefix.length) blocks.push({ type: "text", text: "Continue." })
   return blocks
 }
 
@@ -1141,9 +1255,9 @@ function checkpointBody(text: string) {
 
 /** V2 serializes `recent` independently of the final compaction draft. Only
  * carry the summary visible on the wire, never the transcript or job lists. */
-export function checkpointHandoffText(text: string, stored?: string): string {
+function visibleCheckpointSummary(text: string, stored?: string): string {
   const body = checkpointBody(text.trimStart())
-  if (!body.startsWith(SUMMARY_OPEN)) return "[Prior conversation checkpoint]"
+  if (!body.startsWith(SUMMARY_OPEN)) return ""
   const raw = body.slice(SUMMARY_OPEN.length)
   // A stored summary can itself mention closing tags. If a plugin changed it,
   // use the first complete visible field rather than restoring the old text.
@@ -1151,7 +1265,12 @@ export function checkpointHandoffText(text: string, stored?: string): string {
   const verified = stored !== undefined && ((raw.startsWith(stored) && raw.startsWith(SUMMARY_CLOSE, stored.length)) ||
     (raw.startsWith("\n") && raw.startsWith(stored, 1) && raw.startsWith(`\n${SUMMARY_CLOSE}`, stored.length + 1)))
   const summary = verified ? stored : end < 0 ? "" : raw.slice(0, end).trim()
-  if (!summary || (!verified && summary.includes(RECENT_CONTEXT_OPEN))) return "[Prior conversation checkpoint]"
+  return !verified && summary.includes(RECENT_CONTEXT_OPEN) ? "" : summary
+}
+
+export function checkpointHandoffText(text: string, stored?: string): string {
+  const summary = visibleCheckpointSummary(text, stored)
+  if (!summary) return "[Prior conversation checkpoint]"
   return `${CHECKPOINT_OPEN}\n${SUMMARY_OPEN}${summary}${SUMMARY_CLOSE}\n${CHECKPOINT_CLOSE}`
 }
 
@@ -1222,43 +1341,33 @@ function stripLocalCompactionBoilerplate(raw: string): string {
   return out
 }
 
+/** Older local checkpoints are chronological chat logs. Retain their newest
+ * lines when no structured record is available to identify the summary. */
 function truncateTextKeepTail(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text
-  const omittedApprox = text.length - maxChars
-  const marker = `... [truncated ${omittedApprox} earlier chars]\n`
-  if (maxChars <= marker.length + 20) {
-    return text.slice(text.length - Math.max(0, maxChars))
-  }
-  const tailBudget = maxChars - marker.length
-  let tail = text.slice(text.length - tailBudget)
-  const nlIdx = tail.indexOf("\n")
-  if (nlIdx > 0 && nlIdx < 200 && nlIdx < tail.length - 100) {
-    tail = tail.slice(nlIdx + 1)
-  }
-  const actualOmitted = text.length - tail.length
-  return `... [truncated ${actualOmitted} earlier chars]\n${tail}`
+  const marker = `... [truncated ${text.length} earlier chars]\n`
+  const tail = text.slice(marker.length - maxChars).replace(/^[\uDC00-\uDFFF]/, "")
+  return `... [truncated ${text.length - tail.length} earlier chars]\n${tail}`
 }
 
-/**
- * Builds a deterministic plain-text checkpoint summary for OpenCode's
- * `compaction` hook so outer compaction never injects a synthetic summary turn
- * into the live `agy acp` conversation.
- *
- * Also preserves prior checkpoints (both legacy `part.type === "compaction"`
- * and OpenCode v2's `<conversation-checkpoint>` user text wrapper) without
- * nesting or losing recent turns, and uses a generous default budget (24,000
- * chars) that trims oldest earlier text first (`truncateTextKeepTail`).
- */
+/** Portable history for OpenCode while agy finishes its own turn. Budget by
+ * source, but keep the draft order so corrections still follow their prompts. */
 export function buildLocalCompactionSummary(
   messages: readonly any[],
   maxChars = 24_000,
   unsent?: ReadonlyMap<string, unknown>,
+  context?: readonly SessionMessage.Info[],
+  nativeSummary?: string,
 ): string {
-  const turns: Array<{ readonly text: string; readonly isPriorCheckpoint: boolean }> = []
-  const skipNotices = messages.some(msg => msg?.metadata?.source !== ACP_NOTICE_METADATA_SOURCE)
+  const sources = historySources(context)
+  const prior = context?.findLast((m): m is SessionMessage.CompactionCompleted => m.type === "compaction" && m.status === "completed")
+  const turns: HistoryEntry[] = []
+  if (nativeSummary) turns.push({ group: "summary", text: `[Prior summary]\n${sanitizeHistoryText(nativeSummary)}` })
   for (const msg of messages) {
     if (!msg || (msg.role !== "user" && msg.role !== "assistant")) continue
-    if (skipNotices && msg.metadata?.source === ACP_NOTICE_METADATA_SOURCE) continue
+    const source = sources.get(msg.id)
+    const legacy = !msg.id && !context
+    if (source === "skip" || msg.metadata?.source === ACP_NOTICE_METADATA_SOURCE || msg.metadata?.notice === "instructions") continue
     // Only the final, plugin-editable draft may supply these inputs after adoption.
     if (msg.role === "user" && unsent?.has(msg.id)) continue
     if (!Array.isArray(msg.content)) continue
@@ -1274,12 +1383,25 @@ export function buildLocalCompactionSummary(
       } else if (part.type === "text" && typeof part.text === "string") {
         const trimmed = part.text.trim()
         if (!trimmed) continue
-        const cp = parseOpenCodeCheckpoint(trimmed)
+        if (msg.role === "user" && !legacy && trimmed.startsWith(CHECKPOINT_OPEN) &&
+          (source === "summary" || (!source && trimmed.includes(CHECKPOINT_CLOSE) && checkpointBody(trimmed).startsWith(SUMMARY_OPEN)))) {
+          const summary = visibleCheckpointSummary(trimmed, prior?.id === msg.id ? prior?.summary : undefined)
+          // The summary itself can start with a user's literal checkpoint example.
+          // Only peel our own header; never parse roles or wrappers in its body.
+          if (summary && summary !== LOCAL_COMPACTION_EMPTY_HEADER) {
+            priorCheckpointChunks.push(summary.startsWith(LOCAL_COMPACTION_HEADER)
+              ? summary.slice(LOCAL_COMPACTION_HEADER.length).trim() : summary)
+          }
+          const end = trimmed.lastIndexOf(CHECKPOINT_CLOSE)
+          if (end >= 0) textChunks.push(trimmed.slice(end + CHECKPOINT_CLOSE.length).trim())
+          continue
+        }
+        const cp = msg.role === "user" && legacy && parseOpenCodeCheckpoint(trimmed)
         if (cp) {
           const unwrappedSummary = cp.summary ? stripLocalCompactionBoilerplate(cp.summary) : ""
           if (unwrappedSummary) priorCheckpointChunks.push(unwrappedSummary)
-          // Role markers are unescaped transcript text. Keep them as history
-          // under the same budget without assigning new roles to their lines.
+          // V2 regenerates `recent` from stored rows, bypassing draft filters.
+          // Only legacy, unstructured callers rely on it for prior history.
           if (cp.recentContext && !unwrappedSummary.endsWith(cp.recentContext)) priorCheckpointChunks.push(cp.recentContext)
           if (cp.trailing) textChunks.push(cp.trailing)
         } else {
@@ -1289,53 +1411,24 @@ export function buildLocalCompactionSummary(
     }
 
     if (priorCheckpointChunks.length > 0) {
-      const priorText = priorCheckpointChunks.join("\n\n").trim()
-      const cleanedPrior = UNSAFE_INTERNAL_SIGNATURE.test(priorText)
-        ? stripUnsafeInternalLines(priorText)
-        : priorText
+      const cleanedPrior = sanitizeHistoryText(priorCheckpointChunks.join("\n\n").trim())
       if (cleanedPrior) {
-        turns.push({ text: cleanedPrior, isPriorCheckpoint: true })
+        const text = cleanedPrior.startsWith("[Prior summary]\n") ? cleanedPrior : `[Prior summary]\n${cleanedPrior}`
+        turns.push({ group: "summary", text, legacyTail: legacy })
       }
     }
 
-    const text = textChunks.join("\n").trim()
-    if (!text) continue
-
-    const cleaned = UNSAFE_INTERNAL_SIGNATURE.test(text) ? stripUnsafeInternalLines(text) : text
+    const cleaned = sanitizeHistoryText(textChunks.join("\n").trim())
     if (!cleaned) continue
 
-    const label = msg.role === "user" ? "[User]" : "[Assistant]"
-    turns.push({ text: `${label}\n${truncateText(cleaned, 4000)}`, isPriorCheckpoint: false })
+    const group = historyGroup(msg.role, source)
+    const label = group === "assistant" ? "Assistant" : group === "user" && source !== "attached" ? "User" : "Context"
+    turns.push({ group, text: `[${label}]\n${cleaned}` })
   }
 
   const header = LOCAL_COMPACTION_HEADER
-  if (turns.length === 0) {
-    return LOCAL_COMPACTION_EMPTY_HEADER
-  }
-
-  const budget = Math.max(200, maxChars - header.length - 4)
-  const kept: string[] = []
-  let used = 0
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const entry = turns[i]
-    const sep = kept.length > 0 ? 2 : 0
-    if (used + sep + entry.text.length > budget) {
-      const trimFn = entry.isPriorCheckpoint ? truncateTextKeepTail : truncateText
-      if (kept.length === 0) {
-        kept.unshift(trimFn(entry.text, budget))
-      } else {
-        const remaining = budget - used - sep
-        if (remaining >= 200) {
-          kept.unshift(trimFn(entry.text, remaining))
-        }
-      }
-      break
-    }
-    kept.unshift(entry.text)
-    used += sep + entry.text.length
-  }
-
-  return `${header}\n\n${kept.join("\n\n")}`
+  const kept = fitHistory(turns, maxChars - header.length)
+  return kept.length ? `${header}\n\n${kept.join("\n\n")}` : LOCAL_COMPACTION_EMPTY_HEADER.slice(0, Math.max(0, maxChars))
 }
 
 export const COMPACTED_INPUT_ERROR =

@@ -2722,7 +2722,10 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
       discoverAgyMcps: () => [],
       readCheckpointStepBaseline: () => checkpointIdx,
       createProc: () => {
-        const p = makeFakeProc({ supportsAppend: true, nativeCompact: true })
+        const p = createFakeProc({ supportsAppend: true, agentVersion: "1.5.30", onPrompt: (_id, blocks) => {
+          if (blocks[0]?.type === "text" && blocks[0].text === "/compact") checkpointIdx++
+          return { stopReason: "end_turn" }
+        } })
         procs1.push(p)
         return p
       },
@@ -2745,7 +2748,7 @@ describe("Mid-session instruction notice filtering (Thin ACP boundary)", () => {
         ).stream,
       )
       // Manual compact sets pendingPostCompactionApiReminder and persists it
-      await bridge1.compactSession(sid, { fallbackSummary: "summary" })
+      expect((await bridge1.compactSession(sid, { fallbackSummary: "summary" })).compactedNative).toBe(true)
     } finally {
       await bridge1.disposeAll()
     }
