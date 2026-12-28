@@ -1258,6 +1258,8 @@ describe("native steer usage", () => {
     })
     let step = await send("first")
     const { promptCalls, emitUpdate } = factory.handles[0]
+    // Activate native async work so this turn uses native session/prompt steering.
+    emitUpdate({ sessionUpdate: "tool_call", toolCallId: "sub-usage-1", name: "invoke_subagent", status: "completed" })
     const db = new Database(join(dir, `${promptCalls[0].sid}.db`))
     db.exec("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);")
     const finish = async () => (await readAllParts(step.stream)).find(p => p.type === "finish")!.usage

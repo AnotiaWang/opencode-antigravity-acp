@@ -28,6 +28,7 @@ import {
   isAgyVersionAtLeast,
   resolveAcpModelTarget,
   selectAcpAllowOption,
+  supportsAcpNativeSteer,
   type AcpContentBlock,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
@@ -136,6 +137,7 @@ import {
   RELAYED_TOOL_DRAIN_TIMEOUT_MS,
   SETTLING_PROMPT_TIMEOUT_MS,
   STEER_CANCEL_SETTLE_TIMEOUT_MS,
+  STEER_RELAY_ACK_TIMEOUT_MS,
   STORAGE_KEY_PREFIX,
   PluginDisposedError,
   StaleAcpStartError,
@@ -158,6 +160,8 @@ import {
   isVisibleStepStreamPart,
   isWaitingForHost,
   normalizeCatalog,
+  parsePostMessageAction,
+  parseSwarmToolAction,
   procNeedsProcessPerSessionFallback,
   procPromptMediaCapabilities,
   procSupportsSystemPromptAppend,
@@ -336,6 +340,7 @@ export class SessionBridgeManager {
   private readonly relayedToolDrainTimeoutMs: number
   private readonly backgroundTextIdleFlushMs: number
   private readonly backgroundCommandPollMs: number
+  private readonly steerRelayAckTimeoutMs: number
   private readonly warnFn: (message: string) => void
   private readonly sessionLease: AcpSessionLeaseManager
   private readonly onProcessExit: () => void
@@ -391,6 +396,8 @@ export class SessionBridgeManager {
       options?.backgroundTextIdleFlushMs ?? BACKGROUND_TEXT_IDLE_FLUSH_MS
     this.backgroundCommandPollMs =
       options?.backgroundCommandPollMs ?? 1_000
+    this.steerRelayAckTimeoutMs =
+      options?.steerRelayAckTimeoutMs ?? STEER_RELAY_ACK_TIMEOUT_MS
     this.warnFn = options?.warn ?? ((message) => console.warn(message))
     this.sessionLease = options?.sessionLease ?? new AcpSessionLeaseManager()
     this.onProcessExit = () => {
@@ -889,9 +896,14 @@ export class SessionBridgeManager {
       this.ownsAcpSession(s, { proc: turn.proc, acpSessionId: turn.acpSessionId, generation: turn.acpGeneration })
   }
 
+  private clearNativeSwarm(s: BridgeSession): void {
+    s.nativeSwarm = undefined
+  }
+
   private markAcpSessionLost(s: BridgeSession, owner: AcpSessionOwner): boolean {
     if (!this.ownsAcpSession(s, owner) || s.resetLock || this.disposed) return false
     s.completedAcpTurn = undefined
+    this.clearNativeSwarm(s)
     if (s.lostAcpSessionId !== owner.acpSessionId) {
       s.lostAcpSessionId = owner.acpSessionId
       s.lastModelId = undefined
@@ -1220,6 +1232,7 @@ export class SessionBridgeManager {
     s.nativeCompactSupported = undefined
     s.nativeUsageSupported = undefined
     s.lastModelId = undefined
+    this.clearNativeSwarm(s)
   }
 
   /**
@@ -1253,6 +1266,7 @@ export class SessionBridgeManager {
       if (s.proc === proc) {
         s.lastModelId = undefined
         s.systemPromptAppendSupported = undefined
+        this.clearNativeSwarm(s)
       }
       await this.disposeSupersededProc(proc, s)
       if (parkedAcpSid && !s.proc && !s.startLock) {
@@ -1825,6 +1839,7 @@ export class SessionBridgeManager {
         const prevAcpSid = s.acpSessionId
         const prevLostAcpSid = s.lostAcpSessionId
         if (opts.disposeProc) {
+          this.clearNativeSwarm(s)
           const proc = s.proc
           if (!opts.preserveAcpSession) {
             s.acpSessionId = undefined
@@ -1883,6 +1898,7 @@ export class SessionBridgeManager {
           this.untrackWarmedIdle(sessionID)
         } else {
           s.completedAcpTurn = undefined
+          this.clearNativeSwarm(s)
           if (opts.disposeProc && s.forkPending) s.forkResolved = true
           this.clearBoundAcpState(s)
           this.releaseSessionLease(prevAcpSid, s)
@@ -2026,6 +2042,8 @@ export class SessionBridgeManager {
     turn.pendingQuestionCalls?.clear()
     turn.pendingSteers?.clear()
     turn.queuedInput = undefined
+    turn.heldRelayBatch = undefined
+    turn.pendingSwarmActions?.clear()
     turn.resumeRelay = undefined
     for (const call of turn.pendingMcpCalls.values()) {
       this.settleMcpCall(turn, call, message)
@@ -2045,10 +2063,33 @@ export class SessionBridgeManager {
     let awaitingCommand = false
     for (const [id, name] of turn.activeNativeTools) {
       if ((name !== "bash" && name !== "acp_run_command") || turn.backgroundCommands?.has(id)) continue
-      observeToolStep(this.usageHost, s, turn, id)
+      observeToolStep(this.usageHost, s, turn, id, true)
       if (!turn.backgroundCommands?.has(id)) awaitingCommand = true
     }
     return awaitingCommand
+  }
+
+  private canNativeSteerBase(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    queued: ActiveTurn["queuedInput"] = turn.queuedInput,
+    ignorePendingSteers = false,
+  ): boolean {
+    return Boolean(
+      queued?.input.canSteer &&
+        supportsAcpNativeSteer(turn.proc.agentVersion) &&
+        this.isSteerEnabled() &&
+        !this.reloadDraining &&
+        this.ownsTurn(s, turn) &&
+        s.lostAcpSessionId !== turn.acpSessionId &&
+        !turn.promptSettled &&
+        !isTurnClosing(turn) &&
+        !turn.sawTrajectoryDesyncError &&
+        (ignorePendingSteers || !turn.pendingSteers.size) &&
+        queued.modelID === turn.activeModelID &&
+        queued.variant === turn.activeVariant &&
+        !this.cooldownForModel(queued.modelID),
+    )
   }
 
   private canNativeSteerQueued(
@@ -2056,22 +2097,56 @@ export class SessionBridgeManager {
     turn: ActiveTurn,
     queued: ActiveTurn["queuedInput"] = turn.queuedInput,
   ): boolean {
-    return Boolean(
-      queued?.input.canSteer &&
-        resolveTurnSteerMode(turn) === "native" &&
-        this.isSteerEnabled() &&
-        !this.reloadDraining &&
-        this.ownsTurn(s, turn) &&
-        s.lostAcpSessionId !== turn.acpSessionId &&
-        turn.controller &&
-        !turn.promptSettled &&
-        !isTurnClosing(turn) &&
-        !turn.sawTrajectoryDesyncError &&
-        !turn.pendingSteers.size &&
-        queued.modelID === turn.activeModelID &&
-        queued.variant === turn.activeVariant &&
-        !this.cooldownForModel(queued.modelID),
+    return Boolean(turn.controller && this.canNativeSteerBase(s, turn, queued))
+  }
+
+  private canPreDispatchRelaySteer(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    queued: ActiveTurn["queuedInput"],
+    heldIds: ReadonlySet<string>,
+    opts?: { readonly ignorePendingSteers?: boolean; readonly requireController?: boolean },
+  ): boolean {
+    if (!this.canNativeSteerBase(s, turn, queued, opts?.ignorePendingSteers)) return false
+    if (opts?.requireController && !turn.controller) return false
+    if (hasBlockingNativeTools(turn) || hasPendingInteraction(turn)) return false
+    let liveHeldCount = 0
+    for (const id of heldIds) {
+      const call = turn.pendingMcpCalls.get(id)
+      if (!call) continue
+      if (call.userQuestion) return false
+      liveHeldCount++
+    }
+    if (liveHeldCount === 0 || turn.pendingMcpCalls.size !== liveHeldCount) return false
+    return turn.activeRelayedTools.size <= liveHeldCount
+  }
+
+  private visitPromotedSteerIds(
+    input: PromptInput,
+    hasPending: () => boolean,
+    onId: (id: string) => void,
+    onClearAllPending: () => void,
+  ): void {
+    if (input.active.length || input.ambiguousPrefix) {
+      onId("")
+      if (!input.inputsById.size) onClearAllPending()
+    }
+    for (const id of input.inputsById.keys()) onId(id)
+    if (input.context && hasPending()) {
+      for (const msg of input.context) onId(msg.id)
+    }
+  }
+
+  private wouldRetireAllPendingSteers(turn: ActiveTurn, input: PromptInput): boolean {
+    if (!turn.pendingSteers.size) return true
+    const remaining = new Set(turn.pendingSteers)
+    this.visitPromotedSteerIds(
+      input,
+      () => remaining.size > 0,
+      (id) => remaining.delete(id),
+      () => remaining.clear(),
     )
+    return remaining.size === 0
   }
 
   private scheduleSteerBackgroundCheck(s: BridgeSession, turn: ActiveTurn): void {
@@ -2081,7 +2156,7 @@ export class SessionBridgeManager {
       isTurnClosing(turn) ||
       turn.promptSettled ||
       turn.awaitingSteer ||
-      resolveTurnSteerMode(turn) === "queue" ||
+      resolveTurnSteerMode(s, turn) === "queue" ||
       turn.pendingMcpCalls.size > 0
     ) {
       return
@@ -2094,7 +2169,7 @@ export class SessionBridgeManager {
         isTurnClosing(turn) ||
         turn.promptSettled ||
         turn.awaitingSteer ||
-        resolveTurnSteerMode(turn) === "queue"
+        resolveTurnSteerMode(s, turn) === "queue"
       ) {
         return
       }
@@ -2110,9 +2185,9 @@ export class SessionBridgeManager {
       turn.promptSettled || turn.awaitingSteer || this.disposed) {
       return false
     }
-    if (resolveTurnSteerMode(turn) === "queue") return false
+    if (resolveTurnSteerMode(s, turn) === "queue") return false
     const awaitingCommand = hasBlockingNativeTools(turn) ? this.refreshBackgroundCommands(s, turn) : false
-    if (hasBlockingToolsForSteer(turn)) {
+    if (hasBlockingToolsForSteer(s, turn)) {
       if (awaitingCommand && !turn.pendingMcpCalls.size) {
         this.scheduleSteerBackgroundCheck(s, turn)
       }
@@ -2135,18 +2210,15 @@ export class SessionBridgeManager {
   private retirePromotedSteers(s: BridgeSession, turn: ActiveTurn, input: PromptInput): void {
     // A context lookup can still be reading the pre-promotion window. Retire
     // its ticket together with the inbox ID, even before inbox.delivered.
-    const retire = (id: string) => {
-      s.checkingSteers?.delete(id)
-      turn.pendingSteers.delete(id)
-    }
-    if (input.active.length || input.ambiguousPrefix) {
-      retire("")
-      if (!input.inputsById.size) turn.pendingSteers.clear()
-    }
-    for (const id of input.inputsById.keys()) retire(id)
-    if (input.context && (turn.pendingSteers.size || s.checkingSteers?.size)) {
-      for (const msg of input.context) retire(msg.id)
-    }
+    this.visitPromotedSteerIds(
+      input,
+      () => Boolean(turn.pendingSteers.size || s.checkingSteers?.size),
+      (id) => {
+        s.checkingSteers?.delete(id)
+        turn.pendingSteers.delete(id)
+      },
+      () => turn.pendingSteers.clear(),
+    )
   }
 
   clearStartupSteer(sessionID: string, inboxID: string): void {
@@ -2172,19 +2244,23 @@ export class SessionBridgeManager {
    *
    * - Before dispatch: yield the step to OpenCode once setup completes so it
    *   can deliver all pending user input together, without starting stale work.
-   * - On `agy >= 1.5.0` (`native` steer mode): never calls `session/cancel`.
-   *   Yields only the OpenCode step once foreground blocking tools, relayed
-   *   calls, and approvals/forms settle, then delivers the follow-up through a
-   *   second native `session/prompt` so in-flight thinking, background tasks,
-   *   Swarm workers, and subagents keep running cleanly. Repeated steers while
-   *   tools/approvals are open stay deferred; Stop/Esc (`handleInterrupt`) is
-   *   the explicit cancellation control.
-   * - On older or unidentified `agy` (`< 1.5.0`):
-   *   - After native subagent delegation (`queue` mode): defers until `end_turn`
-   *     so native children are not killed.
-   *   - Otherwise (`cancel` mode): cancels the current prompt and continues on
-   *     the same live `acpSessionId`, deferring the first steer while tools are
-   *     in flight and cancelling immediately on a second distinct steer.
+   * - When native async work is active (in-flight detached `bash` commands,
+   *   `schedule` / `swarm_wait`, per-turn native subagent / workflow / swarm
+   *   calls, or live cross-turn `/swarm` workers):
+   *   - On `agy >= 1.5.0` (`native` steer mode): never calls `session/cancel`.
+   *     Yields only the OpenCode step once foreground blocking tools, relayed
+   *     calls, and approvals/forms settle, then delivers the follow-up through
+   *     a second native `session/prompt` so background tasks, Swarm workers,
+   *     and subagents keep running cleanly. Repeated steers stay deferred;
+   *     Stop/Esc (`handleInterrupt`) is the explicit cancellation control.
+   *   - On older or unidentified `agy` (`< 1.5.0`): child-spawning delegation
+   *     and live `/swarm` defer until `end_turn` (`queue` mode); passive waits
+   *     stay cancellable so users are not trapped waiting for a long timer.
+   * - Otherwise (plain single-agent turn, `cancel` mode): cancels the current
+   *   in-flight generation and continues on the same live `acpSessionId`,
+   *   deferring the first steer while foreground tools are in flight (and
+   *   automatically flipping to `native` if a foreground `bash` detaches to
+   *   background) while allowing a second distinct steer to cancel immediately.
    */
   async handleSteer(sessionID: string, inboxID = ""): Promise<void> {
     if (!this.pluginConfig.steerEnabled || this.disposed) return
@@ -2220,11 +2296,19 @@ export class SessionBridgeManager {
       if (inboxID) inbox.add(inboxID)
       return
     }
-    const steerMode = resolveTurnSteerMode(turn)
-    const awaitingCommand = steerMode !== "queue" && hasBlockingNativeTools(turn)
+    // Wait for an in-flight pre-dispatch relay handoff to finish releasing
+    // completed MCP tool results before evaluating cancellation.
+    if (turn.heldRelayBatch) {
+      inbox.add(inboxID)
+      return
+    }
+    const awaitingCommand = resolveTurnSteerMode(s, turn) !== "queue" && hasBlockingNativeTools(turn)
       ? this.refreshBackgroundCommands(s, turn)
       : false
-    if (hasBlockingToolsForSteer(turn) && (!inbox.size || steerMode !== "cancel")) {
+    // Re-evaluate after refreshBackgroundCommands in case a foreground bash
+    // command detached to background and switched this turn to native mode.
+    const steerMode = resolveTurnSteerMode(s, turn)
+    if (hasBlockingToolsForSteer(s, turn) && (!inbox.size || steerMode !== "cancel")) {
       inbox.add(inboxID)
       if (awaitingCommand && steerMode !== "queue" && !turn.pendingMcpCalls.size) {
         this.scheduleSteerBackgroundCheck(s, turn)
@@ -2237,7 +2321,7 @@ export class SessionBridgeManager {
 
   private async advanceSteer(s: BridgeSession, turn: ActiveTurn): Promise<void> {
     if (isTurnClosing(turn) || turn.promptSettled || !this.ownsTurn(s, turn)) return
-    const steerMode = resolveTurnSteerMode(turn)
+    const steerMode = resolveTurnSteerMode(s, turn)
     if (steerMode !== "cancel") {
       // Native steer (agy >= 1.5.0) sends a second session/prompt on the same
       // live turn without cancelling thinking, tools, background tasks, or
@@ -2295,6 +2379,7 @@ export class SessionBridgeManager {
     if (s) {
       s.steeredInput = undefined
       s.completedAcpTurn = undefined
+      this.clearNativeSwarm(s)
       s.interruptGeneration = (s.interruptGeneration ?? 0) + 1
     }
     if (!s) return
@@ -2804,6 +2889,7 @@ export class SessionBridgeManager {
       checkCurrent()
       s.acpSessionId = undefined
       clearNativeCompactState(s)
+      this.clearNativeSwarm(s)
       s.completedAcpTurn = undefined
       s.pendingFreshHandoff = true
       try {
@@ -3290,6 +3376,7 @@ export class SessionBridgeManager {
         s.lostAcpSessionId = undefined
         if (forked || freshSession || (prevAcpSid && prevAcpSid !== s.acpSessionId)) {
           clearNativeCompactState(s)
+          this.clearNativeSwarm(s)
           s.completedAcpTurn = undefined
           s.contextUsage = undefined
         }
@@ -4154,6 +4241,7 @@ export class SessionBridgeManager {
       if (proc && !proc.isClosed && acpSessionId) {
         proc.cancel(acpSessionId)
       }
+      this.clearNativeSwarm(s)
       const msg = opts.fromStreamChunk
         ? `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${errorText}`
         : `Antigravity ACP halted this turn on a quota error (60s cooldown for this model pool — other pools are unaffected, switch models to continue immediately):\n${errorText}`
@@ -4308,10 +4396,19 @@ export class SessionBridgeManager {
         return
       }
       if (turn.relayedUpdateIds.has(callId)) {
-        if (turn.activeRelayedTools.has(callId) && isTerminalToolStatus(status)) {
-          turn.activeRelayedTools.delete(callId)
-          turn.toolContexts?.delete(callId)
-          this.onRelayedToolsChanged(s, turn)
+        if (update.rawInput !== undefined || update.args !== undefined) {
+          this.refreshPendingSwarmAction(turn, callId, undefined, update.rawInput ?? update.args)
+        }
+        if (isTerminalToolStatus(status)) {
+          const removedBg = Boolean(turn.liveBackgroundNativeTools?.delete(callId))
+          this.commitPendingSwarmAction(s, turn, callId, status !== "completed")
+          if (turn.activeRelayedTools.has(callId)) {
+            turn.activeRelayedTools.delete(callId)
+            turn.toolContexts?.delete(callId)
+            this.onRelayedToolsChanged(s, turn)
+          } else if (removedBg && (turn.pendingSteers.size || this.canNativeSteerQueued(s, turn))) {
+            this.maybeTriggerDeferredSteer(s, turn)
+          }
         }
         return
       }
@@ -4321,9 +4418,9 @@ export class SessionBridgeManager {
       let displayName = turn.activeNativeTools.get(callId)
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
-        const contextUsage = kind === "tool_call" ? observeToolStep(this.usageHost, s, turn, callId) : undefined
         // Relayed MCP calls already have their own OpenCode tool parts.
         if (isOcRelayToolCall(s, name, update.rawInput ?? update.args)) {
+          if (kind === "tool_call") observeToolStep(this.usageHost, s, turn, callId, false)
           turn.relayedUpdateIds.add(callId)
           if (!isTerminalToolStatus(status)) {
             turn.activeRelayedTools.add(callId)
@@ -4339,6 +4436,14 @@ export class SessionBridgeManager {
         const rawInput = update.rawInput ?? update.args ?? {}
         const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
         displayName = toolName
+        const isCommand = displayName === "bash" || displayName === "acp_run_command"
+        const contextUsage = observeToolStep(
+          this.usageHost,
+          s,
+          turn,
+          callId,
+          !isTerminalToolStatus(status) && isCommand,
+        )
         turn.activeNativeTools.set(callId, displayName)
         turn.nativeToolCallCount += 1
         logNativeTool(name, update.kind, rawInput, displayName, this.warnFn)
@@ -4348,12 +4453,10 @@ export class SessionBridgeManager {
             : input,
         )
         ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
-        // Protect even the launch window: on legacy agy (< 1.5.0 / unknown), a
-        // second inbox message must not force-cancel a child before its dispatch
-        // acknowledgement arrives.
-        if (displayName === "acp_invoke_subagent" || displayName === "acp_send_message") {
-          turn.preserveNativeSubagents = true
+        if (!isTerminalToolStatus(status) && PASSIVE_WAIT_NATIVE_TOOLS.has(displayName)) {
+          ;(turn.liveBackgroundNativeTools ??= new Set()).add(callId)
         }
+        this.noteNativeAsyncToolStart(turn, callId, displayName, rawInput)
         if (displayName === "acp_invoke_subagent" && rawInput && typeof rawInput === "object") {
           const role = (rawInput as { readonly Role?: unknown; readonly role?: unknown }).Role ??
             (rawInput as { readonly role?: unknown }).role
@@ -4405,6 +4508,8 @@ export class SessionBridgeManager {
           providerExecuted: true,
           providerMetadata: toolProviderMetadata,
         })
+      } else if (update.rawInput !== undefined || update.args !== undefined) {
+        this.refreshPendingSwarmAction(turn, callId, displayName, update.rawInput ?? update.args)
       }
 
       if (isTerminalToolStatus(status)) {
@@ -4414,15 +4519,17 @@ export class SessionBridgeManager {
         // A fast tool_call notification can beat SQLite commit. Retry once
         // on its result; never attach the latest unrelated model invocation.
         const contextUsage = turn.toolContexts?.get(callId) ??
-          (kind === "tool_call_update" ? observeToolStep(this.usageHost, s, turn, callId) : undefined)
+          (kind === "tool_call_update" ? observeToolStep(this.usageHost, s, turn, callId, false) : undefined)
         turn.toolContexts?.delete(callId)
         turn.activeNativeTools.delete(callId)
         turn.backgroundCommands?.delete(callId)
+        turn.liveBackgroundNativeTools?.delete(callId)
         if (turn.activeNativeTools.size === 0) {
           this.clearIdleTextFlushTimer(turn)
           this.clearSteerBackgroundCheckTimer(turn)
         }
         const isError = status !== "completed"
+        this.commitPendingSwarmAction(s, turn, callId, isError)
         const resultPayload = extractToolContentText(update, displayName)
         this.emitPart(turn, {
           type: "tool-result",
@@ -4449,6 +4556,151 @@ export class SessionBridgeManager {
           this.tryFlushToolCalls(s, turn)
         }
       }
+    }
+  }
+
+  private noteNativeAsyncToolStart(
+    turn: ActiveTurn,
+    callId: string,
+    displayName: string,
+    rawInput: unknown,
+  ): void {
+    // Protect even the launch window: a mid-turn steer must not cancel an
+    // async child/workflow/swarm launch before its acknowledgement arrives.
+    if (
+      displayName === "acp_invoke_subagent" ||
+      displayName === "acp_send_message" ||
+      displayName === "acp_run_workflow"
+    ) {
+      turn.preserveNativeAsyncWork = true
+      return
+    }
+    if (displayName === "acp_swarm") {
+      const parsed = parseSwarmToolAction(rawInput)
+      if (parsed.preserveTurn) turn.preserveNativeAsyncWork = true
+      if (parsed.pending) (turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
+      return
+    }
+    if (displayName === "acp_post_message") {
+      const parsed = parsePostMessageAction(rawInput)
+      turn.preserveNativeAsyncWork = true
+      ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
+    }
+  }
+
+  private refreshPendingSwarmAction(
+    turn: ActiveTurn,
+    callId: string,
+    displayName: string | undefined,
+    rawInput: unknown,
+  ): void {
+    const existing = turn.pendingSwarmActions?.get(callId)
+    const tool =
+      displayName === "acp_swarm" || displayName === "acp_post_message"
+        ? displayName
+        : existing?.kind === "noop"
+          ? existing.toolName
+          : existing?.kind === "add"
+            ? "acp_swarm"
+            : existing?.kind === "post"
+              ? "acp_post_message"
+              : undefined
+    if (!tool) return
+    const canRefresh =
+      !existing ||
+      existing.kind === "noop" ||
+      (existing.kind === "add" && existing.unknown) ||
+      (existing.kind === "post" && !existing.hasAll && existing.mentions.length === 0)
+    if (!canRefresh) return
+    if (tool === "acp_swarm") {
+      const parsed = parseSwarmToolAction(rawInput)
+      if (parsed.preserveTurn) turn.preserveNativeAsyncWork = true
+      if (parsed.pending && parsed.pending.kind !== "noop") {
+        ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
+      }
+      return
+    }
+    const parsed = parsePostMessageAction(rawInput)
+    turn.preserveNativeAsyncWork = true
+    if (
+      parsed.pending.kind === "post" &&
+      (parsed.pending.hasAll || parsed.pending.mentions.length > 0)
+    ) {
+      ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
+    } else if (!existing && parsed.pending.kind !== "noop") {
+      ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
+    }
+  }
+
+  private commitPendingSwarmAction(
+    s: BridgeSession,
+    turn: ActiveTurn,
+    callId: string,
+    isError: boolean,
+  ): void {
+    const action = turn.pendingSwarmActions?.get(callId)
+    if (!action) return
+    turn.pendingSwarmActions?.delete(callId)
+    if (isError || action.kind === "noop" || !turn.acpSessionId) return
+
+    const ensureSwarm = () => {
+      if (!s.nativeSwarm || s.nativeSwarm.acpSessionId !== turn.acpSessionId) {
+        s.nativeSwarm = {
+          acpSessionId: turn.acpSessionId,
+          workers: new Set(),
+          unknownWorkersActive: false,
+        }
+      }
+      return s.nativeSwarm
+    }
+
+    if (action.kind === "add") {
+      const swarm = ensureSwarm()
+      for (const worker of action.workers) swarm.workers.add(worker)
+      if (action.unknown) swarm.unknownWorkersActive = true
+      return
+    }
+    if (action.kind === "kill") {
+      if (!s.nativeSwarm || s.nativeSwarm.acpSessionId !== turn.acpSessionId) return
+      if (action.name === "all") {
+        this.clearNativeSwarm(s)
+        return
+      }
+      const removedExact = s.nativeSwarm.workers.delete(action.name)
+      if (!removedExact) {
+        const prefix = `${action.name}-`
+        for (const worker of [...s.nativeSwarm.workers]) {
+          if (worker.startsWith(prefix) && /^\d+$/.test(worker.slice(prefix.length))) {
+            s.nativeSwarm.workers.delete(worker)
+          }
+        }
+      }
+      if (s.nativeSwarm.workers.size === 0 && !s.nativeSwarm.unknownWorkersActive) {
+        this.clearNativeSwarm(s)
+      }
+      return
+    }
+    if (action.kind === "model") {
+      if (!action.name) return
+      const swarm = ensureSwarm()
+      if (action.name === "all") {
+        if (swarm.workers.size === 0) swarm.unknownWorkersActive = true
+        return
+      }
+      const prefix = `${action.name}-`
+      const hasMatchingShard = [...swarm.workers].some(
+        (w) => w.startsWith(prefix) && /^\d+$/.test(w.slice(prefix.length)),
+      )
+      if (!swarm.workers.has(action.name) && !hasMatchingShard) {
+        swarm.workers.add(action.name)
+      }
+      return
+    }
+    if (action.kind === "post") {
+      if (!action.mentions.length && !action.hasAll) return
+      const swarm = ensureSwarm()
+      for (const mention of action.mentions) swarm.workers.add(mention)
+      if (action.hasAll && swarm.workers.size === 0) swarm.unknownWorkersActive = true
     }
   }
 
@@ -4585,6 +4837,7 @@ export class SessionBridgeManager {
     const turn = s?.activeTurn
     const call = turn?.pendingMcpCalls.get(callId)
     if (!s || !turn || !call || call.hostResult || !turn.dispatchedCallIds.has(callId) ||
+        turn.heldRelayBatch?.ids.has(callId) ||
         !this.ownsTurn(s, turn) || isTurnClosing(turn)) return
 
     const content: McpCallToolResult["content"][number][] = []
@@ -4611,6 +4864,23 @@ export class SessionBridgeManager {
     // Before the next step starts the SDK can still supply the final text.
     // Once attached, an outstanding ID is a late result of a partial batch.
     if (turn.controller) {
+      const heldIds = new Set([callId])
+      if (
+        !turn.heldRelayBatch &&
+        turn.dispatchedCallIds.size === 1 &&
+        this.canPreDispatchRelaySteer(s, turn, turn.queuedInput, heldIds, { requireController: true })
+      ) {
+        let released = false
+        const release = () => {
+          if (released) return
+          released = true
+          if (turn.heldRelayBatch?.release === release) turn.heldRelayBatch = undefined
+          this.deliverToolResult(turn, callId)
+        }
+        turn.heldRelayBatch = { ids: heldIds, release }
+        turn.resumeRelay?.(true)
+        return
+      }
       this.deliverToolResult(turn, callId)
       turn.resumeRelay?.()
     }
@@ -4624,7 +4894,7 @@ export class SessionBridgeManager {
   ): Promise<void> {
     const batch = turn.dispatchedCallIds
     const missing = new Set([...batch].filter(
-      (id) => !matched?.has(id) && !turn.pendingMcpCalls.get(id)?.hostResult,
+      (id) => !matched?.has(id) && !turn.pendingMcpCalls.get(id)?.hostResult && !turn.heldRelayBatch?.ids.has(id),
     ))
     if (!missing.size) return
     const contextMessages =
@@ -4894,16 +5164,81 @@ export class SessionBridgeManager {
                 countUnseenNonAcpAssistants(input.prompt) > existingTurn.initialUnseenNonAcpAssistants),
           )
           if (!switchedProviderDuringSteer && (existingTurn.awaitingSteer || matched.size || unfinished.size || folded || legacyResult)) {
-            for (const id of batch) bridge.deliverToolResult(existingTurn, id, matched.get(id))
-            const interacting = hasPendingInteraction(existingTurn)
-            const steerMode = resolveTurnSteerMode(existingTurn)
-            // Reject an oversized correction before a legacy steer can cancel the live RPC.
+            // Reject an oversized correction before any steer handoff or cancel.
             const bytes = input.active.length ? promptTextBytes(separateAdjacentTextBlocks(
               buildThinAcpPromptBlocks(input.active, { mediaCapabilities: procPromptMediaCapabilities(existingTurn.proc) }),
             )) : 0
             const rejected = oversizedPromptNotice(bytes)
+            const candidateQueued = !rejected && input.active.length
+              ? {
+                  modelID,
+                  variant,
+                  input: {
+                    ...input,
+                    prompt: input.active,
+                    context: undefined,
+                    checkpoint: undefined,
+                    media: undefined,
+                    historyOrigins: undefined,
+                  },
+                }
+              : undefined
+            if (resolveTurnSteerMode(s, existingTurn) !== "queue" && hasBlockingNativeTools(existingTurn)) {
+              bridge.refreshBackgroundCommands(s, existingTurn)
+            }
+            const batchAllReady =
+              batch.size > 0 &&
+              [...batch].every(
+                (id) =>
+                  !existingTurn.pendingMcpCalls.has(id) ||
+                  matched.has(id) ||
+                  Boolean(existingTurn.pendingMcpCalls.get(id)?.hostResult),
+              )
+            const preDispatchRelay =
+              batchAllReady &&
+              Boolean(candidateQueued) &&
+              bridge.wouldRetireAllPendingSteers(existingTurn, input) &&
+              bridge.canPreDispatchRelaySteer(s, existingTurn, candidateQueued, batch, {
+                ignorePendingSteers: true,
+              })
+
+            if (preDispatchRelay) {
+              bridge.retirePromotedSteers(s, existingTurn, input)
+              existingTurn.awaitingSteer = false
+              existingTurn.queuedInput = candidateQueued
+              const heldIds = new Set(batch)
+              const heldResults = new Map(
+                [...heldIds]
+                  .filter((id) => matched.has(id))
+                  .map((id) => [id, matched.get(id)!] as const),
+              )
+              let released = false
+              const release = () => {
+                if (released) return
+                released = true
+                if (existingTurn.heldRelayBatch?.release === release) existingTurn.heldRelayBatch = undefined
+                for (const id of heldIds) bridge.deliverToolResult(existingTurn, id, heldResults.get(id))
+              }
+              existingTurn.heldRelayBatch = { ids: heldIds, release }
+              const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
+                for (const part of existingTurn.bufferedParts) bridge.enqueueToController(existingTurn, controller, part)
+                existingTurn.bufferedParts.length = 0
+                if (input.ambiguousPrefix) {
+                  bridge.reportUnsentSteer(existingTurn, "The follow-up could not be distinguished from earlier input.")
+                }
+                existingTurn.resumeRelay?.(true)
+              })
+              return { stream }
+            }
+
+            for (const id of batch) bridge.deliverToolResult(existingTurn, id, matched.get(id))
+            const interacting = hasPendingInteraction(existingTurn)
+            const steerMode = resolveTurnSteerMode(s, existingTurn)
+            const blockedForNativeSteer =
+              supportsAcpNativeSteer(existingTurn.proc.agentVersion) &&
+              (existingTurn.pendingMcpCalls.size > 0 || hasBlockingNativeTools(existingTurn))
             const steer = !rejected && input.canSteer && bridge.isSteerEnabled() && !batch.size &&
-              !interacting && !existingTurn.promptSettled && !bridge.reloadDraining
+              !interacting && !blockedForNativeSteer && !existingTurn.promptSettled && !bridge.reloadDraining
             if (!steer || steerMode !== "cancel") {
               let nativeSteer = steer && steerMode === "native" &&
                 !existingTurn.pendingMcpCalls.size && !hasBlockingNativeTools(existingTurn)
@@ -4913,15 +5248,11 @@ export class SessionBridgeManager {
                 if (bridge.disposed) return { stream: createDisposedStream() }
                 if (!bridge.ownsTurn(s, existingTurn) || isTurnClosing(existingTurn) || existingTurn.controller ||
                     batch !== existingTurn.dispatchedCallIds) throw new DOMException("Steer superseded", "AbortError")
-                nativeSteer = !existingTurn.promptSettled && !bridge.reloadDraining && !hasBlockingToolsForSteer(existingTurn)
+                nativeSteer = !existingTurn.promptSettled && !bridge.reloadDraining && !hasBlockingToolsForSteer(s, existingTurn)
               }
-              if (steerMode !== "cancel" || interacting || rejected) {
-                bridge.retirePromotedSteers(s, existingTurn, input)
-              }
+              bridge.retirePromotedSteers(s, existingTurn, input)
               existingTurn.awaitingSteer = false
-              existingTurn.queuedInput = !rejected && input.active.length ? { modelID, variant, input: {
-                ...input, prompt: input.active, context: undefined, checkpoint: undefined, media: undefined, historyOrigins: undefined,
-              } } : undefined
+              existingTurn.queuedInput = candidateQueued
               const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
                 for (const part of existingTurn.bufferedParts) bridge.enqueueToController(existingTurn, controller, part)
                 existingTurn.bufferedParts.length = 0
@@ -4932,7 +5263,7 @@ export class SessionBridgeManager {
                 } else if (input.ambiguousPrefix) {
                   bridge.reportUnsentSteer(existingTurn, "The follow-up could not be distinguished from earlier input.")
                 }
-                if (batch.size && !input.checkpoint && !existingTurn.promptSettled) {
+                if (batch.size && !existingTurn.heldRelayBatch && !input.checkpoint && !existingTurn.promptSettled) {
                   void bridge.snapshotDispatchedToolResultsFromContext(s, existingTurn, undefined, input.context)
                 }
                 existingTurn.resumeRelay?.(nativeSteer)
@@ -5352,6 +5683,7 @@ export class SessionBridgeManager {
           let latestResultSeq = 0
           let completedPredecessor = false
           let handoffWrite: Promise<void> | undefined
+          let handoffWritePending = false
           type Attempt = {
             readonly seq: number
             readonly pending: Promise<AcpPromptResult>
@@ -5363,6 +5695,7 @@ export class SessionBridgeManager {
           let inFlightQueued: {
             readonly queued: NonNullable<ActiveTurn["queuedInput"]>
             readonly steering: boolean
+            readonly held?: ActiveTurn["heldRelayBatch"]
           } | undefined
           const settlePrompt = async () => {
             turn.promptSettled = true
@@ -5371,7 +5704,14 @@ export class SessionBridgeManager {
             if (turn.flushTimer) clearTimeout(turn.flushTimer)
             turn.flushTimer = undefined
             bridge.rejectUnsentCalls(turn)
-            if (handoffWrite) await handoffWrite
+            if (handoffWrite) {
+              handoffWritePending = true
+              try {
+                await handoffWrite
+              } finally {
+                handoffWritePending = false
+              }
+            }
             turn.resumeRelay?.()
           }
           const dispatchPrompt = (blocks: AcpContentBlock[], request?: Awaited<ReturnType<typeof preparePrompt>>) => {
@@ -5690,8 +6030,14 @@ export class SessionBridgeManager {
           const dispatchQueued = async (queued: NonNullable<ActiveTurn["queuedInput"]>) => {
             const controller = turn.controller
             const steering = !turn.promptSettled
-            if (inFlightQueued && inFlightQueued.queued === queued && inFlightQueued.steering === steering) return
-            const token = { queued, steering }
+            const held = steering ? turn.heldRelayBatch : undefined
+            if (
+              inFlightQueued &&
+              inFlightQueued.queued === queued &&
+              inFlightQueued.steering === steering &&
+              (!held || inFlightQueued.held === held)
+            ) return
+            const token = { queued, steering, held }
             inFlightQueued = token
             const ready = () => {
               if (inFlightQueued !== token || turn.queuedInput !== queued || isTurnClosing(turn) || s.activeTurn !== turn ||
@@ -5700,7 +6046,13 @@ export class SessionBridgeManager {
               // Native steering transfers the RPC on the same session. If it
               // settled during preparation, resumeRelay owns normal delivery.
               if (steering) {
-                return bridge.canNativeSteerQueued(s, turn, queued) && !hasBlockingToolsForSteer(turn)
+                if (held) {
+                  return (
+                    turn.heldRelayBatch === held &&
+                    bridge.canPreDispatchRelaySteer(s, turn, queued, held.ids, { requireController: true })
+                  )
+                }
+                return bridge.canNativeSteerQueued(s, turn, queued) && !hasBlockingToolsForSteer(s, turn)
               }
               if (bridge.reloadDraining) {
                 bridge.finishTurnCleanStop(s, turn,
@@ -5730,8 +6082,8 @@ export class SessionBridgeManager {
               }
               const next = await preparePrompt(queued)
               if (!ready()) {
-                if (steering && turn.queuedInput === queued && bridge.canNativeSteerQueued(s, turn, queued) &&
-                    hasBlockingToolsForSteer(turn)) {
+                if (!held && steering && turn.queuedInput === queued && bridge.canNativeSteerQueued(s, turn, queued) &&
+                    hasBlockingToolsForSteer(s, turn)) {
                   // A command can start during the live instructions read and
                   // detach without sending a terminal notification.
                   setImmediate(() => bridge.maybeTriggerDeferredSteer(s, turn))
@@ -5740,7 +6092,17 @@ export class SessionBridgeManager {
               }
               bridge.closeOpenBlocks(turn)
               turn.sawTransientNotFound404 = false
+              const prevPending = turn.promptPromise
               dispatchPrompt(next.blocks, next)
+              const newPending = turn.promptPromise
+              if (held && prevPending && newPending && newPending !== prevPending) {
+                const noop = () => {}
+                await awaitWithTimeout(
+                  Promise.race([prevPending.then(noop, noop), newPending.then(noop, noop)]),
+                  bridge.steerRelayAckTimeoutMs,
+                  true,
+                )
+              }
             } catch (error) {
               if (!ready()) return
               // Preparation can fail before we send anything. The original
@@ -5750,17 +6112,32 @@ export class SessionBridgeManager {
               bridge.finishTurnCleanStop(s, turn, "The queued input could not be delivered.", "end_turn", true)
             } finally {
               if (inFlightQueued === token) inFlightQueued = undefined
+              if (held) {
+                held.release()
+                if (turn.controller && !isTurnClosing(turn) && s.activeTurn === turn) {
+                  turn.resumeRelay?.()
+                }
+              }
             }
           }
           // The prompt and its host tool batch can settle in either order.
           // Only an attached step can continue streaming or close the turn.
           turn.resumeRelay = (steer = false) => {
             if (!turn.controller || isTurnClosing(turn) || s.activeTurn !== turn) return
+            if (turn.heldRelayBatch) {
+              if (steer && !turn.promptSettled && turn.queuedInput) {
+                void dispatchQueued(turn.queuedInput)
+                return
+              }
+              if (inFlightQueued) return
+              turn.heldRelayBatch.release()
+            }
             if (turn.dispatchedCallIds.size) {
               if (turn.promptSettled) bridge.drainSettledRelay(s, turn)
               return
             }
             if (turn.promptSettled) {
+              if (handoffWritePending) return
               if (turn.flushTimer) clearTimeout(turn.flushTimer)
               turn.flushTimer = undefined
               if (!turn.queuedInput) {
@@ -5775,7 +6152,7 @@ export class SessionBridgeManager {
               return
             }
             const canDispatchQueued = bridge.canNativeSteerQueued(s, turn, turn.queuedInput)
-            const dispatchNow = steer && canDispatchQueued && !hasBlockingToolsForSteer(turn)
+            const dispatchNow = steer && canDispatchQueued && !hasBlockingToolsForSteer(s, turn)
             if (dispatchNow && turn.queuedInput) {
               void dispatchQueued(turn.queuedInput)
             }

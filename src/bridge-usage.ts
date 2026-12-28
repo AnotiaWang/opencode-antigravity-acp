@@ -497,6 +497,7 @@ export function observeToolStep(
   s: BridgeSession,
   turn: ActiveTurn,
   callId: string,
+  trackBackground = false,
 ): JSONObject | undefined {
   const acpSid = turn.acpSessionId ?? s.acpSessionId
   if (!acpSid) return
@@ -505,8 +506,9 @@ export function observeToolStep(
     // A row may not have committed yet. The latest measurement can update
     // live state, but only a verified call→generation link belongs on a tool.
     const round = step?.generation ?? host.readLatestContextUsage?.(acpSid)
-    if (step?.background && (!step.generation || step.generation.idx > (turn.usageDbBaselineMaxIdx ?? -1))) {
+    if (trackBackground && step?.background && (!step.generation || step.generation.idx > (turn.usageDbBaselineMaxIdx ?? -1))) {
       ;(turn.backgroundCommands ??= new Set()).add(callId)
+      ;(turn.liveBackgroundNativeTools ??= new Set()).add(callId)
     }
     if (!round || round.idx <= (turn.usageDbBaselineMaxIdx ?? -1)) return
     const { idx, usage } = round

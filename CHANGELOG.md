@@ -5,6 +5,22 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.9.2 - 2026-12-28
+
+### 更新内容
+
+- **按需切换原生 `steer`，恢复普通回合快速纠偏**：普通单 Agent 回合不再默认走会等完整轮思考写完的原生 `session/prompt`，改为快速 `session/cancel` 并在同一会话续接，保留已完成的前序步骤且大幅降低等待延迟。
+- **动态保护原生异步任务与跨回合 `/swarm` 协作**：当回合内存在后台 `bash`、`schedule`、`swarm_wait` 等持续运行工具，或启动了 `invoke_subagent`、`send_message`、`run_workflow`、`post_message`、写类 `swarm` 等原生派生任务时，在 `agy 1.5.0+` 上自动切为原生 `session/prompt` 补发（旧版兼容回退）；同时按 ACP 会话追踪活跃 `/swarm` worker，跨回合持续保护直至全部 `kill` 或会话中断/重置/429 限流清除。持续运行工具在终态结束后自动切回快速取消。
+- **消除中转 MCP 工具与尾随消息的竞态**：当 OpenCode 中转工具（如 `openchamber_render` 交互卡片被聊天回复取消或 `execute` 返回）携带尾随用户消息一起返回时，插件先预发后续 `session/prompt` 并等待前序请求确认（上限 150ms），再放行中转 HTTP 响应，避免 `agy` 在空档多跑一轮无效生成；同时排除 `ask_question` 提问交互、保留 hook 过滤结果、确保交接状态落盘顺序，并在中转边界保护未完成的后台命令、兄弟 MCP 调用与前台工具。
+
+### What's Changed
+
+- **Use native `steer` on demand so plain turns cancel immediately.** Plain single-agent turns now use fast `session/cancel` with same-session continuation instead of waiting for an in-flight generation step to finish, preserving completed prior steps while responding much faster.
+- **Dynamically protect native async work and cross-turn `/swarm` workers.** When a turn has running background `bash`, `schedule`, or `swarm_wait` calls, or launches native async tasks (`invoke_subagent`, `send_message`, `run_workflow`, `post_message`, or mutating `swarm` actions), `agy 1.5.0+` automatically switches to native `session/prompt` (with legacy fallback on older versions). Active `/swarm` workers are also tracked per ACP session across turns until killed or cleared on interrupt, reset, process exit, or 429 quota cancellation. Once continuous background tools complete, steering automatically returns to fast cancel.
+- **Eliminate the relayed MCP tool and trailing follow-up race.** When a relayed OpenCode tool (such as an `openchamber_render` card cancelled by a chat reply or an `execute` call) returns together with a trailing user message, the plugin pre-dispatches the follow-up `session/prompt` and waits for the prior RPC acknowledgement (capped at 150ms) before releasing the HTTP MCP response, avoiding an extra wasted generation step. Interactive `ask_question` prompts remain excluded, hook-filtered results and handoff persistence ordering are preserved, and detached background commands, sibling MCP calls, and foreground tools remain protected at relay boundaries.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.9.1...v0.9.2
+
 ## v0.9.1 - 2026-12-27
 
 ### 更新内容

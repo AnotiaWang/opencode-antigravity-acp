@@ -222,6 +222,8 @@ export interface SessionBridgeOptions {
   readonly backgroundTextIdleFlushMs?: number
   /** Poll interval (ms) for checking whether a running `bash` command has detached to background. */
   readonly backgroundCommandPollMs?: number
+  /** Bounded wait (ms) for `agy` to acknowledge a pre-dispatched follow-up prompt before releasing held MCP tool responses. */
+  readonly steerRelayAckTimeoutMs?: number
   /** Injectable cross-process lease manager for tests; defaults to real `AcpSessionLeaseManager`. */
   readonly sessionLease?: AcpSessionLeaseManager
   /** Injectable `agy` SQLite `gen_metadata` baseline reader for tests. */
@@ -289,6 +291,24 @@ export interface PromptUsage {
   streamSnapshot?: StreamedUsage["snapshot"]
 }
 
+export type PendingSwarmAction =
+  | { readonly kind: "add"; readonly workers: readonly string[]; readonly unknown?: boolean }
+  | { readonly kind: "kill"; readonly name: string }
+  | { readonly kind: "model"; readonly name?: string }
+  | { readonly kind: "post"; readonly mentions: readonly string[]; readonly hasAll: boolean }
+  | { readonly kind: "noop"; readonly toolName: "acp_swarm" | "acp_post_message" }
+
+export interface NativeSwarmState {
+  readonly acpSessionId: string
+  readonly workers: Set<string>
+  unknownWorkersActive: boolean
+}
+
+export interface HeldRelayBatch {
+  readonly ids: ReadonlySet<string>
+  readonly release: () => void
+}
+
 export interface ActiveTurn extends StreamBlockState {
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
@@ -296,11 +316,23 @@ export interface ActiveTurn extends StreamBlockState {
   readonly activeNativeTools: Map<string, string>
   /** Only commands with an agy task ID, never just a WaitMsBeforeAsync option. */
   backgroundCommands?: Set<string>
+  /**
+   * Real-time set of in-flight native background tool call IDs (detached `bash`
+   * commands and `PASSIVE_WAIT_NATIVE_TOOLS`). Unlike `backgroundCommands`, this
+   * persists across OpenCode relayed step closes and clears only on terminal
+   * `tool_call_update` so mid-turn steer can dynamically switch between native
+   * preservation and fast cancel.
+   */
+  liveBackgroundNativeTools?: Set<string>
   /** Exact per-call measurements until the matching tool-result closes the card. */
   toolContexts?: Map<string, JSONObject>
   nativeSubagentRoles?: Map<string, string>
-  /** A successful launch or message can leave a child running until the prompt settles (legacy `< 1.5.0` / unknown agy). */
-  preserveNativeSubagents?: boolean
+  /** Per-turn fire-and-forget native async work (`invoke_subagent`, `send_message`, `run_workflow`, active `swarm`, `post_message`). */
+  preserveNativeAsyncWork?: boolean
+  /** Parsed swarm mutations awaiting non-error completion before updating `BridgeSession.nativeSwarm`. */
+  pendingSwarmActions?: Map<string, PendingSwarmAction>
+  /** Relayed MCP tool responses temporarily held while a trailing user prompt is pre-dispatched to `agy`. */
+  heldRelayBatch?: HeldRelayBatch
   /** The host step yielded for inbox promotion; the ACP prompt stays alive across the step boundary. */
   awaitingSteer?: boolean
   /** Active model target currently applied on the live ACP session for this turn. */
@@ -427,6 +459,8 @@ export interface BridgeSession {
   lastTitleSent?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
+  /** Cross-turn native `/swarm` worker state scoped to a single live `acpSessionId`. */
+  nativeSwarm?: NativeSwarmState
   /** Already promoted by the host before an inbox steer ended the previous step. */
   steeredInput?: { input: PromptInput; generation: number }
   /** Only installed while a foreground request is preparing its first ACP prompt. */
@@ -689,6 +723,12 @@ export const BACKGROUND_TEXT_IDLE_FLUSH_MS = 4000
  * (empirically ~2ms on live `agy acp`).
  */
 export const RELAYED_TOOL_DRAIN_TIMEOUT_MS = 500
+/**
+ * Upper bound on waiting for `agy` to settle the previous `session/prompt`
+ * (confirming ingestion of the follow-up prompt) before releasing held HTTP MCP
+ * tool responses. Real `agy 1.6.4` typically settles in ~20-35ms.
+ */
+export const STEER_RELAY_ACK_TIMEOUT_MS = 150
 
 /**
  * How long a plugin reload waits for active turns (including in-flight tool
@@ -727,20 +767,167 @@ export function hasPendingInteraction(turn: ActiveTurn): boolean {
 
 export type TurnSteerMode = "native" | "queue" | "cancel"
 
-export function resolveTurnSteerMode(turn: ActiveTurn): TurnSteerMode {
-  if (supportsAcpNativeSteer(turn.proc.agentVersion)) return "native"
-  if (turn.preserveNativeSubagents) return "queue"
+export function hasActiveNativeSwarm(s: BridgeSession, turn: ActiveTurn): boolean {
+  const swarm = s.nativeSwarm
+  return Boolean(
+    swarm &&
+      swarm.acpSessionId === turn.acpSessionId &&
+      (swarm.workers.size > 0 || swarm.unknownWorkersActive),
+  )
+}
+
+export function hasActiveNativeAsyncWork(s: BridgeSession, turn: ActiveTurn): boolean {
+  return Boolean(
+    turn.preserveNativeAsyncWork ||
+      (turn.liveBackgroundNativeTools?.size ?? 0) > 0 ||
+      hasActiveNativeSwarm(s, turn),
+  )
+}
+
+export function resolveTurnSteerMode(s: BridgeSession, turn: ActiveTurn): TurnSteerMode {
+  if (supportsAcpNativeSteer(turn.proc.agentVersion)) {
+    return hasActiveNativeAsyncWork(s, turn) ? "native" : "cancel"
+  }
+  if (turn.preserveNativeAsyncWork || hasActiveNativeSwarm(s, turn)) return "queue"
   return "cancel"
 }
 
-export function hasBlockingToolsForSteer(turn: ActiveTurn): boolean {
+export function hasBlockingToolsForSteer(s: BridgeSession, turn: ActiveTurn): boolean {
   return Boolean(
-    resolveTurnSteerMode(turn) === "queue" || hasBlockingNativeTools(turn) ||
+    resolveTurnSteerMode(s, turn) === "queue" || hasBlockingNativeTools(turn) ||
       hasPendingInteraction(turn) ||
+      Boolean(turn.heldRelayBatch) ||
       turn.activeRelayedTools.size > 0 ||
       turn.dispatchedCallIds.size > 0 ||
       turn.pendingMcpCalls.size > 0,
   )
+}
+
+const MAX_SWARM_SHARD_EXPANSION = 64
+
+function getInputField(rawInput: unknown, key: string): unknown {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return undefined
+  const record = rawInput as Record<string, unknown>
+  if (Object.prototype.hasOwnProperty.call(record, key)) return record[key]
+  const lower = key.toLowerCase()
+  for (const [k, v] of Object.entries(record)) {
+    if (k.toLowerCase() === lower) return v
+  }
+  return undefined
+}
+
+function isReservedSwarmName(name: string): boolean {
+  return !name || name === "all" || name === "coordinator" || name.startsWith("coordinator-")
+}
+
+export function parseSwarmToolAction(rawInput: unknown): {
+  readonly preserveTurn: boolean
+  readonly pending?: PendingSwarmAction
+} {
+  const rawAction = getInputField(rawInput, "action")
+  const action = typeof rawAction === "string" ? rawAction.trim().toLowerCase() : ""
+  const rawName = getInputField(rawInput, "name")
+  const name = typeof rawName === "string" ? rawName.trim().toLowerCase() : ""
+
+  if (!action) {
+    // Empty rawInput on initial tool_call may be populated on a subsequent update.
+    const isEmptyObj =
+      rawInput === undefined ||
+      rawInput === null ||
+      (typeof rawInput === "object" && !Array.isArray(rawInput) && Object.keys(rawInput as object).length === 0)
+    return {
+      preserveTurn: true,
+      pending: isEmptyObj ? { kind: "noop", toolName: "acp_swarm" } : undefined,
+    }
+  }
+  if (action === "status" || action === "models" || action === "title") {
+    return { preserveTurn: false, pending: { kind: "noop", toolName: "acp_swarm" } }
+  }
+  if (action === "kill") {
+    return {
+      preserveTurn: false,
+      pending: name ? { kind: "kill", name } : { kind: "noop", toolName: "acp_swarm" },
+    }
+  }
+  if (action === "model") {
+    if (!name || name === "coordinator" || name.startsWith("coordinator-")) {
+      return { preserveTurn: false, pending: { kind: "noop", toolName: "acp_swarm" } }
+    }
+    return { preserveTurn: true, pending: { kind: "model", name } }
+  }
+  if (action === "add") {
+    const tasks = getInputField(rawInput, "tasks")
+    const n = getInputField(rawInput, "n")
+    if (Array.isArray(tasks) && tasks.length > 0) {
+      if (tasks.length > MAX_SWARM_SHARD_EXPANSION || isReservedSwarmName(name)) {
+        return { preserveTurn: true, pending: { kind: "add", workers: [], unknown: true } }
+      }
+      return {
+        preserveTurn: true,
+        pending: {
+          kind: "add",
+          workers: Array.from({ length: tasks.length }, (_, i) => `${name}-${i + 1}`),
+        },
+      }
+    }
+    if (typeof n === "number" && Number.isInteger(n) && n > 1) {
+      if (n > MAX_SWARM_SHARD_EXPANSION || isReservedSwarmName(name)) {
+        return { preserveTurn: true, pending: { kind: "add", workers: [], unknown: true } }
+      }
+      return {
+        preserveTurn: true,
+        pending: {
+          kind: "add",
+          workers: Array.from({ length: n }, (_, i) => `${name}-${i + 1}`),
+        },
+      }
+    }
+    if (!isReservedSwarmName(name)) {
+      return { preserveTurn: true, pending: { kind: "add", workers: [name] } }
+    }
+    return { preserveTurn: true, pending: { kind: "add", workers: [], unknown: true } }
+  }
+  // Conservatively preserve the turn for unrecognized future actions.
+  return { preserveTurn: true }
+}
+
+const POST_MESSAGE_MENTION_RE = /(?:^|[^a-z0-9._-])@([a-z0-9][a-z0-9_-]{0,23})(?=$|[^a-z0-9_/-])/gi
+
+export function parsePostMessageAction(rawInput: unknown): {
+  readonly preserveTurn: true
+  readonly pending: PendingSwarmAction
+} {
+  let body = ""
+  for (const key of ["text", "body", "message", "content"]) {
+    const val = getInputField(rawInput, key)
+    if (typeof val === "string" && val.length > 0) {
+      body = val
+      break
+    }
+  }
+  if (!body && rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    body = Object.values(rawInput as Record<string, unknown>)
+      .filter((v): v is string => typeof v === "string")
+      .join("\n")
+  }
+  if (!body) {
+    return { preserveTurn: true, pending: { kind: "noop", toolName: "acp_post_message" } }
+  }
+  const mentions = new Set<string>()
+  let hasAll = false
+  POST_MESSAGE_MENTION_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = POST_MESSAGE_MENTION_RE.exec(body)) !== null) {
+    const handle = match[1].toLowerCase()
+    if (handle === "all") hasAll = true
+    else if (handle !== "coordinator" && !handle.startsWith("coordinator-")) {
+      mentions.add(handle)
+    }
+  }
+  return {
+    preserveTurn: true,
+    pending: { kind: "post", mentions: [...mentions], hasAll },
+  }
 }
 
 export function isWaitingForHost(turn?: ActiveTurn): boolean {

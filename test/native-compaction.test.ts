@@ -794,7 +794,7 @@ describe("continued ACP work across host checkpoints", () => {
     expect(f.bridge.contextDiagnostics(sid)).toContain("192000 bytes · blocked")
   })
 
-  test.each(["native", "legacy"] as const)("a real steer after adoption delivers the tool response before steering (%s)", async mode => {
+  test.each(["native", "legacy"] as const)("a real steer after adoption delivers both tool response and steer cleanly (%s)", async mode => {
     const settled = deferred<AcpPromptResult>()
     const order: string[] = []
     const f = fixture({
@@ -820,10 +820,12 @@ describe("continued ACP work across host checkpoints", () => {
     f.state.context.push({ type: "user", id: "msg_steer", text: "steer" })
     await f.send(checkpoint(), user("steer", "msg_steer"))
     if (mode === "native") {
-      expect(order).toEqual(["task", "delivered", "steer"])
+      // Pre-dispatch sends the follow-up prompt before releasing the held MCP
+      // HTTP response so agy ingests both before launching the next step.
+      expect(order).toEqual(["task", "steer", "delivered"])
       settled.resolve(ok)
       await waitFor(() => order.includes("/compact"))
-      expect(order).toEqual(["task", "delivered", "steer", "/compact"])
+      expect(order).toEqual(["task", "steer", "delivered", "/compact"])
     } else {
       expect(order).toEqual(["task", "delivered", "cancel", "/compact", "steer"])
     }
