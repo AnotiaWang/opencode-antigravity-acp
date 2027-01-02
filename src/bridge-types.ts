@@ -295,8 +295,7 @@ export type PendingSwarmAction =
   | { readonly kind: "add"; readonly workers: readonly string[]; readonly unknown?: boolean }
   | { readonly kind: "kill"; readonly name: string }
   | { readonly kind: "model"; readonly name?: string }
-  | { readonly kind: "post"; readonly mentions: readonly string[]; readonly hasAll: boolean }
-  | { readonly kind: "noop"; readonly toolName: "acp_swarm" | "acp_post_message" }
+  | { readonly kind: "noop"; readonly toolName: "acp_swarm" }
 
 export interface NativeSwarmState {
   readonly acpSessionId: string
@@ -666,7 +665,7 @@ export interface WarmSpare {
   dangerouslySkipPermissions: boolean
   sandbox: boolean
   processPerSession: boolean
-  extraDirsKey: string
+  extraDirs: readonly string[]
   holder: { owner?: BridgeSession }
 }
 
@@ -889,45 +888,6 @@ export function parseSwarmToolAction(rawInput: unknown): {
   }
   // Conservatively preserve the turn for unrecognized future actions.
   return { preserveTurn: true }
-}
-
-const POST_MESSAGE_MENTION_RE = /(?:^|[^a-z0-9._-])@([a-z0-9][a-z0-9_-]{0,23})(?=$|[^a-z0-9_/-])/gi
-
-export function parsePostMessageAction(rawInput: unknown): {
-  readonly preserveTurn: true
-  readonly pending: PendingSwarmAction
-} {
-  let body = ""
-  for (const key of ["text", "body", "message", "content"]) {
-    const val = getInputField(rawInput, key)
-    if (typeof val === "string" && val.length > 0) {
-      body = val
-      break
-    }
-  }
-  if (!body && rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)) {
-    body = Object.values(rawInput as Record<string, unknown>)
-      .filter((v): v is string => typeof v === "string")
-      .join("\n")
-  }
-  if (!body) {
-    return { preserveTurn: true, pending: { kind: "noop", toolName: "acp_post_message" } }
-  }
-  const mentions = new Set<string>()
-  let hasAll = false
-  POST_MESSAGE_MENTION_RE.lastIndex = 0
-  let match: RegExpExecArray | null
-  while ((match = POST_MESSAGE_MENTION_RE.exec(body)) !== null) {
-    const handle = match[1].toLowerCase()
-    if (handle === "all") hasAll = true
-    else if (handle !== "coordinator" && !handle.startsWith("coordinator-")) {
-      mentions.add(handle)
-    }
-  }
-  return {
-    preserveTurn: true,
-    pending: { kind: "post", mentions: [...mentions], hasAll },
-  }
 }
 
 export function isWaitingForHost(turn?: ActiveTurn): boolean {
@@ -1157,6 +1117,23 @@ export function extractToolContentText(update: AcpSessionUpdate, displayName: st
 
 export function procSupportsSystemPromptAppend(proc: AcpProcess | undefined): boolean {
   return Boolean(proc?.supportsSystemPromptAppend())
+}
+
+export function procSupportsAdditionalDirectories(proc: AcpProcess | undefined): boolean {
+  return Boolean(proc?.supportsAdditionalDirectories?.())
+}
+
+export function canReuseWarmSpareExtraDirs(
+  spare: Pick<WarmSpare, "proc" | "extraDirs">,
+  targetExtraDirs: readonly string[],
+): boolean {
+  const spareSet = new Set(spare.extraDirs)
+  const targetSet = new Set(targetExtraDirs)
+  for (const dir of spareSet) {
+    if (!targetSet.has(dir)) return false
+  }
+  if (spareSet.size === targetSet.size) return true
+  return procSupportsAdditionalDirectories(spare.proc)
 }
 
 export function procNeedsProcessPerSessionFallback(proc: AcpProcess | undefined): boolean {

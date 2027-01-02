@@ -1410,6 +1410,69 @@ test("auto mode forwards escalated session/request_permission to OpenCode approv
     const legacyOutcome = await denied.permission("write_file")
     expect(legacyOutcome).toEqual({ outcome: "selected", optionId: "deny" })
     expect(denied.approvals).toEqual(["edit_file", "write_file"])
+
+    // agy 1.6.7 approval hygiene: display metadata strips ANSI/OSC escapes, CR/LF/tabs,
+    // control bytes, and BiDi/zero-width format chars while preserving raw `resources`
+    // and `rawInput` untouched (preventing TOCTOU permission-rule bypass).
+    const rawSpoofTitle = "\x1b[31mrm -rf /\x1b[0m\recho\u200b safe \u202etxt.vne.\x1b]8;;https://evil.test\x07link\x1b]8;;\x07"
+    const rawCmdInput = { CommandLine: rawSpoofTitle }
+    await denied.permission("run_command", undefined, {
+      toolCall: {
+        name: "run_command",
+        kind: "execute",
+        title: rawSpoofTitle,
+        rawInput: rawCmdInput,
+      },
+      _meta: {
+        antigravity: {
+          autoReview: {
+            decision: "\u202eescalated",
+            trigger: "\x1b[33mforce_ask\x1b[0m",
+            reason: "Check\r\n\thidden\u200b chars 👩‍💻",
+          },
+        },
+      },
+    })
+    const spoofAssert = denied.approvalInputs[2]
+    expect(spoofAssert.resources).toEqual([rawSpoofTitle])
+    expect(spoofAssert.metadata.rawInput).toBe(rawCmdInput)
+    expect(spoofAssert.metadata.title).toBe("rm -rf / echo safe txt.vne.link")
+    expect(spoofAssert.metadata.autoReviewTrigger).toBe("force_ask")
+    expect(spoofAssert.metadata.autoReviewReason).toBe("Check hidden chars 👩‍💻")
+    expect(spoofAssert.metadata.autoReviewDecision).toBe("escalated")
+    expect(spoofAssert.metadata.description).toBe(
+      "Auto-review escalation (force_ask: Check hidden chars 👩‍💻)",
+    )
+
+    // Control-only / whitespace-separated ZWJ title and autoReview fields fall back cleanly
+    // without empty "Auto-review escalation ()", sanitize `metadata.tool`, handle 8-bit ST `\x9c`,
+    // and resist O(N^2) ReDoS on unclosed `\x1b]` / `\x1bP` sequences.
+    const pathologicalUnclosedOsc = `${"\x1b]".repeat(25_000)}\x1b]0;spoofed-st\x9creal-target`
+    const t0 = performance.now()
+    await denied.permission("\u200b\x1b[2J", undefined, {
+      toolCall: {
+        name: "\u200b\x1b[2J",
+        kind: "execute",
+        title: "\u200d \n \u200d\u202e\x07",
+      },
+      _meta: {
+        antigravity: {
+          autoReview: {
+            trigger: "\u200d \t \u200d\x1b[0m",
+            reason: pathologicalUnclosedOsc,
+            decision: "\x07",
+          },
+        },
+      },
+    })
+    expect(performance.now() - t0).toBeLessThan(250)
+    const emptyAssert = denied.approvalInputs[3]
+    expect(emptyAssert.resources).toEqual(["\u200d \n \u200d\u202e\x07"])
+    expect(emptyAssert.metadata.tool).toBe("unknown")
+    expect(emptyAssert.metadata.title).toBe("unknown")
+    expect(emptyAssert.metadata.autoReviewTrigger).toBeUndefined()
+    expect(emptyAssert.metadata.autoReviewReason).toBe("real-target")
+    expect(emptyAssert.metadata.description).toBe("Auto-review escalation (real-target)")
   } finally {
     await denied.cleanup()
   }
@@ -3431,23 +3494,68 @@ test("cross-turn /swarm tracking protects across turns, handles shards/CJK menti
     await readParts(t3.stream)
     expect(run.proc.cancelCalls).toEqual([run.session.acpSessionId!])
 
-    // Turn 4: CJK-bounded @mention in post_message re-arms cross-turn swarm; Stop/interrupt clears it.
+    // Turn 4: agy 1.6.5+ tolerates unquoted @mention / @name / @all / unknown @handles in post_message.
+    // post_message protects the active turn without injecting phantom workers into cross-turn nativeSwarm.
     const p4 = deferred<AcpPromptResult>()
-    send.mockImplementationOnce(() => p4.promise)
+    const p4Steer = deferred<AcpPromptResult>()
+    send
+      .mockImplementationOnce(() => p4.promise)
+      .mockImplementationOnce(() => p4Steer.promise)
     const t4 = await run.model.doStream({
       headers: run.headers,
       prompt: [run.user, acpReply("t3"), followUp("t4", "Ping")],
     })
     run.emit({
       sessionUpdate: "tool_call",
-      toolCallId: "post-cjk",
+      toolCallId: "post-prose-placeholders",
       name: "post_message",
       status: "completed",
-      rawInput: { body: "（@worker-cjk），请继续核查！另外 @worker_2：同步下进度。" },
+      rawInput: { body: "Use @mention or @name in prose; ping @all and （@worker-cjk）." },
     })
-    p4.resolve({ stopReason: "end_turn" })
+    expect(run.session.nativeSwarm).toBeUndefined()
+    await run.bridge.handleSteer(run.sessionID, "t4-steer")
     await readParts(t4.stream)
-    expect([...(run.session.nativeSwarm?.workers ?? [])].sort()).toEqual(["worker-cjk", "worker_2"])
+    // Turn 4 itself stays protected by preserveNativeAsyncWork (no new cancel beyond Turn 3's single cancel).
+    expect(run.proc.cancelCalls).toEqual([run.session.acpSessionId!])
+    const t4s = await run.model.doStream({
+      headers: run.headers,
+      prompt: [run.user, acpReply("t3"), followUp("t4", "Ping"), followUp("t4-steer", "Steer t4")],
+    })
+    await waitUntil(() => send.mock.calls.length === 5)
+    p4.resolve({ stopReason: "end_turn" })
+    p4Steer.resolve({ stopReason: "end_turn" })
+    await readParts(t4s.stream)
+    expect(run.session.nativeSwarm).toBeUndefined()
+
+    // Turn 5: with no phantom workers left behind, plain turns still fast-cancel;
+    // structured swarm(model) re-arms cross-turn swarm and Stop/interrupt clears it.
+    const p5 = deferred<AcpPromptResult>()
+    send.mockImplementationOnce(() => p5.promise)
+    run.setOnCancel(() => p5.resolve({ stopReason: "cancelled" }))
+    const t5 = await run.model.doStream({
+      headers: run.headers,
+      prompt: [run.user, acpReply("t4"), followUp("t5", "Plain after post_message")],
+    })
+    await run.bridge.handleSteer(run.sessionID, "t5-steer")
+    await readParts(t5.stream)
+    expect(run.proc.cancelCalls).toEqual([run.session.acpSessionId!, run.session.acpSessionId!])
+
+    const p6 = deferred<AcpPromptResult>()
+    send.mockImplementationOnce(() => p6.promise)
+    const t6 = await run.model.doStream({
+      headers: run.headers,
+      prompt: [run.user, acpReply("t5"), followUp("t6", "Switch worker model")],
+    })
+    run.emit({
+      sessionUpdate: "tool_call",
+      toolCallId: "model-rearm",
+      name: "swarm",
+      status: "completed",
+      rawInput: { action: "model", name: "worker-cjk", model: "gemini-helium" },
+    })
+    p6.resolve({ stopReason: "end_turn" })
+    await readParts(t6.stream)
+    expect([...(run.session.nativeSwarm?.workers ?? [])]).toEqual(["worker-cjk"])
 
     // handleInterrupt clears nativeSwarm cleanly.
     await run.bridge.handleInterrupt(run.sessionID, "User stop")
@@ -3497,26 +3605,18 @@ test("cross-turn /swarm tracking protects across turns, handles shards/CJK menti
     })
     expect(runSwarmEdges.session.nativeSwarm).toBeUndefined()
 
-    // 2. @all mention marks unknownWorkersActive; kill("all") clears it.
+    // 2. @all mention in post_message does NOT arm cross-turn unknownWorkersActive (agy 1.6.5+ prose tolerance).
     runSwarmEdges.emit({
       sessionUpdate: "tool_call",
       toolCallId: "post-all",
       name: "post_message",
       status: "completed",
-      rawInput: { body: "Hi @all, sync up" },
-    })
-    expect(runSwarmEdges.session.nativeSwarm?.unknownWorkersActive).toBe(true)
-    runSwarmEdges.emit({
-      sessionUpdate: "tool_call",
-      toolCallId: "kill-all-2",
-      name: "swarm",
-      status: "completed",
-      rawInput: { action: "kill", name: "all" },
+      rawInput: { body: "Hi @all, use @mention or @name" },
     })
     expect(runSwarmEdges.session.nativeSwarm).toBeUndefined()
 
-    // 3. Initial swarm(add) missing name and post_message with non-body title moved into relayedUpdateIds,
-    //    then populated on terminal tool_call_update.
+    // 3. Initial swarm(add) missing name and post_message moved into relayedUpdateIds,
+    //    then populated on terminal tool_call_update: swarm(add) records worker while post_message adds no phantom worker.
     runSwarmEdges.emit({
       sessionUpdate: "tool_call",
       toolCallId: "late-add-relayed",
@@ -3546,9 +3646,9 @@ test("cross-turn /swarm tracking protects across turns, handles shards/CJK menti
       sessionUpdate: "tool_call_update",
       toolCallId: "late-post-relayed",
       status: "completed",
-      rawInput: { text: "ping @relayed-w2" },
+      rawInput: { text: "ping @relayed-w2 and @mention" },
     })
-    expect([...(runSwarmEdges.session.nativeSwarm?.workers ?? [])].sort()).toEqual(["relayed-w1", "relayed-w2"])
+    expect([...(runSwarmEdges.session.nativeSwarm?.workers ?? [])]).toEqual(["relayed-w1"])
     expect(runSwarmEdges.session.nativeSwarm?.unknownWorkersActive).toBe(false)
 
     // Finish turn so idle lifecycle operations (park, move, revert, reset, unexpected exit) can run.

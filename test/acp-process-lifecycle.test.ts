@@ -17,16 +17,20 @@ if (scenario.startsWith("fork-")) {
   lines.on("line", (line) => {
     const { id, method, params } = JSON.parse(line)
     const wireName = scenario === "fork-snake" ? "session_capabilities" : "sessionCapabilities"
+    const dirKey = scenario === "fork-snake" ? "additional_directories" : "additionalDirectories"
     let response
     if (method === "initialize") {
       response = { result: { agentCapabilities: {
-        [wireName]: { fork: scenario === "fork-invalid" ? false : {} },
+        [wireName]: {
+          fork: scenario === "fork-invalid" ? false : {},
+          [dirKey]: scenario === "fork-invalid" ? false : {},
+        },
         ...(scenario === "fork-camel" ? { _meta: { antigravity: { systemPrompt: { append: true } } } } : {}),
       } } }
     } else if (method === "session/fork" && params.sessionId === "parent") {
       response = { result: { sessionId: "child", _meta: { antigravity: { tier: { name: "Ultra" } } }, params } }
     } else {
-      response = { error: { code: -32002, message: "Session not found" } }
+      response = { error: { code: -32002, message: "Session not found", data: { details: "missing trajectory" } } }
     }
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...response }) + "\n")
   })
@@ -75,18 +79,30 @@ const assertGone = (pid) => assert.throws(() => process.kill(pid, 0), { code: "E
 try {
   if (scenario.startsWith("fork-")) {
     assert.equal(proc.supportsSessionFork(), false)
+    assert.equal(proc.supportsAdditionalDirectories(), false)
     await proc.initialize()
     assert.equal(proc.supportsSessionFork(), scenario !== "fork-invalid")
+    assert.equal(proc.supportsAdditionalDirectories(), scenario !== "fork-invalid")
     const { sessionId, params } = await proc.forkSession({
-      sessionId: "parent", cwd: "child-dir", mcpServers: [], systemPromptAppend: " open code ",
+      sessionId: "parent",
+      cwd: "child-dir",
+      additionalDirectories: [" /wt-a ", "/wt-a", ""],
+      mcpServers: [],
+      systemPromptAppend: " open code ",
     })
     assert.equal(sessionId, "child")
     assert.equal(proc.planTier, "Ultra")
     assert.deepEqual(params, {
-      sessionId: "parent", cwd: "child-dir", mcpServers: [],
+      sessionId: "parent",
+      cwd: "child-dir",
+      ...(scenario !== "fork-invalid" ? { additionalDirectories: ["/wt-a"] } : {}),
+      mcpServers: [],
       ...(scenario === "fork-camel" ? { _meta: { antigravity: { systemPrompt: { append: "open code" } } } } : {}),
     })
-    await assert.rejects(proc.forkSession({ sessionId: "unknown", cwd: "child-dir" }), isAcpSessionNotFound)
+    await assert.rejects(
+      proc.forkSession({ sessionId: "unknown", cwd: "child-dir" }),
+      (err) => isAcpSessionNotFound(err) && err.message.includes("missing trajectory"),
+    )
   } else if (scenario === "invalid-frames") {
     assert.equal(await proc.request("first", {}, 1_000), "first")
     assert.equal(await proc.request("second", {}, 1_000), "second")

@@ -76,6 +76,50 @@ describe("error pattern classifiers", () => {
       TRAJECTORY_DESYNC_ERROR_PATTERN.test("throw new Error('unexpected executor error')"),
     ).toBe(false)
   })
+
+  test("isNonRetryableAcpError covers agy 1.6.3-1.6.7 content safety, location, account/license, TLS cert, and acpData without tripping 60s quota breaker or transient errors", () => {
+    const nonRetryableSamples = [
+      "The response was blocked by content safety filters.",
+      "This feature is not available in your location.",
+      "no model configuration is available for this account",
+      'Model "gemini-4-argon" is not available for your account or license.',
+      'Model "gemini-2.5-pro" is not available for your account or license.',
+      'Model "claude-sonnet-4.5" is unavailable on your plan.',
+      "Model gemini-3.1-pro is not enabled for your organization.",
+      "This model is unavailable on your plan.",
+      "Post \"https://antigravity.google/...\": tls: failed to verify certificate: x509: certificate signed by unknown authority",
+      "request failed: UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "CERT_HAS_EXPIRED",
+    ]
+    for (const msg of nonRetryableSamples) {
+      expect(isNonRetryableAcpError(new Error(msg))).toBe(true)
+      // None of these are quota exhaustion: must NOT trip API_ERROR_ABORT_PATTERN 60s cooldowns.
+      expect(API_ERROR_ABORT_PATTERN.test(msg)).toBe(false)
+    }
+
+    // Error details carried only on AcpProcess's `err.acpData` are also inspected.
+    const acpWrapped = Object.assign(new Error("Agent execution terminated due to error (ACP code -32603)"), {
+      acpCode: -32603,
+      acpData: { details: "The response was blocked by content safety filters." },
+    })
+    expect(isNonRetryableAcpError(acpWrapped)).toBe(true)
+    const acpStringData = Object.assign(new Error("Internal error"), {
+      acpData: "This feature is not available in your location.",
+    })
+    expect(isNonRetryableAcpError(acpStringData)).toBe(true)
+
+    // Transient / retryable network, overload, and timeout errors must remain retryable (false).
+    const retryableSamples = [
+      "503 Service Unavailable",
+      "Model is temporarily unavailable, please try again.",
+      "net/http: TLS handshake timeout",
+      "read tcp: ECONNRESET",
+      "Request timed out waiting for upstream response",
+    ]
+    for (const msg of retryableSamples) {
+      expect(isNonRetryableAcpError(new Error(msg))).toBe(false)
+    }
+  })
 })
 
 describe("contextual toolFallback for finishUnconfirmedNativeTools", () => {

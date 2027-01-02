@@ -630,6 +630,20 @@ test("native fork also accepts provider-scoped assistant native metadata", async
   expect(proc?.newSession).not.toHaveBeenCalled()
 })
 
+test("native fork forwards additionalDirectories when negotiated by sessionCapabilities", async () => {
+  const extraDir = join(tmpdir(), "fork-wt-extra")
+  const h = setup(undefined, (proc) => {
+    proc.agentCapabilities = { sessionCapabilities: { fork: {}, additionalDirectories: {} } }
+  })
+  ;((h.bridge as any).ctx as any).worktree = {
+    list: () => Effect.succeed([{ directory: extraDir }]),
+  }
+  await forkFixture(h)
+  await h.turn(history, CHILD_ID)
+  const proc = h.procs.find((p) => p.forkSession.mock.calls.length > 0)
+  expect(proc?.forkSession.mock.calls[0]?.[0]?.additionalDirectories).toEqual([extraDir])
+})
+
 async function historicalForkFixture(type: "through" | "before", version = "1.5.28", rejectPoint = false) {
   const h = setup(undefined, (proc, index) => {
     proc.agentVersion = index === 0 ? "1.5.28" : version

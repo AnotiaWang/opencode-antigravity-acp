@@ -1437,10 +1437,15 @@ export const COMPACTED_INPUT_ERROR =
 const NON_RETRYABLE_MEDIA_ERROR_PATTERN =
   /\bINVALID_ARGUMENT\b|invalid[- ]media|zero[- ]duration\b|empty\s+(?:video|mp4|mov|media)\b|unsupported\s+(?:media|image|audio|video|file)(?:\s+(?:format|type|mime))?|(?:media|image|audio|video|attachment)\s+(?:too\s+large|exceeds\s+(?:the\s+)?(?:max(?:imum)?\s+)?(?:size|limit)|is\s+not\s+supported)|\(code 400\)/i
 
+const NON_RETRYABLE_UPSTREAM_ERROR_PATTERN =
+  /\bblocked by content[- ]safety filters?\b|\bnot available in your (?:location|region|country)\b|\bno model configuration is available for this account\b|\b(?:model|feature)\b(?:[^.\n]|\.(?=\S)){0,120}\b(?:not available|unavailable|not enabled|not permitted|ineligible)\b(?:[^.\n]|\.(?=\S)){0,80}\b(?:for|on|under|in)\s+(?:your|this)\s+(?:account|licen[cs]e|plan|subscription|tier|organization|workspace)\b|\bx509:\s*certificate\b|\btls:\s*failed to verify certificate\b|\bcertificate (?:signed by unknown authority|has expired|is not yet valid|is valid for|is not trusted|verify failed)\b|\b(?:UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|CERT_HAS_EXPIRED|CERT_NOT_YET_VALID|ERR_TLS_CERT_ALTNAME_INVALID|UNABLE_TO_GET_ISSUER_CERT(?:_LOCALLY)?|CERT_UNTRUSTED)\b/i
+
 /**
  * Identifies Antigravity ACP errors that must not be automatically retried by
  * OpenCode's outer retry loop (quota/rate limits, auth/permission denials,
- * invalid/unsupported media payloads, missing `agy` binary, or disposed plugin).
+ * content-safety blocks, location/account/license model ineligibility, TLS
+ * certificate verification errors, invalid/unsupported media payloads, missing
+ * `agy` binary, or disposed plugin).
  */
 export function isNonRetryableAcpError(error: unknown): boolean {
   if (!error) return false
@@ -1456,11 +1461,15 @@ export function isNonRetryableAcpError(error: unknown): boolean {
     for (const key of ["name", "message", "code", "type", "reason"]) {
       if (typeof obj[key] === "string") parts.push(obj[key] as string)
     }
-    if (obj.data && typeof obj.data === "object") {
-      const data = obj.data as Record<string, unknown>
-      for (const key of ["message", "code", "reason", "statusCode"]) {
-        const val = data[key]
-        if (typeof val === "string" || typeof val === "number") parts.push(String(val))
+    for (const payload of [obj.data, obj.acpData]) {
+      if (typeof payload === "string") {
+        parts.push(payload)
+      } else if (payload && typeof payload === "object") {
+        const data = payload as Record<string, unknown>
+        for (const key of ["message", "details", "detail", "code", "reason", "statusCode"]) {
+          const val = data[key]
+          if (typeof val === "string" || typeof val === "number") parts.push(String(val))
+        }
       }
     }
     if (typeof obj.statusCode === "number" || typeof obj.status === "number") {
@@ -1474,6 +1483,7 @@ export function isNonRetryableAcpError(error: unknown): boolean {
     combined.includes(COMPACTED_INPUT_ERROR) ||
     API_ERROR_ABORT_PATTERN.test(combined) ||
     NON_RETRYABLE_MEDIA_ERROR_PATTERN.test(combined) ||
+    NON_RETRYABLE_UPSTREAM_ERROR_PATTERN.test(combined) ||
     /\(ACP code -(?:32002|32602)\)/.test(combined) ||
     /AgyNotFoundError|PluginDisposedError|not found.*agy|ENOENT|quota|rate.?limit|usage.?limit|\b429\b|\b403\b|unauthorized|unauthenticated/i.test(
       combined,

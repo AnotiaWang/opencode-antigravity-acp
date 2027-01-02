@@ -312,6 +312,163 @@ describe("Turbo mode, sandbox, --add-dir, and current_mode_update", () => {
     }
   })
 
+  test("negotiated additionalDirectories enables warmSpare subset reuse, preserves new worktrees across refreshAcpSession and resume, and rejects shrunk extraDirs", async () => {
+    let liveWorktrees = ["/tmp/wt-initial"]
+    const spawnOpts: AcpProcessOptions[] = []
+    const procs: ReturnType<typeof createFakeProc>[] = []
+    const { ctx } = createMockCtx({
+      directory: "/tmp/acp-enhancements-test",
+      initialStorage: { "antigravity-acp:session:ses-resume-dirs": "acp-resumed-1" },
+    })
+    ;(ctx as any).worktree = {
+      list: () => Effect.succeed(liveWorktrees.map((directory) => ({ directory }))),
+    }
+
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig({ extraDirs: ["/tmp/static-lib"] }, {}),
+      createProc: (opts) => {
+        spawnOpts.push(opts)
+        const p = createFakeProc({
+          opts,
+          agentCapabilities: { sessionCapabilities: { additionalDirectories: {} } },
+        })
+        procs.push(p)
+        return p
+      },
+    })
+
+    try {
+      // 1. Pre-warm unassigned spare with ["/tmp/static-lib", "/tmp/wt-initial"].
+      await bridge.warmSession()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(spawnOpts).toHaveLength(1)
+      expect(spawnOpts[0].extraDirs).toEqual([
+        path.resolve("/tmp/static-lib"),
+        path.resolve("/tmp/wt-initial"),
+      ])
+
+      // 2. A new worktree `/tmp/wt-added` appears BEFORE `warmSession("ses-warm-refresh")`
+      //    claims the spare (no contextSnapshot yet), and then Turn 1 attaches Code Mode
+      //    tools, forcing `refreshAcpSession` on the SAME proc: both `session/new` calls
+      //    must carry the full `additionalDirectories` without spawning a second proc!
+      liveWorktrees = ["/tmp/wt-initial", "/tmp/wt-added"]
+      await bridge.warmSession("ses-warm-refresh")
+      await new Promise((r) => setTimeout(r, 30))
+      expect(spawnOpts).toHaveLength(1)
+      expect(procs[0].newSessionCalls).toHaveLength(1)
+      expect(procs[0].newSessionCalls[0].additionalDirectories).toEqual([
+        path.resolve("/tmp/static-lib"),
+        path.resolve("/tmp/wt-initial"),
+        path.resolve("/tmp/wt-added"),
+      ])
+
+      // Populate live Code Mode tool snapshot so Turn 1 triggers `refreshAcpSession`.
+      bridge.updateContextSnapshot("ses-warm-refresh", {
+        systemText: "",
+        agent: "build",
+        tools: {
+          execute: { description: "Run JS", input: { type: "object", properties: {} } },
+        },
+        codeModeCatalog: "# Code Mode\n- tools.demo",
+      })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": "ses-warm-refresh" },
+            prompt: [{ role: "user", content: [{ type: "text", text: "after refresh" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(spawnOpts).toHaveLength(1)
+      expect(procs[0].newSessionCalls).toHaveLength(2)
+      expect(procs[0].newSessionCalls[1].additionalDirectories).toEqual([
+        path.resolve("/tmp/static-lib"),
+        path.resolve("/tmp/wt-initial"),
+        path.resolve("/tmp/wt-added"),
+      ])
+
+      // 3. `session/resume` also receives `additionalDirectories`.
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": "ses-resume-dirs" },
+            prompt: [{ role: "user", content: [{ type: "text", text: "resumed turn" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(procs[1].resumeSessionCalls).toHaveLength(1)
+      expect(procs[1].resumeSessionCalls[0].additionalDirectories).toEqual([
+        path.resolve("/tmp/static-lib"),
+        path.resolve("/tmp/wt-initial"),
+        path.resolve("/tmp/wt-added"),
+      ])
+
+      // 4. Shrinking worktrees AFTER warming a spare must NOT reuse the spare
+      //    (prevents removed `--add-dir` permissions from leaking).
+      await bridge.warmSession()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(spawnOpts).toHaveLength(3)
+      liveWorktrees = []
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": "ses-shrunk-dirs" },
+            prompt: [{ role: "user", content: [{ type: "text", text: "shrunk" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(spawnOpts).toHaveLength(4)
+      expect(spawnOpts[3].extraDirs).toEqual([path.resolve("/tmp/static-lib")])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("legacy agy without additionalDirectories capability rejects warmSpare reuse when extraDirs grows and omits wire field", async () => {
+    let liveWorktrees = ["/tmp/wt-1"]
+    const spawnOpts: AcpProcessOptions[] = []
+    const procs: ReturnType<typeof createFakeProc>[] = []
+    const { ctx } = createMockCtx({ directory: "/tmp/acp-enhancements-test" })
+    ;(ctx as any).worktree = {
+      list: () => Effect.succeed(liveWorktrees.map((directory) => ({ directory }))),
+    }
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-enhancements-test", undefined, {
+      pluginConfig: resolvePluginConfig(undefined, {}),
+      createProc: (opts) => {
+        spawnOpts.push(opts)
+        const p = createFakeProc({ opts, agentCapabilities: { sessionCapabilities: {} } })
+        procs.push(p)
+        return p
+      },
+    })
+    try {
+      await bridge.warmSession()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(spawnOpts).toHaveLength(1)
+      expect(spawnOpts[0].extraDirs).toEqual([path.resolve("/tmp/wt-1")])
+
+      liveWorktrees = ["/tmp/wt-1", "/tmp/wt-2"]
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      await readAllParts(
+        (
+          await lm.doStream({
+            headers: { "x-opencode-session-id": "ses-legacy-grow" },
+            prompt: [{ role: "user", content: [{ type: "text", text: "grow" }] }],
+          } as any)
+        ).stream,
+      )
+      expect(spawnOpts).toHaveLength(2)
+      expect(spawnOpts[1].extraDirs).toEqual([
+        path.resolve("/tmp/wt-1"),
+        path.resolve("/tmp/wt-2"),
+      ])
+      expect(procs[1].newSessionCalls[0].additionalDirectories).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("switching into and out of turbo mode respawns with updated flag and hands off history", async () => {
     const spawnOpts: AcpProcessOptions[] = []
     const procs: any[] = []

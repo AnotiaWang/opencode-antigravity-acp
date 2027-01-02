@@ -4,6 +4,7 @@ import {
   MIN_AGY_NATIVE_USAGE_VERSION,
   MIN_AGY_RESUME_CWD_VERSION,
   isAgyVersionAtLeast,
+  supportsAcpAdditionalDirectories,
   supportsAcpAudioPrompt,
   supportsAcpMultimodalResourcePrompt,
   supportsAcpSystemPromptAppend,
@@ -76,6 +77,7 @@ export interface FakeProcOverrides {
   // Capability method overrides
   readonly supportsSystemPromptAppend?: () => boolean
   readonly supportsSessionFork?: () => boolean
+  readonly supportsAdditionalDirectories?: () => boolean
   readonly supportsNativeCompactVersion?: () => boolean
   readonly supportsFamilyDefaultEffort?: () => boolean
   readonly supportsNativeUsageVersion?: () => boolean
@@ -192,6 +194,11 @@ export function createFakeProc(overrides: FakeProcOverrides = {}): FakeProc {
         capabilities?.sessionCapabilities?.fork,
         capabilities?.session_capabilities?.fork,
       ].some((fork) => fork !== null && typeof fork === "object" && !Array.isArray(fork))
+    },
+
+    supportsAdditionalDirectories(): boolean {
+      if (overrides.supportsAdditionalDirectories) return overrides.supportsAdditionalDirectories()
+      return supportsAcpAdditionalDirectories(impl.agentCapabilities)
     },
 
     supportsNativeCompactVersion(): boolean {

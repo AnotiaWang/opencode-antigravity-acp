@@ -120,6 +120,26 @@ describe("agy MCP normalization & tiered dedup matcher", () => {
     ])
     expect(uvxA).toBe(uvxB)
     expect(uvxA).not.toBe(uvxDifferentDb)
+
+    // agy 1.6.5 bare `agy-node` fallback matches `node`, while explicit paths stay distinct
+    const bareAgyNode = normalizeStdioSignature(["agy-node", "/workspace/mcp/server.js", "--stdio"])
+    const bareAgyNodeWin = normalizeStdioSignature(["AGY-NODE.EXE", "/workspace/mcp/server.js", "--stdio"])
+    const bareNode = normalizeStdioSignature(["/usr/local/bin/node", "/workspace/mcp/server.js", "--stdio"])
+    expect(bareAgyNode).toBe(bareNode)
+    expect(bareAgyNodeWin).toBe(bareNode)
+    expect(normalizeStdioSignature(["/opt/antigravity/bin/agy-node", "/workspace/mcp/server.js"])).not.toBe(
+      normalizeStdioSignature(["node", "/workspace/mcp/server.js"]),
+    )
+    expect(normalizeStdioSignature(["./bin/agy-node", "/workspace/mcp/server.js"])).not.toBe(
+      normalizeStdioSignature(["node", "/workspace/mcp/server.js"]),
+    )
+    expect(normalizeStdioSignature(["C:agy-node.exe", "/workspace/mcp/server.js"])).not.toBe(
+      normalizeStdioSignature(["node", "/workspace/mcp/server.js"]),
+    )
+    expect(extractMcpRemoteUrl(["agy-node", "mcp-remote", "https://MCP.Example.com:443/mcp/"])).toBe(
+      "https://mcp.example.com/mcp",
+    )
+    expect(extractMcpRemoteUrl(["/opt/antigravity/bin/agy-node", "mcp-remote", "https://mcp.example.com/mcp"])).toBeUndefined()
   })
 
   test("extractMcpRemoteUrl and findDuplicateAgyMcp support cross-transport remote <-> mcp-remote matching", () => {

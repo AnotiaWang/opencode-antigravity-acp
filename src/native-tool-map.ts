@@ -112,8 +112,8 @@ export function mapNativeTool(name: string, kind: string | undefined, rawInput: 
     let value = spec.number ? args.number(...spec.aliases) : args.string(...spec.aliases)
     if (spec.differenceFrom !== undefined) {
       const start = input[spec.differenceFrom]
-      value = typeof value === "number" && typeof start === "number" && value > start
-        ? value - start : undefined
+      value = typeof value === "number" && typeof start === "number" && value >= start
+        ? value - start + 1 : undefined
     }
     if (value !== undefined) input[key] = value
     else if (spec.required) return legacy

@@ -19,7 +19,9 @@ const examples = [
     "bash", { command: "pwd", description: "Print directory" }],
   ["execute", undefined, { cmd: "pwd" }, "bash", { command: "pwd" }],
   ["read_file", "read", { AbsolutePath: "/repo/a", StartLine: 2, EndLine: 8 },
-    "read", { filePath: "/repo/a", offset: 2, limit: 6 }],
+    "read", { filePath: "/repo/a", offset: 2, limit: 7 }],
+  ["read_file", "read", { Path: "/repo/a", StartLine: 4, EndLine: 4 },
+    "read", { filePath: "/repo/a", offset: 4, limit: 1 }],
   ["read_file", "read", { Path: "/repo/a" }, "read", { filePath: "/repo/a" }],
   ["view_file", undefined, { target_file: "/repo/a", start_line: 3 },
     "read", { filePath: "/repo/a", offset: 3 }],
@@ -47,7 +49,7 @@ const examples = [
   ["unnamed", "EXECUTE", { command_line: "pwd", title: "Directory", cwd: "/repo" },
     "bash", { command: "pwd", description: "Directory", workdir: "/repo" }],
   ["unnamed", "read", { file_path: "/repo/a", startLine: 1, endLine: 5 },
-    "read", { filePath: "/repo/a", offset: 1, limit: 4 }],
+    "read", { filePath: "/repo/a", offset: 1, limit: 5 }],
   ["unnamed", "edit", { targetFile: "/repo/a", code_content: "text" },
     "write", { filePath: "/repo/a", content: "text" }],
   ["unnamed", "edit", { path: "/repo/a", targetContent: "a", replacementContent: "b" },
@@ -95,6 +97,10 @@ test("complete required fields omit raw input even with extra or partial optiona
   const command = { command: "pwd", title: "Title", toolSummary: "Summary", extra: 1 }
   expect(mapNativeTool("run_command", "execute", command).input).toEqual({ command: "pwd", description: "Title" })
   expect(mapNativeTool("read_file", "read", { path: "/repo/a", EndLine: 8 }).input).toEqual({ filePath: "/repo/a" })
+  expect(mapNativeTool("read_file", "read", { path: "/repo/a", StartLine: 8, EndLine: 4 }).input).toEqual({
+    filePath: "/repo/a",
+    offset: 8,
+  })
   expect(mapNativeTool("write_to_file", "edit", { Path: "/repo/a", extra: 1 }).input).toEqual({ filePath: "/repo/a" })
 })
 

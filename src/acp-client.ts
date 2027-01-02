@@ -178,6 +178,7 @@ export type AcpContentBlock =
 
 interface AcpSessionLaunch {
   readonly cwd: string
+  readonly additionalDirectories?: readonly string[]
   readonly mcpServers?: readonly AcpMcpServer[]
   readonly systemPromptAppend?: string
   readonly eagerMcpServers?: readonly string[]
@@ -663,6 +664,23 @@ export function supportsAcpSystemPromptAppend(
   return (systemPrompt as { readonly append?: unknown }).append === true
 }
 
+/**
+ * Returns true when `agentCapabilities` advertises ACP
+ * `sessionCapabilities.additionalDirectories` (or snake_case
+ * `session_capabilities.additional_directories`) support on
+ * `session/new`, `session/resume`, and `session/fork`.
+ */
+export function supportsAcpAdditionalDirectories(
+  capabilities: AcpAgentCapabilities | undefined,
+): boolean {
+  return [capabilities?.sessionCapabilities, capabilities?.session_capabilities].some((caps) => {
+    if (!caps || typeof caps !== "object" || Array.isArray(caps)) return false
+    const record = caps as Record<string, unknown>
+    const ad = record.additionalDirectories ?? record.additional_directories
+    return ad === true || (ad !== null && typeof ad === "object" && !Array.isArray(ad))
+  })
+}
+
 export interface AcpAutoReviewMetadata {
   /** Whether `agy` escalated this tool call (`true`) or auto-approved it (`false`). */
   readonly escalated?: boolean
@@ -772,21 +790,77 @@ export function extractAcpAutoReview(source: unknown): AcpAutoReviewMetadata | u
   }
 }
 
+const ANSI_ESCAPE_RE =
+  /\x1b(?:\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|[P^_X][^\x1b\x9c]*(?:\x1b\\|\x9c)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])|\x9b[0-?]*[ -/]*[@-~]/g
+
+/**
+ * Sanitizes untrusted display-only strings shown in approval cards (titles,
+ * tool labels, and `autoReview` notes/reasons) without touching
+ * permission-matching `resources`, `action`, or `rawInput` (TOCTOU-safe).
+ *
+ * Mirrors `agy 1.6.7` approval header/reason hygiene in linear O(N) time:
+ * strips 7-bit/8-bit ANSI/OSC/CSI/DCS escape sequences, folds line breaks,
+ * tabs, and CR into single spaces, and removes C0/C1 control characters and
+ * invisible Unicode format characters (such as BiDi overrides and zero-width
+ * spaces, keeping `\u200d` emoji ZWJ joiners unless isolated).
+ */
+export function sanitizeApprovalDisplayText(raw: string): string {
+  if (!raw) return ""
+  const withoutAnsi = raw
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/[\r\n\t\u2028\u2029]+/g, " ")
+  let out = ""
+  for (const ch of withoutAnsi) {
+    if (ch === "\u200d") {
+      out += ch
+      continue
+    }
+    if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(ch)) continue
+    out += ch
+  }
+  const collapsed = out.replace(/ {2,}/g, " ").trim()
+  return /^[\u200d\s]+$/.test(collapsed) ? "" : collapsed
+}
+
+export interface SanitizedAcpAutoReviewDisplay {
+  readonly trigger?: string
+  readonly reason?: string
+  readonly decision?: string
+  readonly note?: string
+}
+
+/**
+ * Sanitizes `autoReview` display fields and formats a concise human-readable
+ * escalation note in a single pass.
+ */
+export function sanitizeAcpAutoReviewDisplay(
+  autoReview: AcpAutoReviewMetadata,
+): SanitizedAcpAutoReviewDisplay {
+  const trigger = autoReview.trigger ? sanitizeApprovalDisplayText(autoReview.trigger) : ""
+  const reason = autoReview.reason ? sanitizeApprovalDisplayText(autoReview.reason) : ""
+  const decision = autoReview.decision ? sanitizeApprovalDisplayText(autoReview.decision) : ""
+  const parts: string[] = []
+  if (trigger) parts.push(trigger)
+  if (reason && reason !== trigger) {
+    parts.push(reason)
+  }
+  if (parts.length === 0 && decision) {
+    parts.push(decision)
+  }
+  return {
+    ...(trigger ? { trigger } : {}),
+    ...(reason ? { reason } : {}),
+    ...(decision ? { decision } : {}),
+    ...(parts.length > 0 ? { note: `Auto-review escalation (${parts.join(": ")})` } : {}),
+  }
+}
+
 /**
  * Formats a concise human-readable note describing why `agy` escalated an
  * `autoReview` permission request for display in approval cards.
  */
 export function formatAcpAutoReviewNote(autoReview: AcpAutoReviewMetadata): string | undefined {
-  const parts: string[] = []
-  if (autoReview.trigger) parts.push(autoReview.trigger)
-  if (autoReview.reason && autoReview.reason !== autoReview.trigger) {
-    parts.push(autoReview.reason)
-  }
-  if (parts.length === 0 && autoReview.decision) {
-    parts.push(autoReview.decision)
-  }
-  if (parts.length === 0) return undefined
-  return `Auto-review escalation (${parts.join(": ")})`
+  return sanitizeAcpAutoReviewDisplay(autoReview).note
 }
 
 export const MIN_AGY_NATIVE_COMPACT_VERSION = "1.3.5"
@@ -916,6 +990,22 @@ export function extractAcpAgentVersion(response: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined
 }
 
+function extractAcpErrorDataDetail(data: unknown): string | undefined {
+  if (typeof data === "string") {
+    const trimmed = data.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return undefined
+  const rec = data as Record<string, unknown>
+  for (const key of ["details", "detail", "message", "reason"]) {
+    const val = rec[key]
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim()
+    }
+  }
+  return undefined
+}
+
 export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
@@ -1034,6 +1124,10 @@ export class AcpProcess {
     const capabilities = this._agentCapabilities
     return [capabilities?.sessionCapabilities?.fork, capabilities?.session_capabilities?.fork]
       .some((fork) => fork !== null && typeof fork === "object" && !Array.isArray(fork))
+  }
+
+  supportsAdditionalDirectories(): boolean {
+    return supportsAcpAdditionalDirectories(this._agentCapabilities)
   }
 
   supportsNativeCompactVersion(): boolean {
@@ -1166,11 +1260,19 @@ export class AcpProcess {
       }
       this.pending.delete(Number(msg.id))
       if (msg.error) {
-        const err = new Error(
-          typeof msg.error.message === "string"
-            ? `${msg.error.message}${msg.error.code !== undefined ? ` (ACP code ${msg.error.code})` : ""}`
-            : JSON.stringify(msg.error),
-        )
+        const detail = extractAcpErrorDataDetail(msg.error.data)
+        let formatted: string
+        if (typeof msg.error.message === "string") {
+          const base = msg.error.message
+          const withDetail =
+            detail && !base.toLowerCase().includes(detail.toLowerCase())
+              ? `${base}: ${detail}`
+              : base
+          formatted = `${withDetail}${msg.error.code !== undefined ? ` (ACP code ${msg.error.code})` : ""}`
+        } else {
+          formatted = JSON.stringify(msg.error)
+        }
+        const err = new Error(formatted)
         ;(err as any).acpCode = msg.error.code
         ;(err as any).acpData = msg.error.data
         entry.reject(err)
@@ -1393,9 +1495,15 @@ export class AcpProcess {
       }
       meta.jetbrains = { air: { fork: { messageId: params.messageId } } }
     }
+    const additionalDirectories = this.supportsAdditionalDirectories()
+      ? (params.additionalDirectories ?? [])
+          .map((dir) => dir.trim())
+          .filter((dir, idx, arr) => dir.length > 0 && arr.indexOf(dir) === idx)
+      : []
     const payload = {
       ...(params.sessionId === undefined ? {} : { sessionId: params.sessionId }),
       cwd: params.cwd,
+      ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
       ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
     }

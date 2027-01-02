@@ -158,6 +158,11 @@ function canonicalizeExecutable(rawExec: string): string {
   const trimmed = rawExec.trim()
   if (!trimmed) return ""
   const withoutSuffix = stripWindowsExecSuffix(trimmed)
+  // agy 1.6.5 falls back to `node` on PATH for bare `agy-node` commands
+  // (leaving explicit paths unchanged). Canonicalize bare `agy-node` only.
+  if (!/[/\\:]/.test(withoutSuffix) && withoutSuffix.toLowerCase() === "agy-node") {
+    return "node"
+  }
   const base = splitPathBasename(withoutSuffix)
   const lowerBase = base.toLowerCase()
   if (KNOWN_LAUNCHERS.has(lowerBase)) {

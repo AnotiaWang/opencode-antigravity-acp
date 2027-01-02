@@ -23,10 +23,11 @@ import {
   discoverAcpModels,
   extractAcpAutoReview,
   extractAcpPlanTier,
-  formatAcpAutoReviewNote,
   isAcpSessionNotFound,
   isAgyVersionAtLeast,
   resolveAcpModelTarget,
+  sanitizeAcpAutoReviewDisplay,
+  sanitizeApprovalDisplayText,
   selectAcpAllowOption,
   supportsAcpNativeSteer,
   type AcpContentBlock,
@@ -142,6 +143,7 @@ import {
   PluginDisposedError,
   StaleAcpStartError,
   awaitWithTimeout,
+  canReuseWarmSpareExtraDirs,
   catalogSignature,
   closeStreamReasoningBlock,
   closeStreamTextBlock,
@@ -160,10 +162,10 @@ import {
   isVisibleStepStreamPart,
   isWaitingForHost,
   normalizeCatalog,
-  parsePostMessageAction,
   parseSwarmToolAction,
   procNeedsProcessPerSessionFallback,
   procPromptMediaCapabilities,
+  procSupportsAdditionalDirectories,
   procSupportsSystemPromptAppend,
   quotaBucketForModel,
   readForkCheckpoint,
@@ -1514,7 +1516,6 @@ export class SessionBridgeManager {
       const extraDirs = await this.resolveSessionExtraDirs(this.defaultCwd)
       const dangerouslySkipPermissions = this.pluginConfig.defaultMode === "turbo"
       const sandbox = this.pluginConfig.sandbox
-      const extraDirsKey = extraDirs.join("\0")
       const spawnWarmProc = async (processPerSession: boolean): Promise<AcpProcess> => {
         const holder: { owner?: BridgeSession } = {}
         const proc = this.createProcFn({
@@ -1568,7 +1569,7 @@ export class SessionBridgeManager {
             dangerouslySkipPermissions,
             sandbox,
             processPerSession,
-            extraDirsKey,
+            extraDirs,
             holder,
           }
           return proc
@@ -2667,9 +2668,13 @@ export class SessionBridgeManager {
   private async prepareAcpSessionLaunch(
     s: BridgeSession,
     proc: AcpProcess,
-    opts?: { readonly swallowRelayStartError?: boolean },
+    opts?: {
+      readonly swallowRelayStartError?: boolean
+      readonly extraDirs?: readonly string[]
+    },
   ): Promise<{
     readonly mcpServers: AcpMcpServer[]
+    readonly additionalDirectories: readonly string[] | undefined
     readonly systemPromptAppend: string | undefined
     readonly eagerMcpServers: readonly string[] | undefined
     readonly forceAllToolsEager: boolean
@@ -2682,6 +2687,11 @@ export class SessionBridgeManager {
     readonly relayName?: string
   }> {
     s.systemPromptAppendSupported = procSupportsSystemPromptAppend(proc)
+    const resolvedDirs = procSupportsAdditionalDirectories(proc)
+      ? (opts?.extraDirs ?? await this.resolveSessionExtraDirs(s.cwd))
+      : undefined
+    const additionalDirectories =
+      resolvedDirs && resolvedDirs.length > 0 ? resolvedDirs : undefined
     const resolvedMcps = resolveEffectivePassthroughMcps(this.mcpPassthroughHost, s.cwd)
     ensureFreshDescriptors(this.mcpPassthroughHost, s, resolvedMcps)
     const mountOc = shouldMountOcRelay(s)
@@ -2723,6 +2733,7 @@ export class SessionBridgeManager {
     const appliedSignature = acpToolsSignatureForSession(this.mcpPassthroughHost, s)
     return {
       mcpServers,
+      additionalDirectories,
       systemPromptAppend,
       eagerMcpServers,
       forceAllToolsEager,
@@ -2744,6 +2755,9 @@ export class SessionBridgeManager {
   ) {
     return {
       cwd: s.cwd,
+      ...(launch.additionalDirectories
+        ? { additionalDirectories: launch.additionalDirectories }
+        : {}),
       mcpServers: launch.mcpServers,
       ...(launch.systemPromptAppend ? { systemPromptAppend: launch.systemPromptAppend } : {}),
       ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
@@ -3077,7 +3091,6 @@ export class SessionBridgeManager {
       }
       if (this.disposed) throw new PluginDisposedError()
       const extraDirs = await this.resolveSessionExtraDirs(s.cwd)
-      const extraDirsKey = extraDirs.join("\0")
       if (this.disposed) throw new PluginDisposedError()
       throwIfStale()
 
@@ -3124,7 +3137,7 @@ export class SessionBridgeManager {
         spare.dangerouslySkipPermissions === startTurbo &&
         spare.sandbox === this.pluginConfig.sandbox &&
         spare.processPerSession === wantProcessPerSession &&
-        spare.extraDirsKey === extraDirsKey &&
+        canReuseWarmSpareExtraDirs(spare, extraDirs) &&
         !spare.holder.owner
       ) {
         this.warmSpare = undefined
@@ -3149,7 +3162,7 @@ export class SessionBridgeManager {
         // Code Mode by default (or Pure ACP when host/OpenChamber custom tools
         // are present): attaches the single 'oc' MCP relay when needed, plus any
         // direct passthrough MCP servers selected by the active mode.
-        let launch = await this.prepareAcpSessionLaunch(s, proc)
+        let launch = await this.prepareAcpSessionLaunch(s, proc, { extraDirs })
         if (this.disposed) throw new PluginDisposedError()
         throwIfStale()
         // Legacy agy (< 1.5.26) requires --process-per-session for HTTP MCP
@@ -3171,7 +3184,7 @@ export class SessionBridgeManager {
           this.activeProcs.add(proc)
           await this.initAndAuthProc(proc)
           throwIfStale()
-          launch = await this.prepareAcpSessionLaunch(s, proc)
+          launch = await this.prepareAcpSessionLaunch(s, proc, { extraDirs })
           if (this.disposed) throw new PluginDisposedError()
           throwIfStale()
         }
@@ -3208,6 +3221,9 @@ export class SessionBridgeManager {
               res = await proc.resumeSession({
                 sessionId: storedId,
                 cwd: s.cwd,
+                ...(launch.additionalDirectories
+                  ? { additionalDirectories: launch.additionalDirectories }
+                  : {}),
                 mcpServers: launch.mcpServers,
                 // Never resend systemPromptAppend on resume: agy persists the
                 // original append in its native conversation, so sending the
@@ -3263,6 +3279,9 @@ export class SessionBridgeManager {
                 sessionId: source.id,
                 ...(source.messageId ? { messageId: source.messageId } : {}),
                 cwd: s.cwd,
+                ...(launch.additionalDirectories
+                  ? { additionalDirectories: launch.additionalDirectories }
+                  : {}),
                 mcpServers: launch.mcpServers,
                 systemPromptAppend: launch.systemPromptAppend,
                 ...(launch.eagerMcpServers ? { eagerMcpServers: launch.eagerMcpServers } : {}),
@@ -3322,7 +3341,7 @@ export class SessionBridgeManager {
           }
           freshSession = true
           if (acpToolsSignatureForSession(this.mcpPassthroughHost, s) !== appliedSignature) {
-            launch = await this.prepareAcpSessionLaunch(s, proc)
+            launch = await this.prepareAcpSessionLaunch(s, proc, { extraDirs })
             if (this.disposed) throw new PluginDisposedError()
             throwIfStale()
           }
@@ -3576,15 +3595,20 @@ export class SessionBridgeManager {
         : { outcome: "cancelled" }
     }
 
-    const autoReviewNote = autoReview ? formatAcpAutoReviewNote(autoReview) : undefined
-    const title = String(params.toolCall?.title ?? toolName)
+    const autoReviewDisplay = autoReview ? sanitizeAcpAutoReviewDisplay(autoReview) : undefined
+    const autoReviewNote = autoReviewDisplay?.note
+    const rawTitle = String(params.toolCall?.title ?? toolName)
+    const displayToolName = sanitizeApprovalDisplayText(toolName) || "unknown"
+    const displayTitle = sanitizeApprovalDisplayText(rawTitle) || displayToolName
     const resources: string[] = []
     if (Array.isArray(params.toolCall?.locations)) {
       for (const loc of params.toolCall.locations) {
         if (loc?.path) resources.push(loc.path)
       }
     }
-    if (resources.length === 0) resources.push(title)
+    // Never sanitize permission-matching resources: stripping invisible/control
+    // characters here could allow an obfuscated target to match a saved allow rule.
+    if (resources.length === 0) resources.push(rawTitle)
 
     const edits = acpEditDiffs(params.toolCall?.content)
     const files = edits.flatMap(({ file, patch }) => patch ? [{ file, patch }] : [])
@@ -3620,14 +3644,20 @@ export class SessionBridgeManager {
             action: `antigravity.${params.toolCall?.kind ?? toolName}`,
             resources,
             metadata: {
-              tool: toolName,
-              title,
+              tool: displayToolName,
+              title: displayTitle,
               rawInput: params.toolCall?.rawInput,
               ...(autoReview && {
                 autoReview: autoReview.raw,
-                ...(autoReview.trigger ? { autoReviewTrigger: autoReview.trigger } : {}),
-                ...(autoReview.reason ? { autoReviewReason: autoReview.reason } : {}),
-                ...(autoReview.decision ? { autoReviewDecision: autoReview.decision } : {}),
+                ...(autoReviewDisplay?.trigger
+                  ? { autoReviewTrigger: autoReviewDisplay.trigger }
+                  : {}),
+                ...(autoReviewDisplay?.reason
+                  ? { autoReviewReason: autoReviewDisplay.reason }
+                  : {}),
+                ...(autoReviewDisplay?.decision
+                  ? { autoReviewDecision: autoReviewDisplay.decision }
+                  : {}),
                 ...(typeof autoReview.escalated === "boolean"
                   ? { autoReviewEscalated: autoReview.escalated }
                   : {}),
@@ -4570,7 +4600,8 @@ export class SessionBridgeManager {
     if (
       displayName === "acp_invoke_subagent" ||
       displayName === "acp_send_message" ||
-      displayName === "acp_run_workflow"
+      displayName === "acp_run_workflow" ||
+      displayName === "acp_post_message"
     ) {
       turn.preserveNativeAsyncWork = true
       return
@@ -4579,12 +4610,6 @@ export class SessionBridgeManager {
       const parsed = parseSwarmToolAction(rawInput)
       if (parsed.preserveTurn) turn.preserveNativeAsyncWork = true
       if (parsed.pending) (turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
-      return
-    }
-    if (displayName === "acp_post_message") {
-      const parsed = parsePostMessageAction(rawInput)
-      turn.preserveNativeAsyncWork = true
-      ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
     }
   }
 
@@ -4595,39 +4620,19 @@ export class SessionBridgeManager {
     rawInput: unknown,
   ): void {
     const existing = turn.pendingSwarmActions?.get(callId)
-    const tool =
-      displayName === "acp_swarm" || displayName === "acp_post_message"
-        ? displayName
-        : existing?.kind === "noop"
-          ? existing.toolName
-          : existing?.kind === "add"
-            ? "acp_swarm"
-            : existing?.kind === "post"
-              ? "acp_post_message"
-              : undefined
-    if (!tool) return
+    const isSwarm =
+      displayName === "acp_swarm" ||
+      existing?.kind === "noop" ||
+      existing?.kind === "add"
+    if (!isSwarm) return
     const canRefresh =
       !existing ||
       existing.kind === "noop" ||
-      (existing.kind === "add" && existing.unknown) ||
-      (existing.kind === "post" && !existing.hasAll && existing.mentions.length === 0)
+      (existing.kind === "add" && existing.unknown)
     if (!canRefresh) return
-    if (tool === "acp_swarm") {
-      const parsed = parseSwarmToolAction(rawInput)
-      if (parsed.preserveTurn) turn.preserveNativeAsyncWork = true
-      if (parsed.pending && parsed.pending.kind !== "noop") {
-        ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
-      }
-      return
-    }
-    const parsed = parsePostMessageAction(rawInput)
-    turn.preserveNativeAsyncWork = true
-    if (
-      parsed.pending.kind === "post" &&
-      (parsed.pending.hasAll || parsed.pending.mentions.length > 0)
-    ) {
-      ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
-    } else if (!existing && parsed.pending.kind !== "noop") {
+    const parsed = parseSwarmToolAction(rawInput)
+    if (parsed.preserveTurn) turn.preserveNativeAsyncWork = true
+    if (parsed.pending && parsed.pending.kind !== "noop") {
       ;(turn.pendingSwarmActions ??= new Map()).set(callId, parsed.pending)
     }
   }
@@ -4694,13 +4699,6 @@ export class SessionBridgeManager {
       if (!swarm.workers.has(action.name) && !hasMatchingShard) {
         swarm.workers.add(action.name)
       }
-      return
-    }
-    if (action.kind === "post") {
-      if (!action.mentions.length && !action.hasAll) return
-      const swarm = ensureSwarm()
-      for (const mention of action.mentions) swarm.workers.add(mention)
-      if (action.hasAll && swarm.workers.size === 0) swarm.unknownWorkersActive = true
     }
   }
 

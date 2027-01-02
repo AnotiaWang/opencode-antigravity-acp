@@ -5,6 +5,26 @@ The `.github/workflows/publish.yml` workflow automatically extracts the matching
 
 ---
 
+## v0.9.3 - 2027-01-02
+
+### 更新内容
+
+- **移除 `post_message` 的跨回合 `/swarm` worker 猜测（`agy 1.6.5+`）**：`agy 1.6.5` 允许 `post_message` 含未加引号的 `@mention` 占位符及未知 `@handle`（仅告警不报错）。插件不再从 `post_message` 正文猜测并登记跨回合 worker，避免未知 `@handle` 产生无法被 `kill` 清除的幽灵记录、导致整个会话永久退化为慢速原生 `steer`；`post_message` 仍保留当轮异步任务保护，跨回合 worker 状态仅由显式 `swarm`（`add` / `kill`）维护。
+- **扩展确定性上游错误的非重试护栏，并保留 `error.data` 诊断详情（`agy 1.6.6`–`1.6.7`）**：对内容安全过滤拦截（`The response was blocked by content safety filters.`）、地区不支持（`This feature is not available in your location.`）、账号/套餐/许可证/组织级模型不可用（支持带点号的模型 ID）以及确定性 TLS 证书校验错误，直接标记为不可重试以阻断 OpenCode 外层重试循环，同时不误触发 60 秒额度池或全局熔断冷却；当 ACP JSON-RPC `error.data` 携带附加原因时，自动去重拼入错误消息。
+- **按会话能力协商 `additionalDirectories` 动态挂载 worktree**：当 `agy` 在 `initialize` 中声明 `sessionCapabilities.additionalDirectories` 时，`session/new`、`session/resume`、`session/fork` 及首轮工具刷新（`refreshAcpSession`）均随会话请求传递额外工作目录，并允许在 `warmSpare` 预热进程额外目录只增不减时直接复用进程；旧版 `agy` 自动回退至启动参数 `--add-dir`。
+- **清洗审批弹窗展示字符，防范控制字符与双向文本欺骗（`agy 1.6.7`）**：对审批展示字段（`metadata.title`、`metadata.tool` 与 `autoReview` 展示摘要字段）使用线性时间正则剥离 7-bit/8-bit ANSI/OSC/CSI/DCS 转义序列、控制字符、行段分隔符及非 ZWJ 不可见格式字符（如 RLO/LRO 双向覆盖符），同时保持权限规则匹配所用的原始 `resources`、`action` 与 `rawInput` 不变，避免字符清洗造成权限绕过。
+- **MCP 裸 `agy-node` 去重与原生工具卡细节修正（`agy 1.6.5+`）**：`dedup` 模式将裸 `agy-node` 命令（含 Windows 可执行后缀，不含显式路径）归一为 `node` 参与 `mcp-remote` 与 stdio 命令去重；修正 `read_file` 工具卡闭区间 `[StartLine, EndLine]` 的 `limit` 行数换算（`EndLine - StartLine + 1`），并将中英文文档基线同步至 `agy 1.6.7`。
+
+### What's Changed
+
+- **Stop guessing cross-turn `/swarm` workers from `post_message` (`agy 1.6.5+`).** `agy 1.6.5` allows unquoted `@mention` placeholders and unknown `@handles` in `post_message` with a warning instead of failing. The plugin no longer infers cross-turn workers from `post_message` bodies—preventing unknown handles from creating immortal phantom workers that permanently lock a session into slow native `steer`—while keeping per-turn async protection for `post_message` and tracking cross-turn workers strictly from explicit `swarm` (`add` / `kill`) calls.
+- **Expand non-retryable upstream error guards and preserve `error.data` details (`agy 1.6.6`–`1.6.7`).** Content-safety filter blocks (`The response was blocked by content safety filters.`), unsupported-location errors (`This feature is not available in your location.`), account/plan/license/organization model unavailability (including dotted model IDs), and deterministic TLS certificate verification errors are now marked non-retryable so OpenCode stops immediately without tripping 60-second quota-pool or global circuit-breaker cooldowns. Deduplicated `error.data` details on ACP JSON-RPC errors are also appended to the surfaced error message.
+- **Negotiate per-session `additionalDirectories` for worktrees.** When `agy` advertises `sessionCapabilities.additionalDirectories` during `initialize`, `session/new`, `session/resume`, `session/fork`, and zero-turn tool refreshes (`refreshAcpSession`) pass extra worktree directories per session, allowing `warmSpare` reuse when extra directories stay equal or grow (never shrink) while preserving `--add-dir` fallback for older `agy` versions.
+- **Sanitize approval display text against control and BiDi spoofing (`agy 1.6.7`).** Linear-time sanitization strips 7-bit/8-bit ANSI/OSC/CSI/DCS escape sequences, control characters, line/paragraph separators, and non-ZWJ invisible format characters (such as RLO/LRO BiDi overrides) from approval display fields (`metadata.title`, `metadata.tool`, and `autoReview` display/summary fields) while leaving raw permission-matching `resources`, `action`, and `rawInput` untouched to prevent TOCTOU bypasses.
+- **Deduplicate bare `agy-node` MCP launchers and fix `read_file` line-range count (`agy 1.6.5+`).** `dedup` mode now normalizes bare `agy-node` commands (including Windows executable suffixes, leaving explicit paths intact) to `node` across `mcp-remote` and stdio matching; `read_file` tool cards now compute `limit` inclusively (`EndLine - StartLine + 1`) for `[StartLine, EndLine]`; and English/Chinese docs are aligned with `agy 1.6.7`.
+
+**Full Changelog / 完整变更**: https://github.com/AnotiaWang/opencode-antigravity-acp/compare/v0.9.2...v0.9.3
+
 ## v0.9.2 - 2026-12-28
 
 ### 更新内容
