@@ -5,12 +5,10 @@
     "moduleResolution": "bundler",
     "resolveJsonModule": true,
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
-    "jsx": "preserve",
-    "jsxImportSource": "solid-js",
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts"]
+  "include": ["src/**/*.ts"]
 }
